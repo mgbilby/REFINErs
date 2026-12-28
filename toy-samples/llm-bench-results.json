@@ -1,0 +1,646 @@
+{
+  "runtime": "llama.cpp b13735 CPU (-c 2048 -t 4, temperature=0.2)",
+  "host_specs": "4 vCPU x86_64, 7.6 GiB RAM (0 swap), no GPU",
+  "models": [
+    {
+      "model": {
+        "id": "qwen2.5-1.5b-instruct",
+        "label": "Qwen2.5-1.5B-Instruct (Q4_K_M, Apache-2.0)",
+        "path": "~/.cache/llm-bench/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        "size_mb": 1065.6
+      },
+      "load_s": 3.63,
+      "runs": [
+        {
+          "model": "qwen2.5-1.5b-instruct",
+          "persona": "Librarian",
+          "dataset": "librarian.csv",
+          "column": "100$a",
+          "task": "Trim whitespace and title-case author names",
+          "style": "open_tab",
+          "prompt_chars": 398,
+          "wall_s": 13.99,
+          "prompt_ms": 1509.1,
+          "predicted_ms": 12476.5,
+          "prompt_tok": 92,
+          "predicted_tok": 220,
+          "tok_per_s": 17.6,
+          "score": {
+            "keyword_hits": [],
+            "keyword_score": 0.0,
+            "strict_json_ok": false,
+            "parsed_expr": null,
+            "char_len": 998,
+            "has_markdown_fence": true
+          },
+          "response": "To clean messy author names in a library catalog column using REFINErs, you can follow these steps:\n\n1. **Identify the column**: Make sure you have identified the column that contains the author names. Let's assume the column is named `author_name`.\n\n2. **Use the `REPLACE` function**: This function can be used to remove leading and trailing spaces and to correct inconsistent capitalization.\n\n3. **Apply the `REPLACE` function**: Use the `REPLACE` function to replace spaces with nothing (i.e., `REPLACE(author_name, ' ', '')`) and to correct capitalization by converting the entire string to lowercase (`REPLACE(author_name, ' ', '')`).\n\nHere is an example of how you can do this in REFINErs:\n\n```plaintext\nREPLACE(author_name, ' ', '') AS cleaned_author_name\n```\n\nThis will create a new column `cleaned_author_name` where the author names are cleaned by removing leading and trailing spaces and correcting inconsistent capitalization.\n\n4. **Optional: Use the `UPPER` function for consistency**:"
+        },
+        {
+          "model": "qwen2.5-1.5b-instruct",
+          "persona": "Librarian",
+          "dataset": "librarian.csv",
+          "column": "100$a",
+          "task": "Trim whitespace and title-case author names",
+          "style": "button_structured",
+          "prompt_chars": 377,
+          "wall_s": 3.2,
+          "prompt_ms": 1941.3,
+          "predicted_ms": 1238.8,
+          "prompt_tok": 125,
+          "predicted_tok": 26,
+          "tok_per_s": 20.2,
+          "score": {
+            "keyword_hits": [],
+            "keyword_score": 0.0,
+            "strict_json_ok": true,
+            "parsed_expr": "100$a",
+            "char_len": 66,
+            "has_markdown_fence": true
+          },
+          "response": "```json\n{\"op\":\"clean_grel\",\"expr\":\"100$a\",\"note\":\"<=12 words\"}\n```"
+        },
+        {
+          "model": "qwen2.5-1.5b-instruct",
+          "persona": "Government",
+          "dataset": "government.csv",
+          "column": "award_date",
+          "task": "Standardize mixed ISO & MM/DD/YYYY dates",
+          "style": "open_tab",
+          "prompt_chars": 397,
+          "wall_s": 13.86,
+          "prompt_ms": 1567.5,
+          "predicted_ms": 12280.3,
+          "prompt_tok": 94,
+          "predicted_tok": 220,
+          "tok_per_s": 17.8,
+          "score": {
+            "keyword_hits": [
+              "yyyy-mm-dd"
+            ],
+            "keyword_score": 0.33,
+            "strict_json_ok": false,
+            "parsed_expr": null,
+            "char_len": 723,
+            "has_markdown_fence": true
+          },
+          "response": "To normalize the `award_date` column to the ISO YYYY-MM-DD format, you can use the following GREL (Google Data Expression Language) expression:\n\n```grel\naward_date | replace('MM/DD/YYYY', 'MM/DD/YYYY', 'MM/DD/YYYY') | replace('YYYY-MM-DD', 'YYYY-MM-DD', 'YYYY-MM-DD') | replace('YYYY-MM-DD', 'YYYY-MM-DD', 'YYYY-MM-DD') | replace('YYYY-MM-DD', 'YYYY-MM-DD', 'YYYY-MM-DD') | replace('YYYY-MM-DD', 'YYYY-MM-DD', 'YYYY-MM-DD') | replace('YYYY-MM-DD', 'YYYY-MM-DD', 'YYYY-MM-DD') | replace('YYYY-MM-DD', 'YYYY-MM-DD', 'YYYY-MM-DD') | replace('YYYY-MM-DD', 'YYYY-MM-DD', 'YYYY-MM-DD') | replace('YYYY-MM-DD', 'YYYY-MM-DD', 'YYYY-MM-DD') | replace('YYYY-MM-DD', 'YYYY-MM-DD', 'YYYY-MM-DD') | replace('YYYY-MM-DD', 'YYYY-MM-DD', '"
+        },
+        {
+          "model": "qwen2.5-1.5b-instruct",
+          "persona": "Government",
+          "dataset": "government.csv",
+          "column": "award_date",
+          "task": "Standardize mixed ISO & MM/DD/YYYY dates",
+          "style": "button_structured",
+          "prompt_chars": 373,
+          "wall_s": 3.8,
+          "prompt_ms": 1220.2,
+          "predicted_ms": 2560.0,
+          "prompt_tok": 74,
+          "predicted_tok": 53,
+          "tok_per_s": 20.3,
+          "score": {
+            "keyword_hits": [],
+            "keyword_score": 0.0,
+            "strict_json_ok": true,
+            "parsed_expr": "date_format(date_add('day',-1,unix_timestamp('award_date')), '%%Y-%%m-%%d')",
+            "char_len": 130,
+            "has_markdown_fence": true
+          },
+          "response": "```json\n{\"op\":\"grel\",\"expr\":\"date_format(date_add('day',-1,unix_timestamp('award_date')), '%%Y-%%m-%%d')\",\"note\":\"2025-01-14\"}\n```"
+        },
+        {
+          "model": "qwen2.5-1.5b-instruct",
+          "persona": "Finance",
+          "dataset": "finance.csv",
+          "column": "amount",
+          "task": "SQL query for negative credit memos & totals",
+          "style": "open_tab",
+          "prompt_chars": 374,
+          "wall_s": 7.39,
+          "prompt_ms": 1528.7,
+          "predicted_ms": 5857.1,
+          "prompt_tok": 91,
+          "predicted_tok": 114,
+          "tok_per_s": 19.3,
+          "score": {
+            "keyword_hits": [
+              "select",
+              "amount"
+            ],
+            "keyword_score": 0.67,
+            "strict_json_ok": false,
+            "parsed_expr": null,
+            "char_len": 491,
+            "has_markdown_fence": true
+          },
+          "response": "Certainly! Below is a SQL query that will help you find negative credit memos from your accounts payable table, showing the vendor, amount, and cost_center:\n\n```sql\nSELECT\n    vendor,\n    amount,\n    cost_center\nFROM\n    accounts_payable\nWHERE\n    amount < 0;\n```\n\nThis query selects the `vendor`, `amount`, and `cost_center` columns from the `accounts_payable` table and filters the results to include only those rows where the `amount` is less than zero, indicating a negative credit memo."
+        },
+        {
+          "model": "qwen2.5-1.5b-instruct",
+          "persona": "Finance",
+          "dataset": "finance.csv",
+          "column": "amount",
+          "task": "SQL query for negative credit memos & totals",
+          "style": "button_structured",
+          "prompt_chars": 403,
+          "wall_s": 2.77,
+          "prompt_ms": 1197.6,
+          "predicted_ms": 1557.9,
+          "prompt_tok": 73,
+          "predicted_tok": 32,
+          "tok_per_s": 19.9,
+          "score": {
+            "keyword_hits": [
+              "select",
+              "refine_sql_named",
+              "amount"
+            ],
+            "keyword_score": 1.0,
+            "strict_json_ok": true,
+            "parsed_expr": "SELECT * FROM refine_sql_named WHERE amount < 0",
+            "char_len": 107,
+            "has_markdown_fence": true
+          },
+          "response": "```json\n{\"op\":\"query_sql\",\"expr\":\"SELECT * FROM refine_sql_named WHERE amount < 0\",\"note\":\"<=12 words\"}\n```"
+        },
+        {
+          "model": "qwen2.5-1.5b-instruct",
+          "persona": "Researcher",
+          "dataset": "researcher.csv",
+          "column": "orcid",
+          "task": "Normalize ORCID iDs (strip URL, uppercase X)",
+          "style": "open_tab",
+          "prompt_chars": 412,
+          "wall_s": 10.19,
+          "prompt_ms": 865.6,
+          "predicted_ms": 9311.2,
+          "prompt_tok": 47,
+          "predicted_tok": 176,
+          "tok_per_s": 18.8,
+          "score": {
+            "keyword_hits": [
+              "replace",
+              "orcid.org"
+            ],
+            "keyword_score": 0.67,
+            "strict_json_ok": false,
+            "parsed_expr": null,
+            "char_len": 636,
+            "has_markdown_fence": true
+          },
+          "response": "To normalize the ORCID iDs in your dataset, you can use the following GREL (Google Sheets Regular Expression Language) expression:\n\n```plaintext\n=REGEXREPLACE(A1, \"(https://orcid.org/[^/]+)([0-9a-zA-Z]{8})$\", \"$1$2\")\n```\n\nThis expression does the following:\n- `REGEXREPLACE` is used to replace the matched pattern in the cell `A1`.\n- The pattern `\"(https://orcid.org/[^/]+)([0-9a-zA-Z]{8})$\"` matches the full URL with the trailing x check digit.\n- `$1$2` is used to replace the matched parts of the URL, effectively removing the trailing x check digit.\n\nYou can apply this expression to any cell containing an ORCID iD to normalize it."
+        },
+        {
+          "model": "qwen2.5-1.5b-instruct",
+          "persona": "Researcher",
+          "dataset": "researcher.csv",
+          "column": "orcid",
+          "task": "Normalize ORCID iDs (strip URL, uppercase X)",
+          "style": "button_structured",
+          "prompt_chars": 423,
+          "wall_s": 8.45,
+          "prompt_ms": 2223.3,
+          "predicted_ms": 6212.8,
+          "prompt_tok": 110,
+          "predicted_tok": 24,
+          "tok_per_s": 3.7,
+          "score": {
+            "keyword_hits": [],
+            "keyword_score": 0.0,
+            "strict_json_ok": true,
+            "parsed_expr": "orcid",
+            "char_len": 66,
+            "has_markdown_fence": true
+          },
+          "response": "```json\n{\"op\":\"clean_grel\",\"expr\":\"orcid\",\"note\":\"<=12 words\"}\n```"
+        },
+        {
+          "model": "qwen2.5-1.5b-instruct",
+          "persona": "General",
+          "dataset": "general.csv",
+          "column": "notes",
+          "task": "Unescape HTML entities (&amp;) in notes",
+          "style": "open_tab",
+          "prompt_chars": 381,
+          "wall_s": 15.27,
+          "prompt_ms": 2200.8,
+          "predicted_ms": 13060.2,
+          "prompt_tok": 86,
+          "predicted_tok": 105,
+          "tok_per_s": 8.0,
+          "score": {
+            "keyword_hits": [
+              "html"
+            ],
+            "keyword_score": 0.5,
+            "strict_json_ok": false,
+            "parsed_expr": null,
+            "char_len": 479,
+            "has_markdown_fence": true
+          },
+          "response": "To decode HTML entities in a column of your event registration notes, you can use the following deterministic GREL operation:\n\n```javascript\nfunction decodeEntities() {\n    var notes = this.getValue();\n    var decodedNotes = notes.replace(/&amp;/g, '&');\n    return decodedNotes;\n}\n```\n\nThis operation will replace all occurrences of `&amp;` with `&` in the notes column. You can apply this operation to the notes column using the `REFINE` function in your data cleaning process."
+        },
+        {
+          "model": "qwen2.5-1.5b-instruct",
+          "persona": "General",
+          "dataset": "general.csv",
+          "column": "notes",
+          "task": "Unescape HTML entities (&amp;) in notes",
+          "style": "button_structured",
+          "prompt_chars": 379,
+          "wall_s": 2.32,
+          "prompt_ms": 857.1,
+          "predicted_ms": 1455.9,
+          "prompt_tok": 51,
+          "predicted_tok": 24,
+          "tok_per_s": 15.8,
+          "score": {
+            "keyword_hits": [
+              "unescape"
+            ],
+            "keyword_score": 0.5,
+            "strict_json_ok": true,
+            "parsed_expr": "unescape",
+            "char_len": 69,
+            "has_markdown_fence": true
+          },
+          "response": "```json\n{\"op\":\"clean_grel\",\"expr\":\"unescape\",\"note\":\"<=12 words\"}\n```"
+        },
+        {
+          "model": "qwen2.5-1.5b-instruct",
+          "persona": "Data Engineer",
+          "dataset": "data-engineer.csv",
+          "column": "payload_url",
+          "task": "Extract host from URLs in payload_url",
+          "style": "open_tab",
+          "prompt_chars": 342,
+          "wall_s": 13.42,
+          "prompt_ms": 824.8,
+          "predicted_ms": 12581.8,
+          "prompt_tok": 32,
+          "predicted_tok": 220,
+          "tok_per_s": 17.4,
+          "score": {
+            "keyword_hits": [
+              "host"
+            ],
+            "keyword_score": 0.5,
+            "strict_json_ok": false,
+            "parsed_expr": null,
+            "char_len": 823,
+            "has_markdown_fence": true
+          },
+          "response": "To extract just the hostname from each URL in the `payload_url` column using GREL (Google Sheets Regular Expression) or SQL, you can follow these steps:\n\n### Using GREL (Google Sheets Regular Expression)\n\n1. **Open your Google Sheet**.\n2. **Go to the `payload_url` column** where you want to extract the hostname.\n3. **Click on the `GREL` button** to open the GREL editor.\n4. **Enter the following GREL expression**:\n\n```javascript\nfunction extractHostname() {\n  var sheet = SpreadsheetApp.getActiveSheet();\n  var range = sheet.getRange('A1'); // Adjust the range as needed\n  var values = range.getValues();\n  for (var i = 0; i < values.length; i++) {\n    var url = values[i][0];\n    var hostname = url.match(/:\\/\\/(.*?)(?:\\?.*)?/)[1];\n    values[i][0] = hostname;\n  }\n  return values;\n}\n```\n\n5. **Click on the `Run` button"
+        },
+        {
+          "model": "qwen2.5-1.5b-instruct",
+          "persona": "Data Engineer",
+          "dataset": "data-engineer.csv",
+          "column": "payload_url",
+          "task": "Extract host from URLs in payload_url",
+          "style": "button_structured",
+          "prompt_chars": 401,
+          "wall_s": 14.95,
+          "prompt_ms": 1997.8,
+          "predicted_ms": 12935.8,
+          "prompt_tok": 61,
+          "predicted_tok": 40,
+          "tok_per_s": 3.0,
+          "score": {
+            "keyword_hits": [],
+            "keyword_score": 0.0,
+            "strict_json_ok": true,
+            "parsed_expr": "split(url('payload_url'), '/')[2]",
+            "char_len": 101,
+            "has_markdown_fence": true
+          },
+          "response": "```json\n{\n  \"op\": \"grel\",\n  \"expr\": \"split(url('payload_url'), '/')[2]\",\n  \"note\": \"<=12 words\"\n}\n```"
+        }
+      ]
+    },
+    {
+      "model": {
+        "id": "smollm2-1.7b-instruct",
+        "label": "SmolLM2-1.7B-Instruct (Q4_K_M, Apache-2.0)",
+        "path": "~/.cache/llm-bench/SmolLM2-1.7B-Instruct-Q4_K_M.gguf",
+        "size_mb": 1006.7
+      },
+      "load_s": 3.34,
+      "runs": [
+        {
+          "model": "smollm2-1.7b-instruct",
+          "persona": "Librarian",
+          "dataset": "librarian.csv",
+          "column": "100$a",
+          "task": "Trim whitespace and title-case author names",
+          "style": "open_tab",
+          "prompt_chars": 398,
+          "wall_s": 18.27,
+          "prompt_ms": 1977.0,
+          "predicted_ms": 16283.9,
+          "prompt_tok": 96,
+          "predicted_tok": 185,
+          "tok_per_s": 11.3,
+          "score": {
+            "keyword_hits": [],
+            "keyword_score": 0.0,
+            "strict_json_ok": false,
+            "parsed_expr": null,
+            "char_len": 691,
+            "has_markdown_fence": true
+          },
+          "response": "You can use the following REFINEr operations to clean the author names:\n\n1. Remove leading/trailing spaces:\n   ```\n   REFINE(library_catalog_column, 'remove_leading_trailing_spaces')\n   ```\n\n2. Convert to lowercase:\n   ```\n   REFINE(library_catalog_column, 'to_lowercase')\n   ```\n\n3. Remove extra spaces:\n   ```\n   REFINE(library_catalog_column, 'remove_extra_spaces')\n   ```\n\nThese operations can be combined into a single REFINEr for a more comprehensive cleaning:\n\n```\nREFINE(library_catalog_column, 'remove_leading_trailing_spaces, to_lowercase, remove_extra_spaces')\n```\n\nThis will remove leading/trailing spaces, convert the author names to lowercase, and then remove any extra spaces."
+        },
+        {
+          "model": "smollm2-1.7b-instruct",
+          "persona": "Librarian",
+          "dataset": "librarian.csv",
+          "column": "100$a",
+          "task": "Trim whitespace and title-case author names",
+          "style": "button_structured",
+          "prompt_chars": 377,
+          "wall_s": 6.53,
+          "prompt_ms": 3303.3,
+          "predicted_ms": 3163.5,
+          "prompt_tok": 137,
+          "predicted_tok": 41,
+          "tok_per_s": 12.6,
+          "score": {
+            "keyword_hits": [
+              "trim"
+            ],
+            "keyword_score": 0.5,
+            "strict_json_ok": true,
+            "parsed_expr": "trim(title(replace(trim($1), ' ', ''))).",
+            "char_len": 103,
+            "has_markdown_fence": false
+          },
+          "response": "{\"op\":\"grel|sql|cluster|protect\",\"expr\":\"trim(title(replace(trim($1), ' ', ''))).\",\"note\":\"<=12 words\"}"
+        },
+        {
+          "model": "smollm2-1.7b-instruct",
+          "persona": "Government",
+          "dataset": "government.csv",
+          "column": "award_date",
+          "task": "Standardize mixed ISO & MM/DD/YYYY dates",
+          "style": "open_tab",
+          "prompt_chars": 397,
+          "wall_s": 19.01,
+          "prompt_ms": 3157.6,
+          "predicted_ms": 15815.2,
+          "prompt_tok": 110,
+          "predicted_tok": 220,
+          "tok_per_s": 13.8,
+          "score": {
+            "keyword_hits": [
+              "yyyy-mm-dd"
+            ],
+            "keyword_score": 0.33,
+            "strict_json_ok": false,
+            "parsed_expr": null,
+            "char_len": 488,
+            "has_markdown_fence": true
+          },
+          "response": "You can use the following GREL expression to normalize all the award_date values to ISO YYYY-MM-DD format:\n\n```grel\nARRAY_CALC([ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION(ARRAY_UNION("
+        },
+        {
+          "model": "smollm2-1.7b-instruct",
+          "persona": "Government",
+          "dataset": "government.csv",
+          "column": "award_date",
+          "task": "Standardize mixed ISO & MM/DD/YYYY dates",
+          "style": "button_structured",
+          "prompt_chars": 373,
+          "wall_s": 4.03,
+          "prompt_ms": 1497.9,
+          "predicted_ms": 2422.8,
+          "prompt_tok": 83,
+          "predicted_tok": 43,
+          "tok_per_s": 17.3,
+          "score": {
+            "keyword_hits": [
+              "yyyy-mm-dd"
+            ],
+            "keyword_score": 0.33,
+            "strict_json_ok": true,
+            "parsed_expr": "format_date($award_date, 'yyyy-MM-dd')",
+            "char_len": 101,
+            "has_markdown_fence": false
+          },
+          "response": "{\"op\":\"grel|sql|cluster|protect\",\"expr\":\"format_date($award_date, 'yyyy-MM-dd')\",\"note\":\"<=12 words\"}"
+        },
+        {
+          "model": "smollm2-1.7b-instruct",
+          "persona": "Finance",
+          "dataset": "finance.csv",
+          "column": "amount",
+          "task": "SQL query for negative credit memos & totals",
+          "style": "open_tab",
+          "prompt_chars": 374,
+          "wall_s": 9.75,
+          "prompt_ms": 1701.0,
+          "predicted_ms": 7994.5,
+          "prompt_tok": 97,
+          "predicted_tok": 114,
+          "tok_per_s": 14.1,
+          "score": {
+            "keyword_hits": [
+              "select",
+              "amount"
+            ],
+            "keyword_score": 0.67,
+            "strict_json_ok": false,
+            "parsed_expr": null,
+            "char_len": 445,
+            "has_markdown_fence": true
+          },
+          "response": "Here's a read-only SQL query that you can use to find negative credit memos and show vendor, amount, and cost_center from your accounts payable table:\n\n```sql\nSELECT vendor, amount, cost_center\nFROM accounts_payable\nWHERE amount < 0\nORDER BY vendor;\n```\n\nThis query will return all rows from the `accounts_payable` table where the `amount` column is less than zero. The `ORDER BY` clause is used to sort the results by vendor in ascending order."
+        },
+        {
+          "model": "smollm2-1.7b-instruct",
+          "persona": "Finance",
+          "dataset": "finance.csv",
+          "column": "amount",
+          "task": "SQL query for negative credit memos & totals",
+          "style": "button_structured",
+          "prompt_chars": 403,
+          "wall_s": 12.73,
+          "prompt_ms": 1806.8,
+          "predicted_ms": 10848.9,
+          "prompt_tok": 83,
+          "predicted_tok": 88,
+          "tok_per_s": 8.0,
+          "score": {
+            "keyword_hits": [
+              "amount"
+            ],
+            "keyword_score": 0.33,
+            "strict_json_ok": true,
+            "parsed_expr": "[{\"txn_id\":\"TX-1006\",\"vendor\":\"Acme Legal\",\"cost_center\":\"ADM-01\",\"amount\":-400.0,\"currency\":\"USD\"}]",
+            "char_len": 181,
+            "has_markdown_fence": false
+          },
+          "response": "{\"op\":\"grel|sql|cluster|protect\",\"expr\":\"[{\\\"txn_id\\\":\\\"TX-1006\\\",\\\"vendor\\\":\\\"Acme Legal\\\",\\\"cost_center\\\":\\\"ADM-01\\\",\\\"amount\\\":-400.0,\\\"currency\\\":\\\"USD\\\"}]\",\"note\":\"<=12 words\"}"
+        },
+        {
+          "model": "smollm2-1.7b-instruct",
+          "persona": "Researcher",
+          "dataset": "researcher.csv",
+          "column": "orcid",
+          "task": "Normalize ORCID iDs (strip URL, uppercase X)",
+          "style": "open_tab",
+          "prompt_chars": 412,
+          "wall_s": 12.07,
+          "prompt_ms": 939.4,
+          "predicted_ms": 11061.5,
+          "prompt_tok": 49,
+          "predicted_tok": 176,
+          "tok_per_s": 15.8,
+          "score": {
+            "keyword_hits": [
+              "replace",
+              "orcid.org"
+            ],
+            "keyword_score": 0.67,
+            "strict_json_ok": false,
+            "parsed_expr": null,
+            "char_len": 554,
+            "has_markdown_fence": true
+          },
+          "response": "You can use the following GREL expression to normalize the ORCID iDs:\n\n```\nif(regex_match($row['orcid'], 'https://orcid.org/([0-9]+)'),\n  replace($row['orcid'], 'https://orcid.org/', ''),\n  replace($row['orcid'], 'https://orcid.org/([0-9]+)', 'https://orcid.org/$1'))\n```\n\nThis expression checks if the ORCID iD is a full URL with a trailing x check digit. If it is, it replaces the URL with the ORCID iD without the trailing x check digit. If the ORCID iD is not a full URL, it replaces the URL with the ORCID iD with the trailing x check digit removed."
+        },
+        {
+          "model": "smollm2-1.7b-instruct",
+          "persona": "Researcher",
+          "dataset": "researcher.csv",
+          "column": "orcid",
+          "task": "Normalize ORCID iDs (strip URL, uppercase X)",
+          "style": "button_structured",
+          "prompt_chars": 423,
+          "wall_s": 6.29,
+          "prompt_ms": 1981.0,
+          "predicted_ms": 4203.3,
+          "prompt_tok": 115,
+          "predicted_tok": 71,
+          "tok_per_s": 16.7,
+          "score": {
+            "keyword_hits": [
+              "orcid.org"
+            ],
+            "keyword_score": 0.33,
+            "strict_json_ok": true,
+            "parsed_expr": "https://orcid.org/0000-0002-1825-0097|0000-0002-1694-233x",
+            "char_len": 120,
+            "has_markdown_fence": false
+          },
+          "response": "{\"op\":\"grel|sql|cluster|protect\",\"expr\":\"https://orcid.org/0000-0002-1825-0097|0000-0002-1694-233x\",\"note\":\"<=12 words\"}"
+        },
+        {
+          "model": "smollm2-1.7b-instruct",
+          "persona": "General",
+          "dataset": "general.csv",
+          "column": "notes",
+          "task": "Unescape HTML entities (&amp;) in notes",
+          "style": "open_tab",
+          "prompt_chars": 381,
+          "wall_s": 10.4,
+          "prompt_ms": 1584.8,
+          "predicted_ms": 8760.8,
+          "prompt_tok": 90,
+          "predicted_tok": 146,
+          "tok_per_s": 16.6,
+          "score": {
+            "keyword_hits": [
+              "html"
+            ],
+            "keyword_score": 0.5,
+            "strict_json_ok": false,
+            "parsed_expr": null,
+            "char_len": 578,
+            "has_markdown_fence": true
+          },
+          "response": "To decode HTML entities in your event registration notes column, you can use the following deterministic GREL operation:\n\n```grel\n<grel>\n  <!-- Define a variable to hold the decoded text -->\n  <variable name=\"decoded_text\" />\n  \n  <!-- Define a variable to hold the HTML entities -->\n  <variable name=\"html_entities\" />\n  \n  <!-- Replace the HTML entities with their decoded equivalents -->\n  <replacement text=\"${html_entities}\" value=\"${decoded_text}\" />\n</grel>\n```\n\nThis operation will replace the HTML entities in the `decoded_text` variable with their decoded equivalents."
+        },
+        {
+          "model": "smollm2-1.7b-instruct",
+          "persona": "General",
+          "dataset": "general.csv",
+          "column": "notes",
+          "task": "Unescape HTML entities (&amp;) in notes",
+          "style": "button_structured",
+          "prompt_chars": 379,
+          "wall_s": 3.03,
+          "prompt_ms": 1049.3,
+          "predicted_ms": 1906.0,
+          "prompt_tok": 53,
+          "predicted_tok": 31,
+          "tok_per_s": 15.7,
+          "score": {
+            "keyword_hits": [
+              "unescape"
+            ],
+            "keyword_score": 0.5,
+            "strict_json_ok": true,
+            "parsed_expr": "unescape($1)",
+            "char_len": 76,
+            "has_markdown_fence": false
+          },
+          "response": "{\"op\":\"grel|sql|cluster|protect\",\"expr\":\"unescape($1)\", \"note\":\"<=12 words\"}"
+        },
+        {
+          "model": "smollm2-1.7b-instruct",
+          "persona": "Data Engineer",
+          "dataset": "data-engineer.csv",
+          "column": "payload_url",
+          "task": "Extract host from URLs in payload_url",
+          "style": "open_tab",
+          "prompt_chars": 342,
+          "wall_s": 9.36,
+          "prompt_ms": 1604.0,
+          "predicted_ms": 7697.2,
+          "prompt_tok": 89,
+          "predicted_tok": 130,
+          "tok_per_s": 16.8,
+          "score": {
+            "keyword_hits": [
+              "host"
+            ],
+            "keyword_score": 0.5,
+            "strict_json_ok": false,
+            "parsed_expr": null,
+            "char_len": 509,
+            "has_markdown_fence": true
+          },
+          "response": "You can use the following SQL query to extract the hostname from each URL:\n\n```sql\nSELECT hostname FROM payload_url;\n```\n\nThis query will return a table with the hostname for each URL in your payload_url column.\n\nIf you are using GREL, you can use the following expression:\n\n```grel\nhostname = (url_split(url, \"/\")[-1])\n```\n\nThis expression splits the URL at the last \"/\" character, which should give you the hostname.\n\nBoth of these queries will give you the hostname for each URL in your payload_url column."
+        },
+        {
+          "model": "smollm2-1.7b-instruct",
+          "persona": "Data Engineer",
+          "dataset": "data-engineer.csv",
+          "column": "payload_url",
+          "task": "Extract host from URLs in payload_url",
+          "style": "button_structured",
+          "prompt_chars": 401,
+          "wall_s": 2.62,
+          "prompt_ms": 1344.1,
+          "predicted_ms": 1225.4,
+          "prompt_tok": 73,
+          "predicted_tok": 21,
+          "tok_per_s": 16.3,
+          "score": {
+            "keyword_hits": [
+              "host"
+            ],
+            "keyword_score": 0.5,
+            "strict_json_ok": true,
+            "parsed_expr": "url_host",
+            "char_len": 51,
+            "has_markdown_fence": false
+          },
+          "response": "{\"op\":\"grel\",\"expr\":\"url_host\",\"note\":\"<=12 words\"}"
+        }
+      ]
+    }
+  ]
+}

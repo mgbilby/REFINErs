@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/refiners-core", "crates/devserver", "crates/refiners-web", "crates/refiners-app", "crates/refiners-export", "crates/refiners-srv"]
+
+[workspace.package]
+license = "BSD-3-Clause"
+repository = "https://github.com/mgbilby/REFINErs"
+
+# Release profile tuned for small, fast wasm artifacts (used by refiners-web).
+[profile.release]
+opt-level = "s"
+lto = true

@@ -1,0 +1,80 @@
+[package]
+name = "refiners-app"
+version = "0.1.0"
+edition = "2021"
+publish = true
+license.workspace = true
+repository.workspace = true
+description = "REFINErs browser UI shell — dioxus 0.7 web app over refiners-core"
+
+# Trunk builds src/main.rs for wasm32-unknown-unknown and bundles it with
+# wasm-bindgen. The library target exposes the app's target-agnostic logic,
+# DuckDB module, and wasm UI components without binary-only dead-code linting.
+[[bin]]
+name = "refiners-app"
+path = "src/main.rs"
+
+[dependencies]
+refiners-core = { version = "0.1.0", path = "../refiners-core" }
+# Target-agnostic exporters (CSV/TSV, HTML, SQL, JSON, minijinja
+# template, xlsx, project archive) used by the Export panel.
+# Host-compatible, so workspace host builds and
+# `cargo test --workspace` stay green.
+refiners-export = { version = "0.1.0", path = "../refiners-export" }
+# Reused as a library for its pub DTO/JSON round-trip fns (grid_json,
+# parse_grid, roundtrip_check) and its pub wasm32 OPFS wrappers
+# (opfs_available / save_project_opfs / load_project_opfs), so the app
+# shell does not duplicate the wire format or the OPFS code.
+# Version note: refiners-web pins wasm-bindgen =0.2.130 exactly; dioxus-web
+# 0.7 requires ^0.2.100, so the workspace unifies on wasm-bindgen 0.2.130.
+# trunk invokes the wasm-bindgen CLI found on PATH, which must therefore
+# be version 0.2.130 (cargo install wasm-bindgen-cli --version 0.2.130).
+refiners-web = { version = "0.1.0", path = "../refiners-web" }
+# Used by duckdb/compare.rs for serde_json-based facet comparison
+# (host-testable proof orchestration). Already in the workspace
+# lockfile via refiners-core/refiners-export. preserve_order keeps JSON
+# object keys in document order so engine-path JSON imports preserve
+# file column order (granted feature flag on the existing dep, same
+# class as BlobPropertyBag below; matches refiners-core/refiners-export).
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Serializes browser settings mutations through one asynchronous writer so
+# rapid presentation/persona/view changes cannot finish out of order.
+futures = "0.3"
+# Dioxus 0.7 web renderer. Kept wasm32-only so host `cargo build/test
+# --workspace` stays green: the UI modules (app.rs, views.rs, export_view.rs)
+# are cfg(target_arch = "wasm32")-gated in lib.rs.
+dioxus = { version = "0.7", features = ["web"] }
+# Pinned exactly like refiners-web so the whole workspace unifies on
+# wasm-bindgen 0.2.130 (trunk invokes the wasm-bindgen CLI on PATH, which
+# must match: cargo install wasm-bindgen-cli --version 0.2.130 --locked).
+# Used by export_view.rs for the Blob/download flow (JsValue, JsCast).
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3"
+# Only the features the app shell needs (verified against web-sys
+# 0.3.107 sources): Blob + Url for the object URL, Document/Element/
+# Node/HtmlElement/HtmlAnchorElement for the temporary anchor click,
+# Window for the entry point, Navigator for the offline indicator
+# (navigator.onLine), EventTarget for the global online/offline/keydown
+# listeners, and KeyboardEvent for the shortcut handler (pulls in Event
+# + UiEvent for prevent_default). Clipboard access lives in refiners-web's
+# clipboard module, not here.
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "Node",
+    "HtmlElement",
+    "HtmlAnchorElement",
+    "Blob",
+    "BlobPropertyBag",
+    "Url",
+    "Navigator",
+    "EventTarget",
+    "KeyboardEvent",
+] }
+
+[dev-dependencies]
+# Used by state.rs unit tests covering async settings-update serialization.
+futures = "0.3"

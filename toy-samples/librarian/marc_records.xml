@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<collection xmlns="http://www.loc.gov/MARC21/slim">
+  <record>
+    <leader>00450nam a2200145 a 4500</leader>
+    <controlfield tag="001">MARC-0001</controlfield>
+    <datafield tag="100" ind1="1" ind2=" "><subfield code="a">Austen, Jane</subfield></datafield>
+    <datafield tag="245" ind1="1" ind2="0"><subfield code="a">Pride and prejudice</subfield></datafield>
+    <datafield tag="260" ind1=" " ind2=" "><subfield code="b">Penguin Classics</subfield><subfield code="c">2003</subfield></datafield>
+    <datafield tag="020" ind1=" " ind2=" "><subfield code="a">9780141439518</subfield></datafield>
+    <datafield tag="650" ind1=" " ind2="0"><subfield code="a">Fiction</subfield></datafield>
+  </record>
+  <record>
+    <leader>00450nam a2200145 a 4500</leader>
+    <controlfield tag="001">MARC-0002</controlfield>
+    <datafield tag="100" ind1="1" ind2=" "><subfield code="a">austen, jane  </subfield></datafield>
+    <datafield tag="245" ind1="1" ind2="0"><subfield code="a">Pride &amp; Prejudice</subfield></datafield>
+    <datafield tag="260" ind1=" " ind2=" "><subfield code="b">penguin classics</subfield><subfield code="c">2003</subfield></datafield>
+    <datafield tag="020" ind1=" " ind2=" "><subfield code="a">978-0-14-143951-8</subfield></datafield>
+    <datafield tag="650" ind1=" " ind2="0"><subfield code="a">fiction</subfield></datafield>
+  </record>
+  <record>
+    <leader>00450nam a2200145 a 4500</leader>
+    <controlfield tag="001">MARC-0003</controlfield>
+    <datafield tag="100" ind1="1" ind2=" "><subfield code="a">Brontë, Charlotte</subfield></datafield>
+    <datafield tag="245" ind1="1" ind2="0"><subfield code="a">Jane Eyre</subfield></datafield>
+    <datafield tag="260" ind1=" " ind2=" "><subfield code="b">Oxford Univ. Press</subfield><subfield code="c">2008</subfield></datafield>
+    <datafield tag="020" ind1=" " ind2=" "><subfield code="a">9780199535590</subfield></datafield>
+    <datafield tag="650" ind1=" " ind2="0"><subfield code="a">Gothic fiction</subfield></datafield>
+  </record>
+  <record>
+    <leader>00450nam a2200145 a 4500</leader>
+    <controlfield tag="001">MARC-0004</controlfield>
+    <datafield tag="100" ind1="1" ind2=" "><subfield code="a">bronte, charlotte</subfield></datafield>
+    <datafield tag="245" ind1="1" ind2="0"><subfield code="a">Jane Eyre  </subfield></datafield>
+    <datafield tag="260" ind1=" " ind2=" "><subfield code="b">Oxford University Press</subfield><subfield code="c">2008</subfield></datafield>
+    <datafield tag="020" ind1=" " ind2=" "><subfield code="a">9780199535590</subfield></datafield>
+    <datafield tag="650" ind1=" " ind2="0"><subfield code="a">Fiction</subfield></datafield>
+  </record>
+  <record>
+    <leader>00450nam a2200145 a 4500</leader>
+    <controlfield tag="001">MARC-0005</controlfield>
+    <datafield tag="100" ind1="1" ind2=" "><subfield code="a">Douglass, Frederick</subfield></datafield>
+    <datafield tag="245" ind1="1" ind2="0"><subfield code="a">Narrative of the Life</subfield></datafield>
+    <datafield tag="260" ind1=" " ind2=" "><subfield code="b">Dover Pub.</subfield><subfield code="c">1995</subfield></datafield>
+    <datafield tag="020" ind1=" " ind2=" "><subfield code="a">9780486284996</subfield></datafield>
+    <datafield tag="650" ind1=" " ind2="0"><subfield code="a">Biography</subfield></datafield>
+  </record>
+  <record>
+    <leader>00450nam a2200145 a 4500</leader>
+    <controlfield tag="001">MARC-0006</controlfield>
+    <datafield tag="100" ind1="1" ind2=" "><subfield code="a">Shelley, Mary</subfield></datafield>
+    <datafield tag="245" ind1="1" ind2="0"><subfield code="a">Frankenstein</subfield></datafield>
+    <datafield tag="260" ind1=" " ind2=" "><subfield code="b">Penguin Classics</subfield><subfield code="c">2018</subfield></datafield>
+    <datafield tag="020" ind1=" " ind2=" "><subfield code="a">9780143131847</subfield></datafield>
+    <datafield tag="650" ind1=" " ind2="0"><subfield code="a">Sci-Fi</subfield></datafield>
+  </record>
+  <record>
+    <leader>00450nam a2200145 a 4500</leader>
+    <controlfield tag="001">MARC-0007</controlfield>
+    <datafield tag="100" ind1="1" ind2=" "><subfield code="a">Du Bois, W. E. B.</subfield></datafield>
+    <datafield tag="245" ind1="1" ind2="0"><subfield code="a">The Souls of Black Folk</subfield></datafield>
+    <datafield tag="260" ind1=" " ind2=" "><subfield code="b">Modern Library</subfield><subfield code="c">2003</subfield></datafield>
+    <datafield tag="020" ind1=" " ind2=" "><subfield code="a">9780375760372</subfield></datafield>
+    <datafield tag="650" ind1=" " ind2="0"><subfield code="a">Sociology</subfield></datafield>
+  </record>
+  <record>
+    <leader>00450nam a2200145 a 4500</leader>
+    <controlfield tag="001">MARC-0008</controlfield>
+    <datafield tag="100" ind1="1" ind2=" "><subfield code="a">Woolf, Virginia</subfield></datafield>
+    <datafield tag="245" ind1="1" ind2="0"><subfield code="a">Mrs. Dalloway</subfield></datafield>
+    <datafield tag="260" ind1=" " ind2=" "><subfield code="b">Harcourt</subfield><subfield code="c">1990</subfield></datafield>
+    <datafield tag="020" ind1=" " ind2=" "><subfield code="a">9780156628709</subfield></datafield>
+    <datafield tag="650" ind1=" " ind2="0"><subfield code="a">Modernism</subfield></datafield>
+  </record>
+  <record>
+    <leader>00450nam a2200145 a 4500</leader>
+    <controlfield tag="001">MARC-0009</controlfield>
+    <datafield tag="100" ind1="1" ind2=" "><subfield code="a">Alcott, Louisa May</subfield></datafield>
+    <datafield tag="245" ind1="1" ind2="0"><subfield code="a">Little Women</subfield></datafield>
+    <datafield tag="260" ind1=" " ind2=" "><subfield code="b">Signet Classics</subfield><subfield code="c">2004</subfield></datafield>
+    <datafield tag="020" ind1=" " ind2=" "><subfield code="a">9780451529305</subfield></datafield>
+    <datafield tag="650" ind1=" " ind2="0"><subfield code="a">Classic fiction</subfield></datafield>
+  </record>
+  <record>
+    <leader>00450nam a2200145 a 4500</leader>
+    <controlfield tag="001">MARC-0010</controlfield>
+    <datafield tag="100" ind1="1" ind2=" "><subfield code="a"></subfield></datafield>
+    <datafield tag="245" ind1="1" ind2="0"><subfield code="a">Anonymous Pamphlet</subfield></datafield>
+    <datafield tag="260" ind1=" " ind2=" "><subfield code="b">Unknown Press</subfield><subfield code="c">1899</subfield></datafield>
+    <datafield tag="500" ind1=" " ind2=" "><subfield code="a">Missing author entry</subfield></datafield>
+  </record>
+</collection>

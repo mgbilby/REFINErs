@@ -1,0 +1,11 @@
+line_id	fund	department	fy	budgeted	actual	notes
+BL-01	General	Public Works	2025	450000	438200	under budget
+BL-02	general  	public works	2025	120000	126500	overtime &amp; snow
+BL-03	General	Parks & Rec	2025	210000	198400	spring prep
+BL-04	Special	Library	2025	305000	301250	collections
+BL-05	special	library services	2025	85000		pending invoice
+BL-06	Capital	IT	2025	640000	612000	server refresh
+BL-07	Capital	Information Tech	2025	150000	149900	“security phase”
+BL-08	Enterprise	Transit	2025	890000	915400	fuel variance
+BL-09	Enterprise	transit	2025	220000	208000	maintenance
+BL-10	General	Finance	2025	175000	172800	audit complete

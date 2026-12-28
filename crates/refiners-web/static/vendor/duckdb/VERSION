@@ -1,0 +1,91 @@
+# Vendored DuckDB-WASM browser distribution
+
+Pinned versions and provenance for the static files in this directory.
+All files are served same-origin by the devserver / static host; nothing
+is fetched from a CDN at runtime.
+
+## Pinned versions
+
+- `@duckdb/duckdb-wasm` **1.32.0** (latest stable 1.x at pin time;
+  `1.33.1-dev*` tags on npm are development builds and were skipped)
+- `apache-arrow` **17.0.0** (the `^17.0.0` dependency of duckdb-wasm 1.32.0;
+  17.0.0 is the only 17.x release)
+- `flatbuffers` **24.3.25**, `tslib` **2.6.3** (transitive deps of
+  apache-arrow 17.0.0, resolved by jsdelivr's `+esm` bundling)
+
+## Files and source URLs
+
+| File | Source URL | sha256 |
+|------|-----------|--------|
+| `duckdb-browser.mjs` | https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/dist/duckdb-browser.mjs | `24d517316785f30a9154fc14a2d9d933d44ab825d12abb22c9a7770874394e24` (after patch + license/modification header, see below) |
+| `duckdb-browser-eh.worker.js` | https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/dist/duckdb-browser-eh.worker.js | `f8ab72b6b90b3ad83077d47426d4a99d5d9a4c7e07cba1a2be37d655adc7c1ab` |
+| `duckdb-browser-coi.worker.js` | https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/dist/duckdb-browser-coi.worker.js | `9a4ba8d410bc645406ef878666dda12d1ed4ec299d42b1f71dca0081e88d28a0` |
+| `duckdb-browser-coi.pthread.worker.js` | https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/dist/duckdb-browser-coi.pthread.worker.js | `e6784fd24b605da04dd25226d617d1f9bd8ead8771ca085019698f39bcb4f12e` |
+| `duckdb-eh.wasm` | https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/dist/duckdb-eh.wasm | `4c221bfa59c11f24dbd750e70c90b9252eca6eec5633936e6a2ec766e55fd879` |
+| `duckdb-coi.wasm` | https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/dist/duckdb-coi.wasm | `dfddea58f142a4f61d3e63620cdc659358b5e77a63c1d5df0ec55b00eda03546` |
+| `apache-arrow.esm.js` | https://cdn.jsdelivr.net/npm/apache-arrow@17.0.0/+esm | `d62fb28e18955c4c31d98b474aedae8658b80b29223d5f7004ab93dfb6edbe87` (after patch + license/modification header, see below) |
+| `flatbuffers.esm.js` | https://cdn.jsdelivr.net/npm/flatbuffers@24.3.25/+esm | `e2e255fa750cc1ba9c2dbae40290cc8cb00a39546c926f86a49164ad1dea308f` |
+| `tslib.esm.js` | https://cdn.jsdelivr.net/npm/tslib@2.6.3/+esm | `4f4982b6423bc56309d1d97cc76b26a4dc0e36c6cec7fee540a2ff8e0f408115` |
+
+## Applied patches (required for browser-native ES module loading)
+
+The upstream files use bare module specifiers / absolute CDN URLs that a
+browser cannot resolve without an import map or bundler. To keep the
+vendored set dependency-free and servable as plain static files, exactly
+two specifier rewrites and a leading license/modification header comment
+were applied (no other bytes changed):
+
+1. `duckdb-browser.mjs`: `from"apache-arrow"` (2 occurrences) ->
+   `from"./apache-arrow.esm.js"`, plus a leading MIT/modification comment.
+2. `apache-arrow.esm.js` (jsdelivr `+esm` bundle of `Arrow.dom.mjs`):
+   `from"/npm/flatbuffers@24.3.25/+esm"` -> `from"./flatbuffers.esm.js"`
+   and `from"/npm/tslib@2.6.3/+esm"` -> `from"./tslib.esm.js"`, plus a
+   leading Apache-2.0 §4(b) modification comment.
+
+## Licences and attribution
+
+Full licence texts and upstream `NOTICE` contents are reproduced in
+`THIRD-PARTY-NOTICES.md` and summarized in `README.md`:
+
+| Package | Version | Licence | Copyright |
+|---|---|---|---|
+| `@duckdb/duckdb-wasm` | 1.32.0 | MIT | Copyright 2018-2025 Stichting DuckDB Foundation |
+| `apache-arrow` | 17.0.0 | Apache-2.0 | Copyright 2016-2024 The Apache Software Foundation (see `NOTICE.txt` in `THIRD-PARTY-NOTICES.md`) |
+| `flatbuffers` | 24.3.25 | Apache-2.0 | Google Inc. / FlatBuffers contributors |
+| `tslib` | 2.6.3 | 0BSD | Copyright (c) Microsoft Corporation. |
+
+The worker scripts (`duckdb-browser-*.worker.js`) are upstream, unmodified:
+they are self-contained classic scripts (apache-arrow is bundled inside)
+and are instantiated with `new Worker(url)`.
+
+To re-vendor a newer version, re-download from the URLs above and re-apply
+the same two specifier rewrites; verify no new bare specifiers appeared
+(`grep -o 'from"[^"]*"' <file>` should list only `./` relative paths).
+
+## Bundle variants vendored (and the one deliberately skipped)
+
+- `eh` (exception-handling): the non-cross-origin-isolated bundle. Used in
+  normal pages; requires a browser with wasm exception handling support
+  (Chrome 95+, Firefox 101+, Safari 16.4+).
+- `coi` (cross-origin isolated, with threads): used when the page is served
+  with COOP/COEP headers (`crossOriginIsolated === true`) and the browser
+  supports wasm SIMD + threads. Requires `duckdb-browser-coi.pthread.worker.js`
+  alongside `duckdb-browser-coi.worker.js`.
+- `mvp` (baseline, no exception handling): **not vendored.** It is only
+  selected by duckdb-wasm's `selectBundle` for browsers without wasm
+  exception handling (pre-2023 browsers). On such browsers the glue reports
+  the module unavailable instead of failing at runtime; the module is an
+  optional accelerator, so graceful degradation is acceptable. Vendoring it
+  would add ~39 MB (`duckdb-mvp.wasm`) plus ~0.8 MB worker for a browser
+  population that cannot use the rest of the app either. To add it back,
+  download `dist/duckdb-mvp.wasm` and `dist/duckdb-browser-mvp.worker.js`
+  from the same version tag and add an `mvp` entry to the bundles object in
+  `../../duckdb-glue.js`.
+
+## Size
+
+Total vendored size: ~70.6 MB (67.3 MiB), dominated by the two .wasm
+binaries (~34 MB each). None of it is fetched at page load: the glue loads
+`duckdb-browser.mjs` (32 KB) on first use and the selected .wasm binary
+only when `init()` runs, so the browser tab only pays for the variant it
+actually uses.

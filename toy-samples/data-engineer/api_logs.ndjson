@@ -1,0 +1,10 @@
+{"trace_id":"tr-001","service":"auth-api","env":"prod","status":200,"latency_ms":42,"ip":"192.0.2.10","method":"POST","path":"/v1/login"}
+{"trace_id":"tr-002","service":"  Auth-API ","env":"PROD","status":200,"latency_ms":38,"ip":"192.0.2.11","method":"POST","path":"/v1/login"}
+{"trace_id":"tr-003","service":"ingest-worker","env":"staging","status":500,"latency_ms":1240,"ip":"192.0.2.12","method":"POST","path":"/v1/ingest","error":"timeout &amp; retry"}
+{"trace_id":"tr-004","service":"ingest-worker","env":"Staging","status":502,"latency_ms":980,"ip":"192.0.2.12","method":"POST","path":"/v1/ingest","error":"bad  gateway"}
+{"trace_id":"tr-005","service":"export-svc","env":"prod","status":200,"latency_ms":310,"ip":"192.0.2.13","method":"GET","path":"/v1/export?fmt=csv"}
+{"trace_id":"tr-006","service":"export-svc","env":"prod","status":429,"latency_ms":15,"ip":"192.0.2.13","method":"GET","path":"/v1/export?fmt=json","error":"rate limit"}
+{"trace_id":"tr-007","service":"query-api","env":"prod","status":200,"latency_ms":null,"ip":"192.0.2.14","method":"POST","path":"/v1/sql"}
+{"trace_id":"tr-008","service":"query-api","env":"dev","status":200,"latency_ms":67,"ip":"192.0.2.15","method":"POST","path":"/v1/sql?debug=1"}
+{"trace_id":"tr-009","service":"recon-proxy","env":"prod","status":503,"latency_ms":1500,"ip":"192.0.2.16","method":"POST","path":"/v1/recon","error":"upstream down"}
+{"trace_id":"tr-010","service":"auth-api","env":"prod","status":200,"latency_ms":45,"ip":"192.0.2.10","method":"POST","path":"/v1/logout"}

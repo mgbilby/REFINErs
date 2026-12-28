@@ -1,0 +1,11 @@
+sample_id	temp_c	ph	conc_mg_l	replicate	flagged	recorded_at	sensor_note
+S-01	21.4	7.02	12.5	1	false	2025-01-10T08:00:00Z	baseline
+S-02	21.5	7.01	12.4	2	false	2025-01-10T08:15:00Z	baseline
+S-03	24.8	6.45	18.9	1	true	2025-01-10T08:30:00Z	drift &amp; recalib
+S-04	25.0	6.48		2	true	2025-01-10T08:45:00Z	missing reading
+S-05	19.2	7.35	8.1	1	false	2025-01-10T09:00:00Z	“cold batch”
+S-06	19.1	7.36	8.0	2	false	2025-01-10T09:15:00Z	
+S-07	22.0	6.98	14.2	1	false	2025-01-10T09:30:00Z	ok
+S-08	22.1	6.99	14.1	2	false	2025-01-10T09:45:00Z	ok
+S-09	27.3	5.90	22.6	1	true	2025-01-10T10:00:00Z	spike — check
+S-10	21.8	7.05	13.0	1	false	2025-01-10T10:15:00Z	nominal

@@ -1,0 +1,12 @@
+[
+  {"flag": "duckdb_pushdown", "owner": "Platform", "env": "prod", "rollout_pct": 100, "enabled": true, "updated_at": "2025-05-01T12:00:00Z"},
+  {"flag": "grel_autocomplete", "owner": "  ui-team ", "env": "staging", "rollout_pct": 25, "enabled": true, "updated_at": "2025-05-10T09:30:00Z"},
+  {"flag": "dark_mode_default", "owner": "UI-Team", "env": "DEV", "rollout_pct": 100, "enabled": true, "updated_at": "2025-05-11T15:15:00Z"},
+  {"flag": "ai_suggestions", "owner": "ML-Ops", "env": "prod", "rollout_pct": 0, "enabled": false, "updated_at": "2025-05-12T08:00:00Z"},
+  {"flag": "recon_v2_batch", "owner": "Integrations", "env": "prod", "rollout_pct": 50, "enabled": true, "updated_at": "2025-05-14T11:20:00Z"},
+  {"flag": "parquet_stream_export", "owner": "Data-Eng", "env": "staging", "rollout_pct": 10, "enabled": true, "updated_at": "2025-05-16T14:40:00Z"},
+  {"flag": "strict_csv_quotes", "owner": "Core", "env": "prod", "rollout_pct": 100, "enabled": true, "updated_at": "2025-05-18T10:05:00Z"},
+  {"flag": "opfs_duckdb_save", "owner": "Storage", "env": "staging", "rollout_pct": null, "enabled": false, "updated_at": "2025-05-19T17:50:00Z"},
+  {"flag": "marc_zstd_import", "owner": "Library-Ops", "env": "prod", "rollout_pct": 100, "enabled": true, "updated_at": "2025-05-20T13:10:00Z"},
+  {"flag": "legacy_mvp_fallback", "owner": "Platform", "env": "prod", "rollout_pct": 0, "enabled": false, "updated_at": "2025-05-21T07:45:00Z"}
+]

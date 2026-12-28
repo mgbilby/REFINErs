@@ -1,0 +1,195 @@
+{
+  "viewport": "1280x800",
+  "console_errors": [],
+  "openrefine_live": "documented estimates only; OpenRefine click counts in tasks-and-evaluation.md are not live-measured",
+  "measurements": [
+    {
+      "dataset": "general.csv",
+      "task": "Import CSV via paste buffer",
+      "clicks": 3,
+      "pointer_px": 716.1,
+      "steps": [
+        [
+          "Import tab",
+          0.0
+        ],
+        [
+          "Import CSV",
+          346.5
+        ],
+        [
+          "Data tab",
+          369.7
+        ]
+      ]
+    },
+    {
+      "dataset": "general.csv",
+      "task": "Trim full_name + Undo/Redo",
+      "clicks": 4,
+      "pointer_px": 1381.3,
+      "steps": [
+        [
+          "Transform tab",
+          0.0
+        ],
+        [
+          "Trim whitespace",
+          535.6
+        ],
+        [
+          "Undo",
+          779.2
+        ],
+        [
+          "Redo",
+          66.5
+        ]
+      ]
+    },
+    {
+      "dataset": "general.csv",
+      "task": "Sort ascending via column menu",
+      "clicks": 2,
+      "pointer_px": 158.4,
+      "steps": [
+        [
+          "Column menu",
+          0.0
+        ],
+        [
+          "Sort asc",
+          158.4
+        ]
+      ]
+    },
+    {
+      "dataset": "general.csv",
+      "task": "Export CSV preview",
+      "clicks": 2,
+      "pointer_px": 696.6,
+      "steps": [
+        [
+          "Header Export",
+          0.0
+        ],
+        [
+          "Preview",
+          696.6
+        ]
+      ]
+    },
+    {
+      "dataset": "librarian.csv",
+      "task": "Cluster 100$a author column",
+      "clicks": 2,
+      "pointer_px": 207.9,
+      "steps": [
+        [
+          "Cluster tab",
+          0.0
+        ],
+        [
+          "Run Cluster",
+          207.9
+        ]
+      ]
+    },
+    {
+      "dataset": "government.csv",
+      "task": "Search 'Acme' across grid",
+      "clicks": 2,
+      "pointer_px": 674.6,
+      "steps": [
+        [
+          "Search tab",
+          0.0
+        ],
+        [
+          "Run Search",
+          674.6
+        ]
+      ]
+    },
+    {
+      "dataset": "finance.csv",
+      "task": "Open Profiling on Transform tab",
+      "clicks": 1,
+      "pointer_px": 0.0,
+      "steps": [
+        [
+          "Transform tab",
+          0.0
+        ]
+      ]
+    },
+    {
+      "dataset": "finance.csv",
+      "task": "Open Data protection tab",
+      "clicks": 1,
+      "pointer_px": 0.0,
+      "steps": [
+        [
+          "Protect tab",
+          0.0
+        ]
+      ]
+    },
+    {
+      "dataset": "researcher.csv",
+      "task": "Open Reconcile tab",
+      "clicks": 1,
+      "pointer_px": 0.0,
+      "steps": [
+        [
+          "Reconcile tab",
+          0.0
+        ]
+      ]
+    },
+    {
+      "dataset": "researcher.csv",
+      "task": "Column menu -> Text facet (author)",
+      "clicks": 2,
+      "pointer_px": 89.4,
+      "steps": [
+        [
+          "Col menu",
+          0.0
+        ],
+        [
+          "Text facet",
+          89.4
+        ]
+      ]
+    },
+    {
+      "dataset": "data-engineer.csv",
+      "task": "Toggle Rows <-> Records view",
+      "clicks": 2,
+      "pointer_px": 10.5,
+      "steps": [
+        [
+          "Mode Records",
+          0.0
+        ],
+        [
+          "Mode Rows",
+          10.5
+        ]
+      ]
+    },
+    {
+      "dataset": "data-engineer.csv",
+      "task": "Open SQL & Terminal tab",
+      "clicks": 1,
+      "pointer_px": 0.0,
+      "steps": [
+        [
+          "SQL tab",
+          0.0
+        ]
+      ]
+    }
+  ]
+}

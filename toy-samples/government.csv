@@ -1,0 +1,13 @@
+record_id,agency,vendor_name,contact_email,contact_phone,award_date,amount,city,notes
+GOV-001,"  dept of public works  ","Acme Paving LLC","billing@example.org","555-0101","2025-01-15",45200.50,"Springfield","FY25 Q1 &amp; Q2"
+GOV-002,"Dept. of Public Works","ACME PAVING, L.L.C.","ap@example.org","555-0101","01/15/2025",45200.50,"springfield","duplicate check"
+GOV-003,"parks & recreation","GreenScape Maint.","info@example.org","555-0102","2025-02-03",12800,"Springfield",""
+GOV-004,"Parks and Recreation","Greenscape Maintenance","contact@example.org","555-0103","2025-02-20",9500,"Shelbyville","  annual trim  "
+GOV-005,"library services","Metro Book Supply","orders@example.org","555-0104","2025-03-01",6400,"Capital City","“standing order”"
+GOV-006,"Library Services","Metro Books Supply Inc.","sales@example.org","555-0104","2025-03-14",3100,"capital city",""
+GOV-007,"","","help@example.org","555-0105","2025-03-18",450,"Springfield","missing agency"
+GOV-008,"IT department","CloudBridge Systems","admin@example.org","555-0106","2025-04-02",22000,"North Haverbrook","security audit"
+GOV-009,"Information Technology","Cloudbridge Systems LLC","ops@example.org","555-0106","04/10/2025",15000,"North Haverbrook",""
+GOV-010,"dept of public works","Civic Fleet Auto","service@example.org","555-0107","2025-04-22",18750,"Springfield","maintenance — oil"
+GOV-011,"Transit Authority","Civic Fleet Auto Co.","fleet@example.org","555-0108","2025-05-05",,"Ogdenville","pending invoice"
+GOV-012,"transit authority","Metro Signal Corp","signals@example.org","555-0109","2025-05-19",31400,"Ogdenville","Phase 1"

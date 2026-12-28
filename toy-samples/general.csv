@@ -1,0 +1,13 @@
+reg_id,full_name,email,city,state,signup_date,ticket_type,notes
+R-01,"  alice rivera  ","alice@example.org","austin",TX,"2025-03-01","Standard","Vegan &amp; nut-free"
+R-02,"Alice Rivera","ALICE@example.org","Austin ",tx,"03/01/2025","standard","duplicate?"
+R-03,"ben chen","ben@example.org","seattle",WA,"2025-03-04","VIP","“Early bird”"
+R-04,"Ben  Chen","ben@example.org","Seattle",wa,"2025-03-05","vip",""
+R-05,"carla diaz","carla@example.org","New  York",NY,"2025-03-06","Student","needs badge — Fri"
+R-06,"Carla Diaz","carla@example.org","new york",ny,"2025-03-06","student",""
+R-07,"","guest@example.org","Boston",MA,"2025-03-07","Standard","missing name"
+R-08,"david park","david@example.org","Chicago",IL,"2025-03-08","Speaker","AV check"
+R-09,"David Park","david@example.org","chicago ",il,"2025-03-09","speaker",""
+R-10,"emma brooks","emma@example.org","Denver",CO,"2025-03-10","Standard",""
+R-11,"franklin wu","frank@example.org","Portland",OR,"2025-03-11","VIP","accessibility seating"
+R-12,"grace hall","grace@example.org","Austin",TX,"2025-03-12","Standard",""

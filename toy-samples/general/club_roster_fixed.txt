@@ -1,0 +1,10 @@
+M001  Alice Rivera   Austin        2024-01-12  VIP  Y
+M002  Ben Chen       Seattle       2024-02-03  STD  Y
+M003  Carla Diaz     New York      2024-02-20  STU  Y
+M004  David Park     Chicago       2024-03-08  SPK  Y
+M005  Emma Brooks    Denver        2024-03-15  STD  Y
+M006  Franklin Wu    Portland      2024-04-01  VIP  N
+M007  Grace Hall     Austin        2024-04-19  STD  Y
+M008  Hector Ruiz    Boston        2024-05-04  STU  Y
+M009  Iris Patel     San Jose      2024-05-22  STD  Y
+M010  Jonas Meyer    Minneapolis   2024-06-10  STD  N

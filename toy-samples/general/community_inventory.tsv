@@ -1,0 +1,11 @@
+item_id	category	item_name	location	qty	condition	checked_out	updated
+INV-01	Tools	Cordless Drill	Shelf A	2	Good	false	2025-01-05
+INV-02	tools  	cordless drill	shelf a	2	good	FALSE	01/05/2025
+INV-03	Kitchen	Stand Mixer	Closet B	1	Fair	true	2025-02-11
+INV-04	Audio	Portable PA	Bin 3	1	Good	false	2025-02-20
+INV-05	Garden	Pruning Shears	Shed	4	Good	false	2025-03-01
+INV-06	Events	Folding Chairs	Rack 1	20	Fair	true	2025-03-14
+INV-07	Lighting	Work Lamp	Shelf A	3	New	false	2025-04-02
+INV-08	Craft	Sewing Machine	Closet C	1		false	2025-04-18
+INV-09	Tools	Torque Wrench	Shelf B	1	Good	false	2025-05-01
+INV-10	Books	Field Guides	Bin 7	6	Good	false	2025-05-09

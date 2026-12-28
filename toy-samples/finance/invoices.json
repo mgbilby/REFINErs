@@ -1,0 +1,12 @@
+[
+  {"invoice_id": "INV-501", "vendor": "  Northwind Cloud ", "subtotal": 1200.0, "tax": 96.0, "currency": "USD", "due_date": "2025-02-01", "approved": true, "cost_center": "ENG-01"},
+  {"invoice_id": "INV-502", "vendor": "Northwind Cloud Inc.", "subtotal": 1200.0, "tax": 96.0, "currency": "usd", "due_date": "02/01/2025", "approved": true, "cost_center": "eng-01"},
+  {"invoice_id": "INV-503", "vendor": "Office Depot", "subtotal": 310.5, "tax": 24.84, "currency": "USD", "due_date": "2025-02-15", "approved": false, "cost_center": "OPS-02"},
+  {"invoice_id": "INV-504", "vendor": "Acme Legal LLP", "subtotal": 4800.0, "tax": 0.0, "currency": "USD", "due_date": "2025-02-28", "approved": true, "cost_center": "ADM-01"},
+  {"invoice_id": "INV-505", "vendor": "Globex Travel", "subtotal": 915.4, "tax": 0.0, "currency": "USD", "due_date": "2025-03-05", "approved": false, "cost_center": "SLS-03"},
+  {"invoice_id": "INV-506", "vendor": "Delta Freight", "subtotal": 1120.75, "tax": 212.94, "currency": "EUR", "due_date": "2025-03-10", "approved": true, "cost_center": "LOG-02"},
+  {"invoice_id": "INV-507", "vendor": "", "subtotal": 45.0, "tax": 3.6, "currency": "USD", "due_date": "2025-03-12", "approved": false, "cost_center": "OPS-02"},
+  {"invoice_id": "INV-508", "vendor": "BrightGrid Power", "subtotal": 678.0, "tax": 0.0, "currency": "USD", "due_date": "2025-03-20", "approved": true, "cost_center": "FAC-01"},
+  {"invoice_id": "INV-509", "vendor": "Credit Refund", "subtotal": -250.0, "tax": 0.0, "currency": "USD", "due_date": "2025-03-25", "approved": true, "cost_center": "ENG-01"},
+  {"invoice_id": "INV-510", "vendor": "Vertex Analytics", "subtotal": null, "tax": 0.0, "currency": "GBP", "due_date": "2025-04-01", "approved": false, "cost_center": "DAT-01"}
+]

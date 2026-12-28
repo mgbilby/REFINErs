@@ -1,0 +1,12 @@
+[
+  {"member": "Alice Rivera", "title": "The Dispossessed", "rating": 5, "finished": true, "date": "2025-01-14", "notes": "Great &amp; thoughtful"},
+  {"member": "  alice rivera ", "title": "the dispossessed", "rating": 5, "finished": true, "date": "01/14/2025", "notes": "duplicate"},
+  {"member": "Ben Chen", "title": "Kindred", "rating": 5, "finished": true, "date": "2025-02-03", "notes": "“Must read”"},
+  {"member": "Carla Diaz", "title": "Dune", "rating": 4, "finished": false, "date": "2025-02-19", "notes": "Halfway through"},
+  {"member": "David Park", "title": "Solaris", "rating": 4, "finished": true, "date": "2025-03-01", "notes": ""},
+  {"member": "Emma Brooks", "title": "Parable of the Sower", "rating": 5, "finished": true, "date": "2025-03-18", "notes": "Top pick — spring"},
+  {"member": "Franklin Wu", "title": "Piranesi", "rating": 3, "finished": true, "date": "2025-04-02", "notes": "Quick read"},
+  {"member": "Grace Hall", "title": "Beloved", "rating": null, "finished": false, "date": "2025-04-15", "notes": "Still reading"},
+  {"member": "Hector Ruiz", "title": "Invisible Cities", "rating": 5, "finished": true, "date": "2025-05-01", "notes": "Poetic"},
+  {"member": "Iris Patel", "title": "The Left Hand of Darkness", "rating": 5, "finished": true, "date": "2025-05-12", "notes": "Classic"}
+]

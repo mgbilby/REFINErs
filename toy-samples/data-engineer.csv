@@ -1,0 +1,13 @@
+event_id,service,env,status_code,latency_ms,payload_url,user_email,ts,error_msg
+E-001,"  auth-api  ","prod",200,42,"https://api.example.org/v1/login?ref=web","u1@example.org","2025-06-01T10:00:00Z",""
+E-002,"Auth-API","PROD",200,38,"https://api.example.org/v1/login?ref=app","u2@example.org","2025-06-01T10:01:12Z",""
+E-003,"ingest-worker","staging",500,1240,"https://api.example.org/v1/ingest","u3@example.org","2025-06-01T10:02:05Z","timeout &amp; retry"
+E-004,"ingest-worker","Staging",502,980,"https://api.example.org/v1/ingest","u3@example.org","2025-06-01T10:02:30Z","bad  gateway"
+E-005,"export-svc","prod",200,310,"https://api.example.org/v1/export?fmt=csv","u4@example.org","2025-06-01T10:03:00Z",""
+E-006,"export-svc","prod",429,15,"https://api.example.org/v1/export?fmt=json","u4@example.org","2025-06-01T10:03:02Z","“rate limit”"
+E-007,"","","404",8,"https://api.example.org/v1/unknown","u5@example.org","2025-06-01T10:04:00Z","not found"
+E-008,"query-api","prod",200,,"https://api.example.org/v1/sql","u6@example.org","2025-06-01T10:05:11Z","missing latency"
+E-009,"query-api","dev",200,67,"https://api.example.org/v1/sql?debug=1","u7@example.org","2025-06-01T10:06:22Z",""
+E-010,"recon-proxy","prod",200,220,"https://api.example.org/v1/recon","u8@example.org","2025-06-01T10:07:00Z",""
+E-011,"recon-proxy","prod",503,1500,"https://api.example.org/v1/recon","u8@example.org","2025-06-01T10:07:45Z","upstream — down"
+E-012,"auth-api","prod",200,45,"https://api.example.org/v1/logout","u1@example.org","2025-06-01T10:08:00Z",""

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<recipes>
+  <recipe><id>RC-01</id><title>Lentil Soup</title><cuisine>Mediterranean</cuisine><prep_min>35</prep_min><vegetarian>true</vegetarian><notes>Warm &amp; hearty</notes></recipe>
+  <recipe><id>RC-02</id><title>lentil soup  </title><cuisine>mediterranean</cuisine><prep_min>35</prep_min><vegetarian>true</vegetarian><notes>duplicate</notes></recipe>
+  <recipe><id>RC-03</id><title>Miso Ramen</title><cuisine>Japanese</cuisine><prep_min>45</prep_min><vegetarian>false</vegetarian><notes>“Comfort bowl”</notes></recipe>
+  <recipe><id>RC-04</id><title>Black Bean Tacos</title><cuisine>Mexican</cuisine><prep_min>20</prep_min><vegetarian>true</vegetarian><notes>Quick weeknight</notes></recipe>
+  <recipe><id>RC-05</id><title>Chana Masala</title><cuisine>Indian</cuisine><prep_min>40</prep_min><vegetarian>true</vegetarian><notes>Spicy — adjust</notes></recipe>
+  <recipe><id>RC-06</id><title>Shakshuka</title><cuisine>Middle Eastern</cuisine><prep_min>25</prep_min><vegetarian>true</vegetarian><notes></notes></recipe>
+  <recipe><id>RC-07</id><title>Sourdough Focaccia</title><cuisine>Italian</cuisine><prep_min>180</prep_min><vegetarian>true</vegetarian><notes>Overnight rise</notes></recipe>
+  <recipe><id>RC-08</id><title>Vegetable Stir-Fry</title><cuisine>Chinese</cuisine><prep_min></prep_min><vegetarian>true</vegetarian><notes>Missing time</notes></recipe>
+  <recipe><id>RC-09</id><title>Berry Crisp</title><cuisine>American</cuisine><prep_min>50</prep_min><vegetarian>true</vegetarian><notes>Dessert</notes></recipe>
+  <recipe><id>RC-10</id><title>Greek Salad</title><cuisine>Greek</cuisine><prep_min>15</prep_min><vegetarian>true</vegetarian><notes>Fresh</notes></recipe>
+</recipes>

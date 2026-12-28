@@ -1,0 +1,11 @@
+run_id	pipeline	rows_in	rows_out	duration_ms	status	error_code	started_at
+RUN-01	ingest_events	120000	119850	4210	ok		2025-06-01T00:00:00Z
+RUN-02	ingest_events  	120000	120000	4090	OK		2025-06-01T01:00:00Z
+RUN-03	sync_orcid	4500	4488	8820	warn	RATE_LIMIT	2025-06-01T02:00:00Z
+RUN-04	export_parquet	85000	85000	1950	ok		2025-06-01T03:00:00Z
+RUN-05	clean_vendors	3200	0	310	failed	PARSE_ERR	2025-06-01T04:00:00Z
+RUN-06	clean_vendors	3200	3198	620	ok		2025-06-01T04:15:00Z
+RUN-07	build_facets	250000	250000	1140	ok		2025-06-01T05:00:00Z
+RUN-08	redact_pii	14000	14000	890	ok		2025-06-01T06:00:00Z
+RUN-09	recon_batch	900		15400	timeout	HTTP_504	2025-06-01T07:00:00Z
+RUN-10	archive_snapshot	50000	50000	3320	ok		2025-06-01T08:00:00Z

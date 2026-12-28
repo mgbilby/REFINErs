@@ -1,0 +1,12 @@
+[
+  {"request_id": "FOIA-2025-01", "agency": "Dept of Public Works", "requester": "Civic Watch", "received": "2025-01-04", "closed": "2025-01-19", "status": "closed", "fee_usd": 0.0, "exempt": false, "contact_email": "foia1@example.org"},
+  {"request_id": "FOIA-2025-02", "agency": "  dept. of public works ", "requester": "Local News", "received": "2025-01-10", "closed": null, "status": "OPEN", "fee_usd": 25.5, "exempt": true, "contact_email": "news@example.org"},
+  {"request_id": "FOIA-2025-03", "agency": "Parks &amp; Rec", "requester": "Resident A", "received": "01/15/2025", "closed": "2025-02-01", "status": "Closed", "fee_usd": 12.0, "exempt": false, "contact_email": "resA@example.org"},
+  {"request_id": "FOIA-2025-04", "agency": "IT Department", "requester": "Research Group", "received": "2025-02-02", "closed": null, "status": "in review", "fee_usd": null, "exempt": true, "contact_email": "team@example.org"},
+  {"request_id": "FOIA-2025-05", "agency": "Library Services", "requester": "Author B", "received": "2025-02-11", "closed": "2025-02-18", "status": "closed", "fee_usd": 0.0, "exempt": false, "contact_email": "author@example.org"},
+  {"request_id": "FOIA-2025-06", "agency": "Transit Authority", "requester": "Commuter Org", "received": "2025-03-01", "closed": null, "status": "open", "fee_usd": 40.0, "exempt": false, "contact_email": "transit@example.org"},
+  {"request_id": "FOIA-2025-07", "agency": "", "requester": "Resident C", "received": "2025-03-14", "closed": null, "status": "pending", "fee_usd": 0.0, "exempt": false, "contact_email": "resC@example.org"},
+  {"request_id": "FOIA-2025-08", "agency": "Finance Office", "requester": "Taxpayer Assoc.", "received": "2025-03-20", "closed": "2025-04-04", "status": "closed", "fee_usd": 15.25, "exempt": false, "contact_email": "tax@example.org"},
+  {"request_id": "FOIA-2025-09", "agency": "IT department", "requester": "University Lab", "received": "2025-04-02", "closed": null, "status": "open", "fee_usd": 0.0, "exempt": true, "contact_email": "lab@example.org"},
+  {"request_id": "FOIA-2025-10", "agency": "Planning Board", "requester": "Neighborhood Grp", "received": "2025-04-18", "closed": "2025-05-01", "status": "closed", "fee_usd": 5.0, "exempt": false, "contact_email": "plan@example.org"}
+]

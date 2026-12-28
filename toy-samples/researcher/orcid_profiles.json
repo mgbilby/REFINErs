@@ -1,0 +1,12 @@
+[
+  {"orcid": "0000-0002-1825-0097", "name": "  Kim, Mina ", "affiliation": "State Univ.", "country": "US", "works_count": 14, "verified": true},
+  {"orcid": "https://orcid.org/0000-0002-1825-0097", "name": "kim, mina", "affiliation": "State University", "country": "us", "works_count": 14, "verified": true},
+  {"orcid": "0000-0001-5109-3700", "name": "Patel, Rohan", "affiliation": "Tech Institute", "country": "GB", "works_count": 28, "verified": true},
+  {"orcid": "0000-0002-1694-233x", "name": "Santos, Elena", "affiliation": "Coastal Univ", "country": "ES", "works_count": 33, "verified": true},
+  {"orcid": "0000-0001-2345-6789", "name": "Okafor, Chidi", "affiliation": "Metro Research Lab.", "country": "CA", "works_count": 6, "verified": false},
+  {"orcid": "0000-0003-1415-9269", "name": "Novak, Petra", "affiliation": "Central  College", "country": "CZ", "works_count": 22, "verified": true},
+  {"orcid": "0000-0002-9079-593X", "name": "Lee, Daniel", "affiliation": "State Univ.", "country": "US", "works_count": 4, "verified": true},
+  {"orcid": "", "name": "Anonymous Author", "affiliation": "", "country": "", "works_count": 0, "verified": false},
+  {"orcid": "0000-0002-4444-5555", "name": "Ito, Hana", "affiliation": "Kyoto Tech", "country": "JP", "works_count": 19, "verified": true},
+  {"orcid": "0000-0002-6666-7777", "name": "Müller, Jonas", "affiliation": "Berlin Lab", "country": "DE", "works_count": 11, "verified": true}
+]

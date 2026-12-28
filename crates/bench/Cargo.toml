@@ -1,0 +1,128 @@
+[package]
+name = "refine-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "BSD-3-Clause"
+repository = "https://github.com/mgbilby/REFINErs"
+description = "Criterion benchmarks for refiners-core (REFINErs), plus the deterministic synthetic data generator shared by all benchmark targets"
+
+# This empty [workspace] table makes refine-bench its own workspace root,
+# opting it out of the repository root workspace (whose members are listed
+# explicitly in the root Cargo.toml). No root Cargo.toml edit is needed.
+# Run the benchmarks from anywhere with:
+#
+#   cargo bench --manifest-path crates/bench/Cargo.toml
+#
+# or from inside this directory with plain `cargo bench`. Build artifacts
+# and the criterion HTML report land in crates/bench/target/ (this
+# crate's own target directory), not the root target/.
+[workspace]
+
+[dependencies]
+# arrow-ipc enabled for the arrow_ipc_bench target (grid <-> RecordBatch
+# round-trip cases). Additive feature; this crate is its own workspace
+# with its own lockfile, so the root workspace build is unaffected, and
+# arrow 54.3.1 is already vendored in the local registry.
+refiners-core = { path = "../refiners-core", features = ["arrow-ipc"] }
+refiners-export = { path = "../refiners-export" }
+# DTO/history wire-path benches (web_dto_bench). refiners-web's native
+# dependency delta is wasm-bindgen only; js-sys/web-sys/opfs are
+# cfg(wasm32)-gated and never enter native builds.
+refiners-web = { path = "../refiners-web" }
+# Direct dependency for the recon bench's manifest/response JSON
+# construction (already in the lockfile via refiners-core; no new crates).
+serde_json = "1"
+
+[dev-dependencies]
+# criterion 0.5: HTML reports are produced by the (default) html_reports
+# feature into <target-dir>/criterion/report/index.html.
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "import_bench"
+harness = false
+
+[[bench]]
+name = "facet_bench"
+harness = false
+
+[[bench]]
+name = "grel_bench"
+harness = false
+
+[[bench]]
+name = "history_bench"
+harness = false
+
+[[bench]]
+name = "export_bench"
+harness = false
+
+[[bench]]
+name = "cluster_bench"
+harness = false
+
+[[bench]]
+name = "recon_bench"
+harness = false
+
+[[bench]]
+name = "marc_bench"
+harness = false
+
+[[bench]]
+name = "fetch_url_bench"
+harness = false
+
+[[bench]]
+name = "project_json_bench"
+harness = false
+
+[[bench]]
+name = "export_flags_bench"
+harness = false
+
+[[bench]]
+name = "keyer_bench"
+harness = false
+
+[[bench]]
+name = "grel_expr_bench"
+harness = false
+
+[[bench]]
+name = "batch_bench"
+harness = false
+
+[[bench]]
+name = "distance_bench"
+harness = false
+
+[[bench]]
+name = "grel_functions_bench"
+harness = false
+
+[[bench]]
+name = "sparql_bench"
+harness = false
+
+[[bench]]
+name = "profiling_bench"
+harness = false
+
+[[bench]]
+name = "arrow_ipc_bench"
+harness = false
+
+[[bench]]
+name = "sort_bench"
+harness = false
+
+[[bench]]
+name = "ops_bench"
+harness = false
+
+[[bench]]
+name = "web_dto_bench"
+harness = false

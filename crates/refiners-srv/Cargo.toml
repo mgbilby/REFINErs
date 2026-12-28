@@ -1,0 +1,31 @@
+[package]
+name = "refiners-srv"
+version = "0.1.0"
+edition = "2021"
+publish = true
+license.workspace = true
+repository.workspace = true
+description = "Authenticated loopback-only native HTTP/MCP server with persistent DuckDB projects for REFINErs"
+
+[features]
+default = ["duckdb-native"]
+duckdb-native = ["refiners-core/duckdb-native"]
+
+[dependencies]
+refiners-core = { version = "0.1.0", path = "../refiners-core" }
+refiners-export = { version = "0.1.0", path = "../refiners-export" }
+refiners-web = { version = "0.1.0", path = "../refiners-web" }
+axum = "0.8"
+bytes = "1"
+futures-util = "0.3"
+getrandom = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

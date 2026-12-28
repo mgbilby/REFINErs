@@ -1,0 +1,45 @@
+[package]
+name = "refiners-export"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+exclude = ["BUILD.md"]
+description = "Exporters (CSV/TSV, custom tabular, HTML, Markdown, Quarto, SQL, JSON, minijinja templates, XLSX, ODS, MARC, facets, project archive) for REFINErs grids"
+keywords = ["data-cleaning", "openrefine", "export", "csv", "xlsx"]
+categories = ["encoding", "parsing", "text-processing"]
+
+# Member of the repository root workspace (see the root Cargo.toml);
+# build and test from the root with `cargo test -p refiners-export`.
+
+[dependencies]
+refiners-core = { version = "0.1.0", path = "../refiners-core" }
+csv = "1"
+flate2 = "1"
+# MARC export writers (ISO 2709, UNIMARC, Aleph sequential). Pure Rust,
+# MIT, no required dependencies, and wasm32-clean per its crate docs —
+# the same crate refiners-core's MARC importer reads with (0.1.1), so
+# import and export share one record model. Default features: the
+# writers need neither gzip nor zstd (those are import-side).
+marcrs = "0.1.1"
+# `fuel` enables minijinja's render budget API (Environment::set_fuel),
+# used by the templating exporter as a DoS guard against runaway loops.
+minijinja = { version = "3", features = ["fuel", "unstable_machinery"] }
+# `wasm` uses the JavaScript clock for workbook metadata; SystemTime::now
+# is unsupported on wasm32-unknown-unknown and trapped during browser export.
+rust_xlsxwriter = { version = "0.104", features = ["wasm"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tar = "0.4"
+# ODS export writer: stored (uncompressed) zip entries via ZipWriter,
+# plus read-back (ZipArchive) in the xlsx exporter tests. Default
+# features off — no `time` crate, which keeps the build wasm32-clean
+# (the reason the `spreadsheet-ods` crate was rejected) and the entry
+# timestamps deterministic at the DOS epoch. The feature spec matches
+# refiners-core's exactly so the workspace resolves a single zip version.
+# API verified against zip 9.10.0 sources.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+# Matches the workspace's wasm-bindgen 0.2.130 and js-sys 0.3.107 pins.
+wasm-bindgen-test = "=0.3.80"

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<claims>
+  <claim><id>EC-01</id><employee>EMP-01</employee><category>Travel</category><amount>412.50</amount><currency>USD</currency><receipt>true</receipt><date>2025-01-09</date></claim>
+  <claim><id>EC-02</id><employee>EMP-02</employee><category>travel  </category><amount>189.00</amount><currency>usd</currency><receipt>true</receipt><date>01/11/2025</date></claim>
+  <claim><id>EC-03</id><employee>EMP-03</employee><category>Meals &amp; Lodging</category><amount>96.40</amount><currency>USD</currency><receipt>false</receipt><date>2025-01-18</date></claim>
+  <claim><id>EC-04</id><employee>EMP-04</employee><category>Software</category><amount>49.99</amount><currency>USD</currency><receipt>true</receipt><date>2025-02-02</date></claim>
+  <claim><id>EC-05</id><employee>EMP-05</employee><category>Supplies</category><amount>23.10</amount><currency>USD</currency><receipt>true</receipt><date>2025-02-08</date></claim>
+  <claim><id>EC-06</id><employee>EMP-06</employee><category>Travel</category><amount></amount><currency>EUR</currency><receipt>false</receipt><date>2025-02-14</date></claim>
+  <claim><id>EC-07</id><employee>EMP-07</employee><category>Training</category><amount>650.00</amount><currency>USD</currency><receipt>true</receipt><date>2025-03-01</date></claim>
+  <claim><id>EC-08</id><employee>EMP-08</employee><category>meals</category><amount>54.25</amount><currency>USD</currency><receipt>true</receipt><date>2025-03-11</date></claim>
+  <claim><id>EC-09</id><employee>EMP-09</employee><category>Hardware</category><amount>319.00</amount><currency>GBP</currency><receipt>true</receipt><date>2025-03-22</date></claim>
+  <claim><id>EC-10</id><employee>EMP-10</employee><category>Refund</category><amount>-45.00</amount><currency>USD</currency><receipt>true</receipt><date>2025-04-04</date></claim>
+</claims>

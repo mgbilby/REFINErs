@@ -1,0 +1,205 @@
+[package]
+name = "refiners-core"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Target-agnostic core data model for REFINErs, an independent Rust data-cleaning engine compatible with OpenRefine workflows"
+keywords = ["data-cleaning", "openrefine", "grel", "reconciliation", "tabular"]
+categories = ["data-structures", "parsing", "text-processing"]
+
+# The `csv` crate (pure Rust, no unsafe, wasm-compatible) backs the
+# CSV/TSV importer in `importer.rs`. The `rhai` crate (pure Rust,
+# wasm-compatible) is the scripting engine hosting the GREL expression
+# subset in `grel.rs`. The `strsim` crate (pure Rust, wasm-compatible)
+# provides the string distances used by the clustering engine in
+# `cluster.rs`. The `md-5` and `sha1` crates (RustCrypto/hashes
+# ecosystem: pure Rust, no unsafe, wasm-compatible, actively
+# maintained) back GREL's md5()/sha1() in `grel.rs`; they are preferred
+# over hand-rolled digest implementations per project policy. The
+# `data-encoding` crate (pure Rust, no unsafe, wasm-compatible,
+# maintained by marshallpierce) backs GREL's encode()/decode() Guava
+# BaseEncoding modes in `grel.rs`. The `regex` crate (pure Rust,
+# wasm-compatible, the standard maintained regex engine) backs
+# GREL's /.../ regex literals and the functions accepting them
+# (match/find/split/replace/partition) in `grel.rs`. The `serde_json`
+# crate (pure Rust, wasm-compatible) backs the hand-written recon
+# JSON round-trip helpers in `recon.rs`; the conversions
+# are written by hand against `serde_json::Value` rather than derived
+# to keep the dependency footprint to this single crate (serde itself
+# arrives only transitively) and to control OpenRefine's exact JSON
+# key names. The `preserve_order` feature keeps JSON object keys in
+# document order (matching refiners-export's declaration and Jackson's
+# streaming order), so importer column order is deterministic in every
+# build mode. The `roxmltree` crate (pure Rust, `#![forbid(unsafe_code)]`,
+# wasm-compatible, actively maintained) backs the XML importer in
+# `importer.rs`: its parser is iterative over a flat node arena (no
+# recursion, so hostile deep nesting cannot overflow the stack), DTDs
+# are disabled by default with billion-laughs entity-loop detection,
+# and `nodes_limit` bounds memory. The `calamine` crate (pure Rust, zero
+# `unsafe` in its sources, actively maintained, MIT) backs the Excel/ODS
+# importer in `importer.rs` (`.xls`/`.xlsx`/`.xlsb`/`.ods` auto-detection);
+# it is used with default features only (its optional `chrono` and
+# `picture` features stay off). Transitive dependencies: `cfb` (BIFF
+# container), `zip` + `flate2`/`miniz_oxide` (OOXML/ODS containers),
+# `quick-xml`, `encoding_rs`, `codepage`, `atoi_simd`, `fast-float2`,
+# `byteorder`, `log`, `serde`. The `zip`, `flate2` and `tar` crates back
+# the archive importer in `importer.rs` (`.zip` / `.tar.gz` input):
+# `zip` is used read-only with default features off and only the
+# `deflate-flate2-zlib-rs` decompression feature (a subset of what
+# calamine already enables, so the resolved feature set is unchanged;
+# its `unsafe` code is confined to the cfg(unix) filesystem-extraction
+# path, which is never called and not compiled on wasm32); `flate2`
+# provides the gzip decoder (pure-Rust backends; its optional C backends
+# stay off); `tar` parses the tar container (note: unlike our other
+# deps it does contain `unsafe` pointer casts in header parsing — the
+# standard rust-lang crate, widely audited; its libc/xattr deps are
+# cfg(unix)-only and filetime has explicit wasm support). All three
+# already resolve in the workspace Cargo.lock via calamine and
+# refiners-export. The `oxttl`, `oxrdf`, `oxrdfxml` and `oxjsonld`
+# crates (oxigraph ecosystem: pure Rust, zero `unsafe`, actively
+# maintained, Apache-2.0/MIT) back the RDF importer in `importer.rs`
+# (N-Triples, Turtle, RDF/XML and JSON-LD input). All four are used
+# with default features only: `oxrdf`'s default feature set is empty
+# (its optional `rdf-12`, `rdfc-10` and `serde` features stay off, so
+# `Term` has only the NamedNode/BlankNode/Literal variants);
+# `oxttl`/`oxrdfxml`/`oxjsonld` pull `oxiri`/`oxilangtag`,
+# `quick-xml` (already in the tree via calamine/zip),
+# `json-event-parser`, `ryu-js` and `thiserror` transitively.
+# `oxrdf` depends on `rand` (blank-node id generation), which pulls
+# `getrandom`; on wasm32 the `wasm_js` feature unified in from
+# `zip`'s getrandom dependency covers it (main-session
+# compile-verified). Note the version alignment: `oxttl` 0.2
+# requires `oxrdf` 0.3.x exactly, so `oxrdf` is declared as "0.3"
+# (not 0.2). The `sqlparser` crate (pure Rust, zero `unsafe` in its
+# sources, actively maintained — 0.62.0, wasm-compatible: no network
+# or filesystem dependencies) backs the SQL dump file importer in
+# `importer.rs` (CREATE TABLE / INSERT parsing). It is used with
+# default features only (`std` + `recursive-protection`; the optional
+# `bigdecimal`, `serde`, `visitor` and `derive-dialect` features stay
+# off, so `Value::Number` keeps its `String` payload). Transitive
+# dependencies: `log` and `recursive` only.
+[dependencies]
+csv = "1"
+rhai = "1"
+strsim = "0.11"
+md-5 = "0.10"
+sha1 = "0.10"
+data-encoding = "2"
+regex = "1"
+# Unicode General_Category lookup tables for GREL `unicodeType` /
+# `splitByCharType` (Java Character.getType categories). Chosen over
+# hand-rolling (see CONTRIBUTING.md): unicode-general-category 1.1.0
+# is actively maintained, generated from Unicode 16.0 data, and
+# no-std/wasm-safe.
+unicode-general-category = "1"
+# Unicode normalization forms (NFC/NFD/NFKC/NFKD) for GREL
+# `normalize()`'s form parameter (#7430 — beyond-parity extension).
+# unicode-normalization 0.1 (unicode-rs ecosystem: pure Rust, no
+# unsafe, no-std/wasm-safe, actively maintained). Chosen over
+# hand-rolling (see CONTRIBUTING.md).
+unicode-normalization = "0.1"
+# MARC 21 bibliographic record parsing (ISO 2709, MARCXML, MARCJSON,
+# MARC-8 decoding) for the field-aware MARC importer (#794/#3006).
+# Published on crates.io as `marcrs` (https://crates.io/crates/marcrs; pure
+# Rust, zero default dependencies, no unsafe, wasm32-clean per the
+# publisher's verification). Consumed as a versioned crates.io
+# dependency per project policy — never vendored. Currently 0.1.1
+# (0.1.0 → 0.1.1 taken at release; importer code re-verified against
+# it at integration). gzip/zstd features enabled for compressed .mrc
+# sources (both pure-Rust and wasm32-clean per the publisher's
+# verification; flate2 already resolves in the workspace via the
+# archive importer).
+marcrs = { version = "0.1.1", features = ["gzip", "zstd"] }
+# ORCID v3.0 schema parsing, iD validation, and record row conversion
+# (published on crates.io as `yorc`, https://crates.io/crates/yorc, MIT license).
+# Uses pure-Rust, wasm32-clean features only (excludes `blocking`/`ureq`).
+yorc = { version = "=0.1.0", default-features = false, features = ["id", "model", "xml", "json", "rows"] }
+# Direct dependency for the MARC importer's compressed-source handling
+# (the importer uses `ruzstd::StreamingDecoder` directly).
+# Already resolves in the workspace via marcrs's zstd feature; pure
+# Rust, wasm32-clean per the publisher's verification. If the importer
+# switches to marcrs's own compress module instead, this can be removed.
+ruzstd = "0.9"
+serde_json = { version = "1", features = ["preserve_order"] }
+roxmltree = "0.21"
+calamine = "0.40"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+oxttl = "0.2"
+oxrdf = "0.3"
+oxrdfxml = "0.2"
+oxjsonld = "0.2"
+sqlparser = "0.62"
+url = "2"
+# SPARQL query input module (light tier: parse + SQL translation).
+# spargebra 0.4 (oxigraph ecosystem; pure Rust parser, AST only —
+# no store, no endpoint, no update queries). spargebra 0.4.9 pins
+# oxrdf =0.3.6 exactly, matching this workspace's oxrdf 0.3 line
+# (adds only `peg` transitively). oxigraph's store crate is not used
+# (69 unsafe blocks in storage). Query scope: SPARQL SELECT input ->
+# translate to DuckDB SQL over RDF-imported data -> results grid.
+# Lockstep-maintenance caveat: spargebra and oxrdf versions must be
+# bumped together.
+spargebra = "0.4"
+# Character encoding decoding for the import path (#6597 — encoding
+# selection on import). encoding_rs 0.8 (WHATWG Encoding Standard:
+# pure Rust, no-std/wasm-capable, the standard maintained crate —
+# already resolves in the workspace at 0.8.44 transitively via
+# calamine, so declaring it directly adds zero new crates to the
+# build). Audit note: encoding_rs contains confined `unsafe` in its
+# UTF-8 fast paths (validated-then-unchecked conversions), compiled on
+# all targets including wasm32 — accepted per the same precedent as
+# the `tar` crate above; it is the upstream-audited standard decoder.
+encoding_rs = "0.8"
+# Statistical encoding detection for import bytes (#6597). chardetng
+# 1.0 (Henri Sivonen, the encoding_rs author; Apache-2.0 OR MIT; pure
+# Rust; used by Firefox and Ladybird). Audit notes: crates.io lists it
+# as passively-maintained (owner-approved with mitigants: mature,
+# browser-ecosystem, same author as encoding_rs); its only `unsafe` is
+# x86 SSE2 SIMD gated on cfg(target_feature = "sse2"), so it is NOT
+# compiled on wasm32 (scalar fallback) — wasm32-clean. Dependencies:
+# encoding_rs (already present), memchr and cfg-if (new, tiny); the
+# optional `multithreading` feature (rayon) is deliberately NOT
+# enabled — rayon is a wasm no-go. Pairs with encoding_rs: guess()
+# returns an encoding_rs::Encoding directly.
+chardetng = "1"
+# Metaphone3 phonetic keyer for clustering (OpenRefine's
+# Metaphone3Keyer). Uses the maintained `metaphone3` 0.2 crate
+# (kakserpom/metaphone3-rs; MIT; wasm32-clean; passes all 13
+# OpenRefine Metaphone3Tests.java vectors and 427K+ word corpora
+# across 4 modes). Caveats recorded in cluster.rs: port-of-a-port
+# chain (Lawrence Philips' Java Metaphone3 -> Go -> Rust), single
+# maintainer, US-centric corpora (non-English untested). Dual/triple
+# attribution (MIT kakserpom + BSD-3-Clause Douglas Clark 2019 +
+# BSD-3-Clause Lawrence Philips 2010) is in THIRD-PARTY-NOTICES.md.
+# Runtime dependency: smartstring (wasm32-clean); csv is dev-only.
+metaphone3 = "0.2"
+getrandom = { version = "0.4", features = ["wasm_js"] }
+zeroize = "1"
+
+# Optional Arrow IPC support (feature `arrow-ipc`). Targets the native
+# local-server deployment model (PWA + local server), where arrow-rs runs
+# server-side natively — zero WASM binary cost in the browser. Provides
+# Grid ↔ Arrow RecordBatch conversion and Arrow IPC file/stream
+# read/write for efficient data exchange with DuckDB native, Polars,
+# and other Arrow-ecosystem tools. Not compiled into WASM builds.
+arrow = { version = "60", optional = true, default-features = false, features = ["ipc"] }
+
+# Optional Parquet support (feature `parquet`). Requires `arrow-ipc`.
+# Reads/writes Parquet files via the arrow-rs RecordBatch interchange.
+# Version tracks arrow-rs (parquet 54 ↔ arrow 54).
+parquet = { version = "60", optional = true, default-features = false, features = ["arrow"] }
+
+# Optional native DuckDB bridge (feature `duckdb-native`). Requires
+# `arrow-ipc`. Native-only (C++ FFI — does not compile to WASM).
+# Loads grids into DuckDB via Arrow and runs SQL queries returning
+# results as Grids. Targets the local server deployment model.
+duckdb = { version = "1.2", optional = true, features = ["appender-arrow"] }
+
+[features]
+arrow-ipc = ["dep:arrow"]
+parquet = ["arrow-ipc", "dep:parquet"]
+duckdb-native = ["arrow-ipc", "dep:duckdb"]

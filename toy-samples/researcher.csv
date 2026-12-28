@@ -1,0 +1,13 @@
+paper_id,author,orcid,affiliation,year,title,doi_url,keywords,citations
+P-01,"  kim, mina  ","0000-0002-1825-0097","State Univ.",2022,"Open Data Cleaning Workflows","https://doi.org/10.5555/example.001","data cleaning; open source",14
+P-02,"Kim, Mina","https://orcid.org/0000-0002-1825-0097","State University",2023,"Evaluating Faceted  Browsing","https://doi.org/10.5555/example.002","facets; UX; &amp; HCI",9
+P-03,"patel, rohan","0000-0001-5109-3700","Tech Institute",2021,"Phonetic Keyers for Names","https://doi.org/10.5555/example.003","clustering; soundex",28
+P-04,"Patel, R.","0000-0001-5109-3700","Technology Institute",2022,"Beider-Morse in Rust","https://doi.org/10.5555/example.004","rust; phonetics",17
+P-05,"santos, elena","0000-0002-1694-233X","Coastal Univ",2020,"“Tidy” Archival Metadata","https://doi.org/10.5555/example.005","archives; metadata",33
+P-06,"Santos, Elena","0000-0002-1694-233x","Coastal University",2020,"Tidy Archival Metadata","https://doi.org/10.5555/example.005","archives; metadata",33
+P-07,"","0000-0002-1825-0097","State University",2024,"Anonymous Preprint","","preprint",0
+P-08,"okafor, chidi","0000-0001-2345-6789","Metro Research Lab",2023,"Reproducible Benchmarks","https://doi.org/10.5555/example.006","benchmarking — wasm",6
+P-09,"Okafor, Chidi","0000-0001-2345-6789","Metro Research Lab.",2024,"Browser Data Tools","https://doi.org/10.5555/example.007","wasm; duckdb",11
+P-10,"novak, petra","0000-0003-1415-9269","Central College",2021,"Entity Reconciliation at Scale","https://doi.org/10.5555/example.008","wikidata; recon",22
+P-11,"Novak, P.","0000-0003-1415-9269","Central  College",2022,"Schema Alignment Notes","https://doi.org/10.5555/example.009","recon; schema",
+P-12,"lee, daniel","0000-0002-9079-593X","State Univ.",2025,"Privacy-Preserving Exports","https://doi.org/10.5555/example.010","privacy; CSV",4

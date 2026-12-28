@@ -1,0 +1,11 @@
+holding_id	title	issn	branch	volume_range	format	status	last_checked	notes
+H-01	Journal of Archival Practice	1234-5678	Main Library	v.1-v.14	print	Active	2025-01-10	complete run
+H-02	journal of archival practice  	12345678	main library	v.1-v.14	Print	active	01/10/2025	duplicate?
+H-03	Cataloging &amp; Classification Review	2345-6789	East Branch	v.3-v.9	online	ACTIVE	2025-02-04	license renewed
+H-04	Digital Humanities Quarterly	3456-7890	West Branch	v.5-v.18	Online	active	2025-02-15	open access
+H-05	Metadata Standards Bulletin	4567-8901	Main Library	v.1-v.6	microform	Ceased	2025-03-01	needs digitization
+H-06	Metadata Standards Bulletin	4567-8901	Annex	v.7-v.8	Print	ceased	2025-03-02	
+H-07	Open Science Weekly	5678-9012	Science Lib	v.10-v.22	online	Active	2025-03-20	“embargo lifted”
+H-08	Rare Book Collector	6789-0123	Special Coll.	v.2-v.11	print	On hold	2025-04-05	water check
+H-09	Regional History Notes	7890-1234	East Branch		print	Missing	2025-04-12	missing vol info
+H-10	Library Systems Gazette	8901-2345	Main Library	v.1-v.4	Online	active	2025-05-01	migrated — OK

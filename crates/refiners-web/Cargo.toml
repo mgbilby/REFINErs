@@ -1,0 +1,81 @@
+[package]
+name = "refiners-web"
+version = "0.1.2"
+edition = "2021"
+publish = true
+license.workspace = true
+repository.workspace = true
+description = "Wasm harness for refiners-core in the browser (wasm-bindgen exports + OPFS persistence)"
+# The vendored DuckDB-WASM dist (~68 MiB) is committed to the git repo for
+# zero-node builds but far exceeds crates.io's 10 MiB upload cap; it is a
+# static asset served at build/serve time, never compiled into the crate.
+# Without it, DuckDB features self-gate as unavailable (documented behavior).
+exclude = ["static/vendor/"]
+
+[lib]
+# cdylib: the wasm artifact processed by the wasm-bindgen CLI.
+# rlib: so `cargo test -p refiners-web` works on the native target.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+refiners-core = { version = "0.1.0", path = "../refiners-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Pinned exactly to match the wasm-bindgen CLI version (0.2.130) used in
+# build.sh; the CLI and the crate version must match exactly.
+wasm-bindgen = "=0.2.130"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Browser-only deps (used exclusively by the cfg(wasm32) OPFS wrappers
+# and the recon fetch transport), kept out of native `cargo test`
+# builds.
+js-sys = "0.3"
+# Features: Window/Navigator/StorageManager for the OPFS wrappers and
+# quota estimates (plus StorageEstimate for the estimate dictionary);
+# Request/RequestInit/Headers/Response for the recon transport's
+# `fetch` (GET manifest, POST form queries) in recon_transport.rs;
+# FileSystemHandle/FileSystemFileHandle/FileSystemWritableFileStream/
+# WritableStream/File/Blob for the File System Access project
+# save/open pickers in fs_access.rs (the picker entry points themselves
+# go through js_sys::Reflect because web-sys gates them behind
+# --cfg=web_sys_unstable_apis — see the fs_access.rs module docs);
+# FileSystemHandleKind/FileSystemDirectoryHandle/FileSystemGetFileOptions
+# for the named-project management in projects.rs (all stable bindings:
+# directory iteration, kind(), get_file_handle_with_options);
+# Clipboard for the async clipboard write in clipboard.rs (secure
+# contexts only; the getter is Reflect-checked before use).
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Navigator",
+    "StorageManager",
+    "StorageEstimate",
+    "Request",
+    "RequestInit",
+    "RequestRedirect",
+    "RequestCache",
+    "RequestCredentials",
+    "ReferrerPolicy",
+    "Headers",
+    "Response",
+    "FileSystemHandle",
+    "FileSystemHandleKind",
+    "FileSystemFileHandle",
+    "FileSystemDirectoryHandle",
+    "FileSystemGetFileOptions",
+    "FileSystemWritableFileStream",
+    "Clipboard",
+    "WritableStream",
+    "File",
+    "Blob",
+] }
+# Required as a direct dependency by the #[wasm_bindgen] async fn macro.
+wasm-bindgen-futures = "0.4"
+# OPFS (Origin Private File System) access from Rust. Chosen over
+# `browser-fs` (0.1.0, marked unstable, less active) — see the sprint report.
+opfs = "0.3"
+
+[dev-dependencies]
+# Used only by history_json's tests to serialize histories in the exact
+# archive shape (history_to_json) for round-trip tests; never linked
+# into the wasm artifact.
+refiners-export = { version = "0.1.0", path = "../refiners-export" }

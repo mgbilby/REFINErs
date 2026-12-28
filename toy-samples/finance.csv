@@ -1,0 +1,13 @@
+txn_id,posting_date,vendor,account_code,cost_center,amount,currency,status,reference_email,memo
+TX-1001,"2025-01-05","  northwind cloud  ","6100","ENG-01",1250.00,USD,posted,"ap@example.org","Hosting &amp; DNS"
+TX-1002,"2025-01-05","Northwind Cloud Inc.","6100","eng-01",1250.00,usd,posted,"ap@example.org","duplicate check"
+TX-1003,"01/12/2025","Office Depot","6200","OPS-02",342.19,USD,pending,"supplies@example.org","  paper & toner  "
+TX-1004,"2025-01-18","office depot, inc","6200","OPS-02",89.95,USD,posted,"supplies@example.org",""
+TX-1005,"2025-01-22","Acme Legal LLP","6400","ADM-01",4800.00,USD,approved,"legal@example.org","“Q1 retainer”"
+TX-1006,"2025-01-25","Acme Legal","6400","ADM-01",-400.00,USD,posted,"legal@example.org","credit memo — refund"
+TX-1007,"2025-02-01","Globex Travel","6500","SLS-03",915.40,USD,pending,"travel@example.org","conference airfare"
+TX-1008,"2025-02-02","Globex Travel LLC","6500","sls-03",,USD,hold,"travel@example.org","missing receipt"
+TX-1009,"2025-02-10","BrightGrid Power","6300","FAC-01",678.00,USD,posted,"billing@example.org","utility bill"
+TX-1010,"2025-02-14","","6200","OPS-02",45.00,USD,posted,"misc@example.org","blank vendor"
+TX-1011,"2025-02-18","Delta Freight","6600","LOG-02",1120.75,EUR,pending,"freight@example.org","shipping"
+TX-1012,"2025-02-20","Delta Freight GmbH","6600","LOG-02",210.50,eur,posted,"freight@example.org","customs"

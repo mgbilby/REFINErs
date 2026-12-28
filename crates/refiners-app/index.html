@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>REFINErs</title>
+    <!-- PWA: installable + offline app shell (sw.js caches the shell;
+         see the caching strategy documented at the top of sw.js). -->
+    <link rel="manifest" href="manifest.json" />
+    <meta name="theme-color" content="#2d3e50" />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <!-- trunk copies these into dist/ alongside the built assets. -->
+    <link data-trunk rel="copy-file" href="manifest.json" />
+    <link data-trunk rel="copy-file" href="icon.svg" />
+    <link data-trunk rel="copy-file" href="sw.js" />
+    <!-- trunk build entry: compiles the refiners-app bin for
+         wasm32-unknown-unknown, runs wasm-bindgen, and injects the
+         loader script + wasm into this page. -->
+    <link data-trunk rel="rust" data-bin="refiners-app" href="Cargo.toml" />
+    <style>
+      body {
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        margin: 0;
+        padding: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- dioxus-web mounts the application on the element with id "main"
+         (its default root). -->
+    <div id="main"></div>
+    <script>
+      // PWA: register the service worker for offline app-shell caching.
+      // Requires a secure context (HTTPS or localhost); silently skipped
+      // elsewhere (file://, plain-HTTP LAN hosts).
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('sw.js').catch((err) => {
+            console.warn('service worker registration failed:', err);
+          });
+        });
+      }
+    </script>
+  </body>
+</html>

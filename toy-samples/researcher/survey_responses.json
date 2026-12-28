@@ -1,0 +1,12 @@
+[
+  {"resp_id": "Q-01", "cohort": "A", "consent": true, "score_ease": 5, "score_speed": 4, "comment": "Very clear &amp; fast"},
+  {"resp_id": "Q-02", "cohort": "a  ", "consent": true, "score_ease": 4, "score_speed": 5, "comment": "“Loved dark mode”"},
+  {"resp_id": "Q-03", "cohort": "B", "consent": true, "score_ease": 3, "score_speed": 3, "comment": "Needs better GREL help"},
+  {"resp_id": "Q-04", "cohort": "B", "consent": false, "score_ease": null, "score_speed": null, "comment": ""},
+  {"resp_id": "Q-05", "cohort": "A", "consent": true, "score_ease": 5, "score_speed": 5, "comment": "Export preview is helpful"},
+  {"resp_id": "Q-06", "cohort": "C", "consent": true, "score_ease": 2, "score_speed": 4, "comment": "Opening page felt busy — better now"},
+  {"resp_id": "Q-07", "cohort": "c", "consent": true, "score_ease": 4, "score_speed": 4, "comment": "  good clustering  "},
+  {"resp_id": "Q-08", "cohort": "A", "consent": true, "score_ease": 5, "score_speed": 4, "comment": "Zero install"},
+  {"resp_id": "Q-09", "cohort": "B", "consent": true, "score_ease": 3, "score_speed": 2, "comment": "Large CSV took a moment"},
+  {"resp_id": "Q-10", "cohort": "C", "consent": true, "score_ease": 4, "score_speed": 5, "comment": "Clean keyboard nav"}
+]

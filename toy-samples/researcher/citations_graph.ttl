@@ -1,0 +1,14 @@
+@prefix ex: <http://example.org/papers/> .
+@prefix dc: <http://purl.org/dc/terms/> .
+@prefix cito: <http://purl.org/spar/cito/> .
+
+ex:p1 dc:title "Open Data Cleaning Workflows" ; dc:creator "Kim, Mina" ; dc:issued "2022" ; cito:cites ex:p3 .
+ex:p2 dc:title "Evaluating Faceted Browsing" ; dc:creator "Kim, Mina" ; dc:issued "2023" ; cito:cites ex:p1 .
+ex:p3 dc:title "Phonetic Keyers for Names" ; dc:creator "Patel, Rohan" ; dc:issued "2021" .
+ex:p4 dc:title "Beider-Morse in Rust" ; dc:creator "Patel, Rohan" ; dc:issued "2022" ; cito:cites ex:p3 .
+ex:p5 dc:title "Tidy Archival Metadata" ; dc:creator "Santos, Elena" ; dc:issued "2020" .
+ex:p6 dc:title "Reproducible Benchmarks" ; dc:creator "Okafor, Chidi" ; dc:issued "2023" ; cito:cites ex:p4 .
+ex:p7 dc:title "Browser Data Tools" ; dc:creator "Okafor, Chidi" ; dc:issued "2024" ; cito:cites ex:p6 .
+ex:p8 dc:title "Entity Reconciliation at Scale" ; dc:creator "Novak, Petra" ; dc:issued "2021" .
+ex:p9 dc:title "Schema Alignment Notes" ; dc:creator "Novak, Petra" ; dc:issued "2022" ; cito:cites ex:p8 .
+ex:p10 dc:title "Privacy-Preserving Exports" ; dc:creator "Lee, Daniel" ; dc:issued "2025" ; cito:cites ex:p5 .

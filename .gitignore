@@ -1,0 +1,13 @@
+/target
+# Build artifacts — regenerate with crates/refiners-web/build.sh
+crates/refiners-web/static/refiners_web.wasm
+crates/refiners-web/static/pkg/
+# trunk build output — regenerate with crates/refiners-app/build.sh
+crates/refiners-app/dist/
+# Vendored DuckDB-WASM dist (~68 MiB) — committed to the repo so the
+# build needs zero npm/node dependencies. Files are static assets
+# served same-origin; provenance in VERSION (pinned + sha256).
+# scripts/fetch_duckdb.sh is a maintainer tool for updates, not a build step.
+# Compile-time symlink for wasm-bindgen module resolution — regenerated
+# by devserver/build scripts; points to ../refiners-web/static/duckdb-glue.js
+crates/refiners-app/duckdb-glue.js

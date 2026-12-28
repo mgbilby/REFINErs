@@ -1,0 +1,248 @@
+{
+  "viewport": "1280x800",
+  "console_errors": [],
+  "imports_passed": 30,
+  "imports_total": 30,
+  "results": [
+    {
+      "persona": "Librarian",
+      "file": "librarian.csv",
+      "format": "CSV",
+      "detected_select": "CSV",
+      "ok": true,
+      "status": "imported 12 rows via the Rust importer (history cleared) \u2014 detected: UTF-8 (heuristic)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Librarian",
+      "file": "librarian/marc_records.xml",
+      "format": "MARCXML",
+      "detected_select": "XML",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Librarian",
+      "file": "librarian/periodicals_holdings.tsv",
+      "format": "TSV",
+      "detected_select": "TSV (tab-separated)",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared) \u2014 detected: UTF-8 (heuristic)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Librarian",
+      "file": "librarian/authority_links.ttl",
+      "format": "RDF",
+      "detected_select": "RDF / Turtle (.ttl)",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Librarian",
+      "file": "librarian/shelf_audit_fixed.txt",
+      "format": "Fixed-width",
+      "detected_select": "Fixed-width text",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Government",
+      "file": "government.csv",
+      "format": "CSV",
+      "detected_select": "CSV",
+      "ok": true,
+      "status": "imported 12 rows via the Rust importer (history cleared) \u2014 detected: UTF-8 (heuristic)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Government",
+      "file": "government/foia_requests.json",
+      "format": "JSON",
+      "detected_select": "JSON",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Government",
+      "file": "government/public_meetings.xml",
+      "format": "XML",
+      "detected_select": "XML",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Government",
+      "file": "government/permits_export.sql",
+      "format": "SQL",
+      "detected_select": "SQL dump (.sql)",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Government",
+      "file": "government/budget_lines.tsv",
+      "format": "TSV",
+      "detected_select": "TSV (tab-separated)",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared) \u2014 detected: UTF-8 (heuristic)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Finance",
+      "file": "finance.csv",
+      "format": "CSV",
+      "detected_select": "CSV",
+      "ok": true,
+      "status": "imported 12 rows via the Rust importer (history cleared) \u2014 detected: UTF-8 (heuristic)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Finance",
+      "file": "finance/invoices.json",
+      "format": "JSON",
+      "detected_select": "JSON",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Finance",
+      "file": "finance/payroll_summary.tsv",
+      "format": "TSV",
+      "detected_select": "TSV (tab-separated)",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared) \u2014 detected: UTF-8 (heuristic)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Finance",
+      "file": "finance/chart_of_accounts.sql",
+      "format": "SQL",
+      "detected_select": "SQL dump (.sql)",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Finance",
+      "file": "finance/expense_claims.xml",
+      "format": "XML",
+      "detected_select": "XML",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Researcher",
+      "file": "researcher.csv",
+      "format": "CSV",
+      "detected_select": "CSV",
+      "ok": true,
+      "status": "imported 12 rows via the Rust importer (history cleared) \u2014 detected: UTF-8 (heuristic)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Researcher",
+      "file": "researcher/orcid_profiles.json",
+      "format": "JSON",
+      "detected_select": "JSON",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Researcher",
+      "file": "researcher/lab_measurements.tsv",
+      "format": "TSV",
+      "detected_select": "TSV (tab-separated)",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared) \u2014 detected: UTF-8 (heuristic)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Researcher",
+      "file": "researcher/citations_graph.ttl",
+      "format": "RDF",
+      "detected_select": "RDF / Turtle (.ttl)",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Researcher",
+      "file": "researcher/survey_responses.json",
+      "format": "JSON",
+      "detected_select": "JSON",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "General",
+      "file": "general.csv",
+      "format": "CSV",
+      "detected_select": "CSV",
+      "ok": true,
+      "status": "imported 12 rows via the Rust importer (history cleared) \u2014 detected: UTF-8 (heuristic)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "General",
+      "file": "general/book_club_votes.json",
+      "format": "JSON",
+      "detected_select": "JSON",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "General",
+      "file": "general/recipe_index.xml",
+      "format": "XML",
+      "detected_select": "XML",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "General",
+      "file": "general/community_inventory.tsv",
+      "format": "TSV",
+      "detected_select": "TSV (tab-separated)",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared) \u2014 detected: UTF-8 (heuristic)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "General",
+      "file": "general/club_roster_fixed.txt",
+      "format": "Fixed-width",
+      "detected_select": "Fixed-width text",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Data Engineer",
+      "file": "data-engineer.csv",
+      "format": "CSV",
+      "detected_select": "CSV",
+      "ok": true,
+      "status": "imported 12 rows via the Rust importer (history cleared) \u2014 detected: UTF-8 (heuristic)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Data Engineer",
+      "file": "data-engineer/api_logs.ndjson",
+      "format": "NDJSON",
+      "detected_select": "NDJSON / JSON Lines",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Data Engineer",
+      "file": "data-engineer/schema_registry.sql",
+      "format": "SQL",
+      "detected_select": "SQL dump (.sql)",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Data Engineer",
+      "file": "data-engineer/feature_flags.json",
+      "format": "JSON",
+      "detected_select": "JSON",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared)\nStorage & memory \u25be\n\u25cf online"
+    },
+    {
+      "persona": "Data Engineer",
+      "file": "data-engineer/etl_runs.tsv",
+      "format": "TSV",
+      "detected_select": "TSV (tab-separated)",
+      "ok": true,
+      "status": "imported 10 rows via the Rust importer (history cleared) \u2014 detected: UTF-8 (heuristic)\nStorage & memory \u25be\n\u25cf online"
+    }
+  ]
+}

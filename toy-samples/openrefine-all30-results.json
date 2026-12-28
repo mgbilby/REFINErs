@@ -1,0 +1,1615 @@
+{
+  "openrefine_version": {
+    "version": "3.10-SNAPSHOT",
+    "revision": "TRUNK",
+    "full_version": "3.10-SNAPSHOT [TRUNK]",
+    "full_name": "OpenRefine 3.10-SNAPSHOT [TRUNK]",
+    "java_vm_name": "OpenJDK 64-Bit Server VM",
+    "java_vm_version": "17.0.21.1+2-1-26.04.1-Ubuntu",
+    "java_runtime_name": "OpenJDK Runtime Environment",
+    "java_runtime_version": "17.0.21.1+2-1-26.04.1-Ubuntu",
+    "display_new_version_notice": "true",
+    "module_names": [
+      "core",
+      "database",
+      "jython",
+      "pc-axis",
+      "wikidata"
+    ]
+  },
+  "viewport": "1280x800",
+  "console_errors": [],
+  "console_error_count": 0,
+  "imports_passed": 30,
+  "imports_total": 30,
+  "results": [
+    {
+      "persona": "Librarian",
+      "file": "librarian.csv",
+      "format": "CSV",
+      "detected_parser": "CSV / TSV / separator-based files",
+      "ok": true,
+      "note": "12 rows \u00d7 8 cols (CSV / TSV / separator-based files)",
+      "grid": {
+        "project_id": "2350887852859",
+        "rows": 12,
+        "cols": 8,
+        "columns": [
+          "001",
+          "100$a",
+          "245$a",
+          "260$b",
+          "260$c",
+          "020$a",
+          "500$a",
+          "subject"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2350887852859",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Librarian",
+      "file": "librarian/marc_records.xml",
+      "format": "MARCXML",
+      "detected_parser": "XML files",
+      "ok": true,
+      "note": "59 rows \u00d7 8 cols (XML files)",
+      "grid": {
+        "project_id": "2594274318505",
+        "rows": 59,
+        "cols": 8,
+        "columns": [
+          "record - datafield - tag",
+          "record - datafield - ind1",
+          "record - datafield - ind2",
+          "record - datafield - subfield - code",
+          "record - datafield - subfield",
+          "record - leader",
+          "record - controlfield - tag",
+          "record - controlfield"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2594274318505",
+      "clicks": 4,
+      "dist_px": 1328.2,
+      "fitts_s": 1.72,
+      "est_human_s": 6.5,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Pick XML record node",
+          212.3,
+          0.33
+        ],
+        [
+          "Create project",
+          990.4,
+          0.877
+        ]
+      ]
+    },
+    {
+      "persona": "Librarian",
+      "file": "librarian/periodicals_holdings.tsv",
+      "format": "TSV",
+      "detected_parser": "CSV / TSV / separator-based files",
+      "ok": true,
+      "note": "10 rows \u00d7 9 cols (CSV / TSV / separator-based files)",
+      "grid": {
+        "project_id": "2513981527035",
+        "rows": 10,
+        "cols": 9,
+        "columns": [
+          "holding_id",
+          "title",
+          "issn",
+          "branch",
+          "volume_range",
+          "format",
+          "status",
+          "last_checked",
+          "notes"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2513981527035",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Librarian",
+      "file": "librarian/authority_links.ttl",
+      "format": "RDF",
+      "detected_parser": "RDF/Turtle files",
+      "ok": true,
+      "note": "10 rows \u00d7 5 cols (RDF/Turtle files)",
+      "grid": {
+        "project_id": "2516852059081",
+        "rows": 10,
+        "cols": 5,
+        "columns": [
+          "subject",
+          "http://schema.org/genre",
+          "http://purl.org/dc/terms/issued",
+          "http://purl.org/dc/terms/creator",
+          "http://purl.org/dc/terms/title"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2516852059081",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Librarian",
+      "file": "librarian/shelf_audit_fixed.txt",
+      "format": "Fixed-width",
+      "detected_parser": "Fixed-width field text files",
+      "ok": true,
+      "note": "10 rows \u00d7 6 cols (Fixed-width field text files)",
+      "grid": {
+        "project_id": "2423919665669",
+        "rows": 10,
+        "cols": 6,
+        "columns": [
+          "Column 1",
+          "Column 2",
+          "Column 3",
+          "Column 4",
+          "Column 5",
+          "Column 6"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2423919665669",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Government",
+      "file": "government.csv",
+      "format": "CSV",
+      "detected_parser": "CSV / TSV / separator-based files",
+      "ok": true,
+      "note": "12 rows \u00d7 9 cols (CSV / TSV / separator-based files)",
+      "grid": {
+        "project_id": "2446841247536",
+        "rows": 12,
+        "cols": 9,
+        "columns": [
+          "record_id",
+          "agency",
+          "vendor_name",
+          "contact_email",
+          "contact_phone",
+          "award_date",
+          "amount",
+          "city",
+          "notes"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2446841247536",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Government",
+      "file": "government/foia_requests.json",
+      "format": "JSON",
+      "detected_parser": "JSON files",
+      "ok": true,
+      "note": "10 rows \u00d7 9 cols (JSON files)",
+      "grid": {
+        "project_id": "2758479470195",
+        "rows": 10,
+        "cols": 9,
+        "columns": [
+          "_ - request_id",
+          "_ - agency",
+          "_ - requester",
+          "_ - received",
+          "_ - closed",
+          "_ - status",
+          "_ - fee_usd",
+          "_ - exempt",
+          "_ - contact_email"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2758479470195",
+      "clicks": 4,
+      "dist_px": 1308.1,
+      "fitts_s": 2.15,
+      "est_human_s": 6.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Pick JSON record '{'",
+          208.4,
+          0.764
+        ],
+        [
+          "Create project",
+          974.2,
+          0.873
+        ]
+      ]
+    },
+    {
+      "persona": "Government",
+      "file": "government/public_meetings.xml",
+      "format": "XML",
+      "detected_parser": "XML files",
+      "ok": true,
+      "note": "10 rows \u00d7 6 cols (XML files)",
+      "grid": {
+        "project_id": "2045238234219",
+        "rows": 10,
+        "cols": 6,
+        "columns": [
+          "meeting - id",
+          "meeting - committee",
+          "meeting - date",
+          "meeting - public",
+          "meeting - notes",
+          "meeting - attendees"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2045238234219",
+      "clicks": 4,
+      "dist_px": 1328.2,
+      "fitts_s": 1.72,
+      "est_human_s": 6.5,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Pick XML record node",
+          212.3,
+          0.33
+        ],
+        [
+          "Create project",
+          990.4,
+          0.877
+        ]
+      ]
+    },
+    {
+      "persona": "Government",
+      "file": "government/permits_export.sql",
+      "format": "SQL",
+      "detected_parser": "Line-based text files",
+      "ok": true,
+      "note": "19 rows \u00d7 1 cols (Line-based text files) [imported as raw text lines]",
+      "grid": {
+        "project_id": "2300735587317",
+        "rows": 19,
+        "cols": 1,
+        "columns": [
+          "Column 1"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2300735587317",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Government",
+      "file": "government/budget_lines.tsv",
+      "format": "TSV",
+      "detected_parser": "CSV / TSV / separator-based files",
+      "ok": true,
+      "note": "10 rows \u00d7 7 cols (CSV / TSV / separator-based files)",
+      "grid": {
+        "project_id": "2560313293435",
+        "rows": 10,
+        "cols": 7,
+        "columns": [
+          "line_id",
+          "fund",
+          "department",
+          "fy",
+          "budgeted",
+          "actual",
+          "notes"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2560313293435",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Finance",
+      "file": "finance.csv",
+      "format": "CSV",
+      "detected_parser": "CSV / TSV / separator-based files",
+      "ok": true,
+      "note": "12 rows \u00d7 10 cols (CSV / TSV / separator-based files)",
+      "grid": {
+        "project_id": "2480018667654",
+        "rows": 12,
+        "cols": 10,
+        "columns": [
+          "txn_id",
+          "posting_date",
+          "vendor",
+          "account_code",
+          "cost_center",
+          "amount",
+          "currency",
+          "status",
+          "reference_email",
+          "memo"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2480018667654",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Finance",
+      "file": "finance/invoices.json",
+      "format": "JSON",
+      "detected_parser": "JSON files",
+      "ok": true,
+      "note": "10 rows \u00d7 8 cols (JSON files)",
+      "grid": {
+        "project_id": "2718964702268",
+        "rows": 10,
+        "cols": 8,
+        "columns": [
+          "_ - invoice_id",
+          "_ - vendor",
+          "_ - subtotal",
+          "_ - tax",
+          "_ - currency",
+          "_ - due_date",
+          "_ - approved",
+          "_ - cost_center"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2718964702268",
+      "clicks": 4,
+      "dist_px": 1308.1,
+      "fitts_s": 2.15,
+      "est_human_s": 6.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Pick JSON record '{'",
+          208.4,
+          0.764
+        ],
+        [
+          "Create project",
+          974.2,
+          0.873
+        ]
+      ]
+    },
+    {
+      "persona": "Finance",
+      "file": "finance/payroll_summary.tsv",
+      "format": "TSV",
+      "detected_parser": "CSV / TSV / separator-based files",
+      "ok": true,
+      "note": "10 rows \u00d7 9 cols (CSV / TSV / separator-based files)",
+      "grid": {
+        "project_id": "2217920738667",
+        "rows": 10,
+        "cols": 9,
+        "columns": [
+          "emp_id",
+          "dept",
+          "pay_period",
+          "gross",
+          "deductions",
+          "net",
+          "bank_token",
+          "currency",
+          "notes"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2217920738667",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Finance",
+      "file": "finance/chart_of_accounts.sql",
+      "format": "SQL",
+      "detected_parser": "Line-based text files",
+      "ok": true,
+      "note": "17 rows \u00d7 1 cols (Line-based text files) [imported as raw text lines]",
+      "grid": {
+        "project_id": "2297768989423",
+        "rows": 17,
+        "cols": 1,
+        "columns": [
+          "Column 1"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2297768989423",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Finance",
+      "file": "finance/expense_claims.xml",
+      "format": "XML",
+      "detected_parser": "XML files",
+      "ok": true,
+      "note": "10 rows \u00d7 7 cols (XML files)",
+      "grid": {
+        "project_id": "2287874388472",
+        "rows": 10,
+        "cols": 7,
+        "columns": [
+          "claim - id",
+          "claim - employee",
+          "claim - category",
+          "claim - currency",
+          "claim - receipt",
+          "claim - date",
+          "claim - amount"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2287874388472",
+      "clicks": 4,
+      "dist_px": 1328.2,
+      "fitts_s": 1.72,
+      "est_human_s": 6.5,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Pick XML record node",
+          212.3,
+          0.33
+        ],
+        [
+          "Create project",
+          990.4,
+          0.877
+        ]
+      ]
+    },
+    {
+      "persona": "Researcher",
+      "file": "researcher.csv",
+      "format": "CSV",
+      "detected_parser": "CSV / TSV / separator-based files",
+      "ok": true,
+      "note": "12 rows \u00d7 9 cols (CSV / TSV / separator-based files)",
+      "grid": {
+        "project_id": "2285867082495",
+        "rows": 12,
+        "cols": 9,
+        "columns": [
+          "paper_id",
+          "author",
+          "orcid",
+          "affiliation",
+          "year",
+          "title",
+          "doi_url",
+          "keywords",
+          "citations"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2285867082495",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Researcher",
+      "file": "researcher/orcid_profiles.json",
+      "format": "JSON",
+      "detected_parser": "JSON files",
+      "ok": true,
+      "note": "10 rows \u00d7 6 cols (JSON files)",
+      "grid": {
+        "project_id": "1936871167646",
+        "rows": 10,
+        "cols": 6,
+        "columns": [
+          "_ - orcid",
+          "_ - name",
+          "_ - affiliation",
+          "_ - country",
+          "_ - works_count",
+          "_ - verified"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=1936871167646",
+      "clicks": 4,
+      "dist_px": 1308.1,
+      "fitts_s": 2.15,
+      "est_human_s": 6.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Pick JSON record '{'",
+          208.4,
+          0.764
+        ],
+        [
+          "Create project",
+          974.2,
+          0.873
+        ]
+      ]
+    },
+    {
+      "persona": "Researcher",
+      "file": "researcher/lab_measurements.tsv",
+      "format": "TSV",
+      "detected_parser": "CSV / TSV / separator-based files",
+      "ok": true,
+      "note": "10 rows \u00d7 8 cols (CSV / TSV / separator-based files)",
+      "grid": {
+        "project_id": "2482490429521",
+        "rows": 10,
+        "cols": 8,
+        "columns": [
+          "sample_id",
+          "temp_c",
+          "ph",
+          "conc_mg_l",
+          "replicate",
+          "flagged",
+          "recorded_at",
+          "sensor_note"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2482490429521",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Researcher",
+      "file": "researcher/citations_graph.ttl",
+      "format": "RDF",
+      "detected_parser": "RDF/Turtle files",
+      "ok": true,
+      "note": "10 rows \u00d7 5 cols (RDF/Turtle files)",
+      "grid": {
+        "project_id": "2089174113842",
+        "rows": 10,
+        "cols": 5,
+        "columns": [
+          "subject",
+          "http://purl.org/spar/cito/cites",
+          "http://purl.org/dc/terms/issued",
+          "http://purl.org/dc/terms/creator",
+          "http://purl.org/dc/terms/title"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2089174113842",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Researcher",
+      "file": "researcher/survey_responses.json",
+      "format": "JSON",
+      "detected_parser": "JSON files",
+      "ok": true,
+      "note": "10 rows \u00d7 6 cols (JSON files)",
+      "grid": {
+        "project_id": "1833844998291",
+        "rows": 10,
+        "cols": 6,
+        "columns": [
+          "_ - resp_id",
+          "_ - cohort",
+          "_ - consent",
+          "_ - score_ease",
+          "_ - score_speed",
+          "_ - comment"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=1833844998291",
+      "clicks": 4,
+      "dist_px": 1308.1,
+      "fitts_s": 2.15,
+      "est_human_s": 6.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Pick JSON record '{'",
+          208.4,
+          0.764
+        ],
+        [
+          "Create project",
+          974.2,
+          0.873
+        ]
+      ]
+    },
+    {
+      "persona": "General",
+      "file": "general.csv",
+      "format": "CSV",
+      "detected_parser": "CSV / TSV / separator-based files",
+      "ok": true,
+      "note": "12 rows \u00d7 8 cols (CSV / TSV / separator-based files)",
+      "grid": {
+        "project_id": "2054418020321",
+        "rows": 12,
+        "cols": 8,
+        "columns": [
+          "reg_id",
+          "full_name",
+          "email",
+          "city",
+          "state",
+          "signup_date",
+          "ticket_type",
+          "notes"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2054418020321",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "General",
+      "file": "general/book_club_votes.json",
+      "format": "JSON",
+      "detected_parser": "JSON files",
+      "ok": true,
+      "note": "10 rows \u00d7 6 cols (JSON files)",
+      "grid": {
+        "project_id": "1807235425933",
+        "rows": 10,
+        "cols": 6,
+        "columns": [
+          "_ - member",
+          "_ - title",
+          "_ - rating",
+          "_ - finished",
+          "_ - date",
+          "_ - notes"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=1807235425933",
+      "clicks": 4,
+      "dist_px": 1308.1,
+      "fitts_s": 2.15,
+      "est_human_s": 6.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Pick JSON record '{'",
+          208.4,
+          0.764
+        ],
+        [
+          "Create project",
+          974.2,
+          0.873
+        ]
+      ]
+    },
+    {
+      "persona": "General",
+      "file": "general/recipe_index.xml",
+      "format": "XML",
+      "detected_parser": "XML files",
+      "ok": true,
+      "note": "10 rows \u00d7 6 cols (XML files)",
+      "grid": {
+        "project_id": "2296280631150",
+        "rows": 10,
+        "cols": 6,
+        "columns": [
+          "recipe - id",
+          "recipe - title",
+          "recipe - cuisine",
+          "recipe - vegetarian",
+          "recipe - prep_min",
+          "recipe - notes"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2296280631150",
+      "clicks": 4,
+      "dist_px": 1328.2,
+      "fitts_s": 1.72,
+      "est_human_s": 6.5,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Pick XML record node",
+          212.3,
+          0.33
+        ],
+        [
+          "Create project",
+          990.4,
+          0.877
+        ]
+      ]
+    },
+    {
+      "persona": "General",
+      "file": "general/community_inventory.tsv",
+      "format": "TSV",
+      "detected_parser": "CSV / TSV / separator-based files",
+      "ok": true,
+      "note": "10 rows \u00d7 8 cols (CSV / TSV / separator-based files)",
+      "grid": {
+        "project_id": "2624725208408",
+        "rows": 10,
+        "cols": 8,
+        "columns": [
+          "item_id",
+          "category",
+          "item_name",
+          "location",
+          "qty",
+          "condition",
+          "checked_out",
+          "updated"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2624725208408",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "General",
+      "file": "general/club_roster_fixed.txt",
+      "format": "Fixed-width",
+      "detected_parser": "Fixed-width field text files",
+      "ok": true,
+      "note": "10 rows \u00d7 7 cols (Fixed-width field text files)",
+      "grid": {
+        "project_id": "2482946220696",
+        "rows": 10,
+        "cols": 7,
+        "columns": [
+          "Column 1",
+          "Column 2",
+          "Column 3",
+          "Column 4",
+          "Column 5",
+          "Column 6",
+          "Column 7"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2482946220696",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Data Engineer",
+      "file": "data-engineer.csv",
+      "format": "CSV",
+      "detected_parser": "CSV / TSV / separator-based files",
+      "ok": true,
+      "note": "12 rows \u00d7 9 cols (CSV / TSV / separator-based files)",
+      "grid": {
+        "project_id": "2234293422821",
+        "rows": 12,
+        "cols": 9,
+        "columns": [
+          "event_id",
+          "service",
+          "env",
+          "status_code",
+          "latency_ms",
+          "payload_url",
+          "user_email",
+          "ts",
+          "error_msg"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2234293422821",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Data Engineer",
+      "file": "data-engineer/api_logs.ndjson",
+      "format": "NDJSON",
+      "detected_parser": "JSON files",
+      "ok": true,
+      "note": "10 rows \u00d7 9 cols (JSON files)",
+      "grid": {
+        "project_id": "2736872981118",
+        "rows": 10,
+        "cols": 9,
+        "columns": [
+          "_ - trace_id",
+          "_ - service",
+          "_ - env",
+          "_ - status",
+          "_ - latency_ms",
+          "_ - ip",
+          "_ - method",
+          "_ - path",
+          "_ - error"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2736872981118",
+      "clicks": 4,
+      "dist_px": 1364.4,
+      "fitts_s": 2.18,
+      "est_human_s": 7.0,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Pick JSON record '{'",
+          239.9,
+          0.793
+        ],
+        [
+          "Create project",
+          999.0,
+          0.879
+        ]
+      ]
+    },
+    {
+      "persona": "Data Engineer",
+      "file": "data-engineer/schema_registry.sql",
+      "format": "SQL",
+      "detected_parser": "Line-based text files",
+      "ok": true,
+      "note": "18 rows \u00d7 1 cols (Line-based text files) [imported as raw text lines]",
+      "grid": {
+        "project_id": "2483361825664",
+        "rows": 18,
+        "cols": 1,
+        "columns": [
+          "Column 1"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2483361825664",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    },
+    {
+      "persona": "Data Engineer",
+      "file": "data-engineer/feature_flags.json",
+      "format": "JSON",
+      "detected_parser": "JSON files",
+      "ok": true,
+      "note": "10 rows \u00d7 6 cols (JSON files)",
+      "grid": {
+        "project_id": "2728914069293",
+        "rows": 10,
+        "cols": 6,
+        "columns": [
+          "_ - flag",
+          "_ - owner",
+          "_ - env",
+          "_ - rollout_pct",
+          "_ - enabled",
+          "_ - updated_at"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2728914069293",
+      "clicks": 4,
+      "dist_px": 1308.1,
+      "fitts_s": 2.15,
+      "est_human_s": 6.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Pick JSON record '{'",
+          208.4,
+          0.764
+        ],
+        [
+          "Create project",
+          974.2,
+          0.873
+        ]
+      ]
+    },
+    {
+      "persona": "Data Engineer",
+      "file": "data-engineer/etl_runs.tsv",
+      "format": "TSV",
+      "detected_parser": "CSV / TSV / separator-based files",
+      "ok": true,
+      "note": "10 rows \u00d7 8 cols (CSV / TSV / separator-based files)",
+      "grid": {
+        "project_id": "2077731302728",
+        "rows": 10,
+        "cols": 8,
+        "columns": [
+          "run_id",
+          "pipeline",
+          "rows_in",
+          "rows_out",
+          "duration_ms",
+          "status",
+          "error_code",
+          "started_at"
+        ]
+      },
+      "project_url": "http://127.0.0.1:3333/project?project=2077731302728",
+      "clicks": 3,
+      "dist_px": 938.1,
+      "fitts_s": 1.35,
+      "est_human_s": 4.9,
+      "steps": [
+        [
+          "Choose Files",
+          0.0,
+          0.05
+        ],
+        [
+          "Next",
+          125.5,
+          0.46
+        ],
+        [
+          "Create project",
+          812.6,
+          0.835
+        ]
+      ]
+    }
+  ],
+  "ingrid_tasks": [
+    {
+      "dataset": "general.csv",
+      "task": "Trim full_name + Undo/Redo",
+      "ok": true,
+      "note": "trimmed + undid + redid (2 entries)",
+      "clicks": 7,
+      "dist_px": 1331.0,
+      "fitts_s": 2.77,
+      "est_human_s": 11.2,
+      "steps": [
+        [
+          "Col menu (full_name)",
+          0.0,
+          0.05
+        ],
+        [
+          "Edit cells",
+          96.8,
+          0.4
+        ],
+        [
+          "Common transforms",
+          150.2,
+          0.456
+        ],
+        [
+          "Trim leading and trailing whitespace",
+          212.0,
+          0.545
+        ],
+        [
+          "Undo/Redo tab",
+          713.6,
+          0.745
+        ],
+        [
+          "Undo (base)",
+          120.3,
+          0.399
+        ],
+        [
+          "Redo (trim)",
+          38.1,
+          0.18
+        ]
+      ]
+    },
+    {
+      "dataset": "general.csv",
+      "task": "Sort ascending via column menu",
+      "ok": true,
+      "note": "sorted ascending via dialog",
+      "clicks": 3,
+      "dist_px": 397.8,
+      "fitts_s": 1.13,
+      "est_human_s": 4.7,
+      "steps": [
+        [
+          "Col menu (full_name)",
+          0.0,
+          0.05
+        ],
+        [
+          "Sort",
+          167.5,
+          0.499
+        ],
+        [
+          "Sort OK",
+          230.4,
+          0.576
+        ]
+      ]
+    },
+    {
+      "dataset": "general.csv",
+      "task": "Export CSV (menu -> CSV)",
+      "ok": true,
+      "note": "Export -> Comma-separated value",
+      "clicks": 2,
+      "dist_px": 122.3,
+      "fitts_s": 0.49,
+      "est_human_s": 2.9,
+      "steps": [
+        [
+          "Header Export",
+          0.0,
+          0.05
+        ],
+        [
+          "Comma-separated value",
+          122.3,
+          0.441
+        ]
+      ]
+    },
+    {
+      "dataset": "librarian.csv",
+      "task": "Cluster 100$a author column",
+      "ok": true,
+      "note": "Cluster and edit column \"100$a\" Find groups of different cell values t",
+      "clicks": 3,
+      "dist_px": 350.2,
+      "fitts_s": 1.0,
+      "est_human_s": 4.6,
+      "steps": [
+        [
+          "Col menu (100$a)",
+          0.0,
+          0.05
+        ],
+        [
+          "Edit cells",
+          96.8,
+          0.4
+        ],
+        [
+          "Cluster and edit",
+          253.4,
+          0.555
+        ]
+      ]
+    },
+    {
+      "dataset": "government.csv",
+      "task": "Text filter 'Acme' (vendor_name)",
+      "ok": false,
+      "note": "Text filter input not found",
+      "clicks": 2,
+      "dist_px": 72.6,
+      "fitts_s": 0.38,
+      "est_human_s": 2.8,
+      "steps": [
+        [
+          "Col menu (vendor_name)",
+          0.0,
+          0.05
+        ],
+        [
+          "Text filter",
+          72.6,
+          0.331
+        ]
+      ]
+    },
+    {
+      "dataset": "researcher.csv",
+      "task": "Col menu -> Facet -> Text facet",
+      "ok": true,
+      "note": "text facet opened on author",
+      "clicks": 3,
+      "dist_px": 205.5,
+      "fitts_s": 0.82,
+      "est_human_s": 4.4,
+      "steps": [
+        [
+          "Col menu (author)",
+          0.0,
+          0.05
+        ],
+        [
+          "Facet",
+          58.4,
+          0.317
+        ],
+        [
+          "Text facet",
+          147.0,
+          0.452
+        ]
+      ]
+    },
+    {
+      "dataset": "general.csv",
+      "task": "Transform dialog (toUppercase)",
+      "ok": false,
+      "note": "Transform... not found",
+      "clicks": 2,
+      "dist_px": 96.8,
+      "fitts_s": 0.45,
+      "est_human_s": 2.8,
+      "steps": [
+        [
+          "Col menu (full_name)",
+          0.0,
+          0.05
+        ],
+        [
+          "Edit cells",
+          96.8,
+          0.4
+        ]
+      ]
+    },
+    {
+      "dataset": "data-engineer.csv",
+      "task": "Toggle Rows <-> Records view",
+      "ok": true,
+      "note": "toggled records -> rows",
+      "clicks": 2,
+      "dist_px": 56.0,
+      "fitts_s": 0.4,
+      "est_human_s": 2.8,
+      "steps": [
+        [
+          "Show as: records",
+          0.0,
+          0.05
+        ],
+        [
+          "Show as: rows",
+          56.0,
+          0.347
+        ]
+      ]
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+@prefix ex: <http://example.org/catalog/> .
+@prefix dc: <http://purl.org/dc/terms/> .
+@prefix schema: <http://schema.org/> .
+
+ex:work1 dc:title "Pride and Prejudice" ; dc:creator "Austen, Jane" ; dc:issued "1813" ; schema:genre "Fiction" .
+ex:work2 dc:title "Jane Eyre" ; dc:creator "Brontë, Charlotte" ; dc:issued "1847" ; schema:genre "Gothic fiction" .
+ex:work3 dc:title "Frankenstein" ; dc:creator "Shelley, Mary" ; dc:issued "1818" ; schema:genre "Sci-Fi" .
+ex:work4 dc:title "Narrative of the Life" ; dc:creator "Douglass, Frederick" ; dc:issued "1845" ; schema:genre "Biography" .
+ex:work5 dc:title "The Souls of Black Folk" ; dc:creator "Du Bois, W. E. B." ; dc:issued "1903" ; schema:genre "Sociology" .
+ex:work6 dc:title "Mrs. Dalloway" ; dc:creator "Woolf, Virginia" ; dc:issued "1925" ; schema:genre "Modernism" .
+ex:work7 dc:title "Little Women" ; dc:creator "Alcott, Louisa May" ; dc:issued "1868" ; schema:genre "Classic fiction" .
+ex:work8 dc:title "Walden" ; dc:creator "Thoreau, Henry David" ; dc:issued "1854" ; schema:genre "Essay" .
+ex:work9 dc:title "The Awakening" ; dc:creator "Chopin, Kate" ; dc:issued "1899" ; schema:genre "Fiction" .
+ex:work10 dc:title "Passing" ; dc:creator "Larsen, Nella" ; dc:issued "1929" ; schema:genre "Fiction" .

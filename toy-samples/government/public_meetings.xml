@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<meetings>
+  <meeting><id>M-01</id><committee>Planning Board</committee><date>2025-01-08</date><attendees>42</attendees><public>true</public><notes>Zoning review &amp; Q1 map</notes></meeting>
+  <meeting><id>M-02</id><committee>planning board  </committee><date>2025-01-22</date><attendees>31</attendees><public>true</public><notes>Follow-up session</notes></meeting>
+  <meeting><id>M-03</id><committee>Budget Committee</committee><date>02/05/2025</date><attendees>18</attendees><public>true</public><notes>FY26 draft</notes></meeting>
+  <meeting><id>M-04</id><committee>Library Board</committee><date>2025-02-19</date><attendees>15</attendees><public>true</public><notes>“Summer reading” plan</notes></meeting>
+  <meeting><id>M-05</id><committee>IT Steering</committee><date>2025-03-03</date><attendees>9</attendees><public>false</public><notes>Security audit — closed</notes></meeting>
+  <meeting><id>M-06</id><committee>Transit Commission</committee><date>2025-03-17</date><attendees>55</attendees><public>true</public><notes>Route 4 update</notes></meeting>
+  <meeting><id>M-07</id><committee>Parks Advisory</committee><date>2025-04-01</date><attendees></attendees><public>true</public><notes>Missing headcount</notes></meeting>
+  <meeting><id>M-08</id><committee>Budget committee</committee><date>2025-04-14</date><attendees>27</attendees><public>true</public><notes>Public hearing</notes></meeting>
+  <meeting><id>M-09</id><committee>Ethics Panel</committee><date>2025-04-28</date><attendees>7</attendees><public>false</public><notes>Quarterly review</notes></meeting>
+  <meeting><id>M-10</id><committee>City Council</committee><date>2025-05-12</date><attendees>112</attendees><public>true</public><notes>Annual vote</notes></meeting>
+</meetings>
