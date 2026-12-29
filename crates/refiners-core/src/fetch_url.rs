@@ -570,8 +570,9 @@ mod tests {
         assert!(plan_url_fetches(&grid, 1, "value", Some(&[9])).is_err());
     }
 
+    // orchestrator maps responses and counts failures
     #[test]
-    fn orchestrator_maps_responses_and_counts_failures() {
+    fn orchestrator_maps_resps_cnts_failures() {
         let mock = MockFetcher::new();
         mock.respond("https://example.com/a", "body-a");
         mock.fail("https://example.com/b", "connection refused");
@@ -610,8 +611,9 @@ mod tests {
         );
     }
 
+    // orchestrator validates and forwards headers
     #[test]
-    fn orchestrator_validates_and_forwards_headers() {
+    fn orchestrator_vld_and_forwards_hdrs() {
         let mock = MockFetcher::new();
         let planned = vec![(0, "https://example.com/a".to_string())];
         mock.respond("https://example.com/a", "body-a");
@@ -638,8 +640,9 @@ mod tests {
         assert_eq!(mock.got.borrow().len(), 1);
     }
 
+    // orchestrator enforces the scheme whitelist
     #[test]
-    fn orchestrator_enforces_the_scheme_whitelist() {
+    fn orchestrator_enforces_scheme_whitelist() {
         let mock = MockFetcher::new();
         let planned = vec![
             (0, "file:///etc/passwd".to_string()),
@@ -659,8 +662,9 @@ mod tests {
         assert!(matches!(&report.values[0].1, CellValue::Error(m) if m.contains("rejected URL")));
     }
 
+    // url validation pins the accepted and rejected sets
     #[test]
-    fn url_validation_pins_the_accepted_and_rejected_sets() {
+    fn url_vld_pins_the_accepted_and_rej_sets() {
         // Accepted: http/https in any case, hosts with ports, IP
         // literals, query/fragment, internationalized paths, and a
         // host with no trailing slash (documented allowances).
@@ -804,8 +808,9 @@ mod tests {
         assert!(mock2.slept.borrow().is_empty());
     }
 
+    // redirect resolution handles rfc reference forms
     #[test]
-    fn redirect_resolution_handles_rfc_reference_forms() {
+    fn redirect_resolution_hnd_rfc_ref_forms() {
         let base = "https://example.com/a/b/page?old=1#old";
         let cases = [
             ("https://other.example/x", "https://other.example/x"),
@@ -831,8 +836,9 @@ mod tests {
         }
     }
 
+    // redirects are capped and cross origin headers are stripped
     #[test]
-    fn redirects_are_capped_and_cross_origin_headers_are_stripped() {
+    fn redirects_capped_cross_origin_hdrs() {
         let headers = vec![
             ("Authorization".to_string(), "Bearer secret".to_string()),
             ("X-Api-Key".to_string(), "secret".to_string()),

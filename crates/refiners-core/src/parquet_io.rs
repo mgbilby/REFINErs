@@ -95,14 +95,16 @@ pub fn read_parquet(path: &Path) -> Result<Grid, RefineError> {
         return record_batch_to_grid(&batches[0]);
     }
 
-    // Concatenate multiple record batches.
+    // Concatenate multiple record batches with exact pre-sized capacity.
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     let first = record_batch_to_grid(&batches[0])?;
-    let mut all_rows = first.rows().to_vec();
+    let mut all_rows = Vec::with_capacity(total_rows);
+    all_rows.extend_from_slice(first.rows());
     let column_model = first.column_model().clone();
 
     for batch in &batches[1..] {
         let grid = record_batch_to_grid(batch)?;
-        all_rows.extend(grid.rows().iter().cloned());
+        all_rows.extend_from_slice(grid.rows());
     }
 
     Grid::with_rows(column_model, all_rows)

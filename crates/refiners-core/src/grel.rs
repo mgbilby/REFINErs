@@ -161,12 +161,12 @@
 //! GREL controls take unevaluated expressions as arguments, which
 //! rhai native functions cannot receive (rhai evaluates arguments
 //! eagerly). They are therefore implemented by a rewriter
-//! (`rewrite_controls`) that translates GREL control syntax into
+//! (`rw_ctrl`) that translates GREL control syntax into
 //! rhai-native constructs before evaluation:
 //!
 //! | GREL form | Rewritten to | Semantics |
 //! |-----------|--------------|-----------|
-//! | `if(c, a, b)` | `grel_if(c, a, b)` (registered fn) | both branches evaluated **eagerly** (deviation: GREL's `if` is lazy); rhai's own `if c { a } else { b }` statement remains available for lazy conditionals |
+//! | `if(c, a, b)` | `({ let __grel_if_cond = (c); if !grel_is_null(__grel_if_cond) && grel_strict_bool(__grel_if_cond) { a } else { b } })` | **lazy short-circuit** via rhai's if-expression: `c` evaluated once; `true` evaluates only `a`, `false` or null (`()`) evaluates only `b`, and any other condition type (including error values) errors via `grel_strict_bool`; the temp name `__grel_if_cond` is reserved (documented collision limitation). Empty arguments or non-3 arities fall back to `grel_if(...)` |
 //! | `with(e1, v, e2)` | `({ let v = (e1); (e2) })` (block expression) | `e1` evaluated once, `e2` evaluated with `v` bound; faithful to GREL, and `v` may shadow outer variables |
 //! | `forEach(a, v, e)` / `map(a, v, e)` | `(a).map(\|v\| e)` | array of `e` per element; faithful to GREL (`map` is OpenRefine's alias control for `forEach`) |
 //! | `filter(a, v, test)` | `(a).filter(\|v\| test)` (rhai's built-in array filter) | keeps the elements whose `test` evaluates to Boolean true, faithful to OpenRefine's Filter control: a non-boolean test result (including null and error values) drops the element silently — rhai's built-in filter treats a non-bool closure result as false (`as_bool().unwrap_or(false)` in packages/array_basic.rs), matching master exactly; an error thrown inside `test` propagates in both; a non-array first argument errors in both. Deviations: an error VALUE as the first argument raises an evaluation error here (master propagates the value; same as our `forEach`); method-position calls are not rewritten |
@@ -180,10 +180,12 @@
 //! The rewriter only touches whole-word control names followed by
 //! `(` outside string literals, parses argument lists with
 //! balanced-paren/bracket/brace tracking, and rewrites arguments
-//! recursively, so controls nest. `if` is rewritten at any arity;
-//! the other controls require their exact arity and an
-//! identifier-shaped variable argument — malformed calls are left
-//! unrewritten and surface as ordinary rhai errors. It also rewrites
+//! recursively, so controls nest. Three-argument `if` rewrites to a
+//! lazy rhai if-expression; other non-empty arities (and empty
+//! arguments) fall back to `grel_if(...)` so existing arity/syntax
+//! errors are preserved. The other controls require their exact arity
+//! and an identifier-shaped variable argument — malformed calls are
+//! left unrewritten and surface as ordinary rhai errors. It also rewrites
 //! the GREL `null` literal to rhai's `()` (rhai reserves the word
 //! `null` and cannot parse it; master's Parser maps the identifier
 //! `null` to a null LiteralExpr), rewrites
@@ -781,7 +783,7 @@
 //!   evaluation error, surfaced as [`RefineError::Expression`].
 //! - `forRange` refuses ranges yielding more than 100,000 items
 //!   before allocating (matching the array-size limit).
-//! - The control rewriter (`rewrite_controls`) rejects expressions
+//! - The control rewriter (`rw_ctrl`) rejects expressions
 //!   over 10,000 chars or with control nesting deeper than 64
 //!   levels, so recursive rewriting cannot overflow the stack.
 //! - `lcm` caps its brute-force search at 1,000,000 iterations,
@@ -802,10 +804,11 @@
 use crate::data_extend::CellExtData;
 use crate::error::RefineError;
 use crate::grid::{Grid, Record};
+use crate::join::CrossLookupRegistry;
 use crate::recon::{Recon, ReconCandidate};
 use crate::row::Row;
 use crate::value::CellValue;
-use rhai::{Array, Dynamic, Engine, Map, Scope, FLOAT, INT};
+use rhai::{Array, Dynamic, Engine, Map, Scope, AST, FLOAT, INT};
 use unicode_general_category::{get_general_category, GeneralCategory};
 
 /// A date cell value exposed to expressions, keeping its type identity
@@ -871,7 +874,7 @@ const MAX_RANGE_ITEMS: INT = 100_000;
 /// rewriter.
 const MAX_EXPR_CHARS: usize = 10_000;
 /// Maximum nesting depth of controls rewritten by
-/// [`rewrite_controls`].
+/// [`rw_ctrl`].
 const MAX_CONTROL_DEPTH: usize = 64;
 
 /// Evaluates one GREL expression in the context of the cell at
@@ -884,33 +887,187 @@ const MAX_CONTROL_DEPTH: usize = 64;
 /// stored in a cell (arrays, maps) also yield
 /// [`RefineError::Expression`].
 pub fn eval(expr: &str, grid: &Grid, row: usize, col: usize) -> Result<CellValue, RefineError> {
-    let rewritten = rewrite_controls(expr)?;
-    let records = grid.records();
-    let row_record_indices = grid.row_record_indices();
+    eval_inner(expr, grid, row, col, None)
+}
+
+/// Evaluates one GREL expression with a caller-supplied
+/// [`CrossLookupRegistry`] so `cross(val, proj, col)` can query other
+/// registered projects using [`crate::join::CrossLookupIndex`].
+pub fn eval_with_cross(
+    expr: &str,
+    grid: &Grid,
+    row: usize,
+    col: usize,
+    reg: &CrossLookupRegistry,
+) -> Result<CellValue, RefineError> {
+    eval_inner(expr, grid, row, col, Some(reg))
+}
+
+fn eval_inner(
+    expr: &str,
+    grid: &Grid,
+    row: usize,
+    col: usize,
+    cross_reg: Option<&CrossLookupRegistry>,
+) -> Result<CellValue, RefineError> {
+    let rewritten = rw_ctrl(expr)?;
+    let needs = analyze_scope_needs(&rewritten);
+    let (records, row_record_indices) = if needs.needs_records() {
+        (grid.records(), grid.row_record_indices())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let capture = if needs.needs_row_at { Some(grid) } else { None };
+    let active_reg = if needs.needs_cross { cross_reg } else { None };
+    let self_grid = if needs.needs_cross { Some(grid) } else { None };
     let engine = build_engine(
-        row_at_capture(grid, &rewritten),
+        capture,
         &records,
         &row_record_indices,
+        needs.needs_record,
+        active_reg,
+        self_grid,
     );
-    let mut scope = build_scope_with_records(grid, row, col, &records, &row_record_indices)?;
+    let mut scope = build_scope_with_records(
+        grid,
+        row,
+        col,
+        &records,
+        &row_record_indices,
+        needs.needs_record,
+    )?;
     eval_rewritten(&engine, &mut scope, &rewritten)
 }
 
-/// Decides whether the engine needs the `rowAt` grid capture (issue
-/// #200): only when the rewritten expression references `rowAt`.
-/// The check is a plain substring search — a false positive (e.g.
-/// the text inside a string literal) only costs one unnecessary grid
-/// clone per engine build, while a direct `rowAt(...)` call can never
-/// be missed (the rewriter passes the identifier through verbatim).
-/// This keeps per-row `eval` loops (fetch-url planning calls `eval`
-/// once per row) from cloning the grid per row for expressions that
-/// never call `rowAt`.
-fn row_at_capture<'a>(grid: &'a Grid, rewritten: &str) -> Option<&'a Grid> {
-    if rewritten.contains("rowAt") {
-        Some(grid)
-    } else {
-        None
+/// Static summary of which scope bindings and grid captures a rewritten
+/// expression may reference. Skipping unused bindings avoids allocating
+/// per-row `Map`/`Array` structures and record metadata for simple
+/// expressions such as `value.trim()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ScopeNeeds {
+    needs_value: bool,
+    needs_cell: bool,
+    needs_row_index: bool,
+    needs_column_name: bool,
+    needs_pi: bool,
+    needs_row: bool,
+    needs_cells: bool,
+    needs_row_at: bool,
+    needs_record: bool,
+    needs_cross: bool,
+}
+
+impl ScopeNeeds {
+    /// Whether the expression may read the record model (`row.record`,
+    /// `row.recordIndex`, or `rowAt(i).record`).
+    fn needs_records(self) -> bool {
+        self.needs_row || self.needs_row_at || self.needs_record
     }
+}
+
+/// Scans a rewritten expression for references to top-level scope
+/// bindings, `rowAt`, `record`, and `cross`, skipping double-quoted
+/// string literals and dot-accessed property names (e.g. `obj.value`
+/// or `cells["row"]`). `record` and `cross` are matched both top-level
+/// and after `.` so `row.record.cells`, `rowAt(i).record`, and
+/// `value.cross(...)` are detected while `row.recordIndex` leaves
+/// `needs_record` false.
+///
+/// Backtick strings are intentionally not skipped so identifiers inside
+/// Rhai `${...}` interpolations are still discovered. False positives
+/// (such as shadowed locals or comments) are harmless — they only
+/// populate an unused binding.
+fn analyze_scope_needs(rewritten: &str) -> ScopeNeeds {
+    let mut needs = ScopeNeeds::default();
+    let bytes = rewritten.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut after_dot = false;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'"' {
+            // Skip double-quoted string literal (honoring backslash escapes).
+            i += 1;
+            while i < len {
+                let c = bytes[i];
+                i += 1;
+                if c == b'\\' && i < len {
+                    i += 1;
+                } else if c == b'"' {
+                    break;
+                }
+            }
+            after_dot = false;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &bytes[start..i];
+            match ident {
+                b"record" => needs.needs_record = true,
+                b"cross" => needs.needs_cross = true,
+                _ => {}
+            }
+            // Dot-accessed property names (e.g. `cell.value`, `obj.row`)
+            // are not top-level scope variable references.
+            if !after_dot {
+                match ident {
+                    b"value" => needs.needs_value = true,
+                    b"cell" => needs.needs_cell = true,
+                    b"rowIndex" => needs.needs_row_index = true,
+                    b"columnName" => needs.needs_column_name = true,
+                    b"PI" => needs.needs_pi = true,
+                    b"row" => needs.needs_row = true,
+                    b"cells" => needs.needs_cells = true,
+                    b"rowAt" => needs.needs_row_at = true,
+                    _ => {}
+                }
+            }
+            after_dot = false;
+            continue;
+        }
+        if b == b'.' {
+            // Range operators (`..` / `..=`) do not introduce a property access.
+            if i + 1 < len && bytes[i + 1] == b'.' {
+                i += 2;
+                after_dot = false;
+                continue;
+            }
+            after_dot = true;
+            i += 1;
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            after_dot = false;
+        }
+        i += 1;
+    }
+
+    needs
+}
+
+/// Rewrites GREL controls and validates expression syntax by compiling
+/// the Rhai AST only — without constructing the full function registry,
+/// touching a grid, or evaluating any rows.
+pub fn validate_syntax(expr: &str) -> Result<(), RefineError> {
+    if parse_fast_expr(expr).is_some() {
+        return Ok(());
+    }
+    let rewritten = rw_ctrl(expr)?;
+    let mut engine = Engine::new();
+    // Lazy 3-arg `if(...)` expands to a block-scoped `let` + `if`/`else`
+    // (~9–10 parser depth units per level); MAX_CONTROL_DEPTH (64) still
+    // rejects deeply nested controls before compilation.
+    engine.set_max_expr_depths(128, 32);
+    engine
+        .compile(&rewritten)
+        .map(|_| ())
+        .map_err(|e| RefineError::Expression(e.to_string()))
 }
 
 /// Evaluates `expr` for every row of `grid` in the context of column
@@ -945,41 +1102,299 @@ pub fn transform_column_with_options(
     expr: &str,
     options: &TransformOptions,
 ) -> Result<Vec<CellValue>, RefineError> {
+    preview_col_inner(grid, col, expr, options, grid.len(), None)
+}
+
+/// Like [`transform_column_with_options`], with a caller-supplied
+/// [`CrossLookupRegistry`] so `cross(val, proj, col)` can query other
+/// registered projects with cached lookup indices.
+pub fn transform_column_with_cross(
+    grid: &Grid,
+    col: usize,
+    expr: &str,
+    options: &TransformOptions,
+    reg: &CrossLookupRegistry,
+) -> Result<Vec<CellValue>, RefineError> {
+    preview_col_inner(grid, col, expr, options, grid.len(), Some(reg))
+}
+
+/// Like [`transform_column_with_options`], but returns only the
+/// `(row_idx, new_value)` pairs where the evaluated value differs from
+/// the existing cell value (`new_value != old_value`).
+///
+/// For canonical `FastExpr` forms, unchanged cells are detected
+/// directly on borrowed cell values and skipped with zero allocation
+/// (and `"value"` returns `Ok(Vec::new())` in O(1)). Bounds errors and
+/// invalid control syntax are still reported up front.
+pub fn transform_column_diff_with_options(
+    grid: &Grid,
+    col: usize,
+    expr: &str,
+    options: &TransformOptions,
+) -> Result<Vec<(usize, CellValue)>, RefineError> {
     let width = grid.column_model().len();
     if col >= width {
         return Err(RefineError::ColumnIndexOutOfBounds { index: col, len: width });
     }
-    let rewritten = rewrite_controls(expr)?;
-    // The record model is O(rows); compute it once for the whole
-    // transform instead of per row (single-cell `eval` recomputes it
-    // per call), and share it between the engine (the `rowAt`
-    // capture) and every row's scope.
-    let records = grid.records();
-    let row_record_indices = grid.row_record_indices();
+    if let Some(fast) = resolve_fast_expr(expr, grid) {
+        if matches!(fast, ResolvedFastExpr::Value) || grid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let changes = match fast {
+            ResolvedFastExpr::Value => Vec::new(),
+            ResolvedFastExpr::Trim => {
+                fast_diff_scan(grid, col, width, expr, options.on_error, |_, cur| {
+                    Ok(diff_trim(cur))
+                })?
+            }
+            ResolvedFastExpr::ToLowercase => {
+                fast_diff_scan(grid, col, width, expr, options.on_error, |_, cur| {
+                    Ok(diff_lower(cur))
+                })?
+            }
+            ResolvedFastExpr::ToUppercase => {
+                fast_diff_scan(grid, col, width, expr, options.on_error, |_, cur| {
+                    Ok(diff_upper(cur))
+                })?
+            }
+            ResolvedFastExpr::TrimLowercase => {
+                fast_diff_scan(grid, col, width, expr, options.on_error, |_, cur| {
+                    Ok(diff_trim_lower(cur))
+                })?
+            }
+            ResolvedFastExpr::TrimUppercase => {
+                fast_diff_scan(grid, col, width, expr, options.on_error, |_, cur| {
+                    Ok(diff_trim_upper(cur))
+                })?
+            }
+            ResolvedFastExpr::IfBlank(literal) => {
+                fast_diff_scan(grid, col, width, expr, options.on_error, |_, cur| {
+                    Ok(diff_if_blank(cur, literal))
+                })?
+            }
+            ResolvedFastExpr::IsBlank => {
+                fast_diff_scan(grid, col, width, expr, options.on_error, |_, cur| {
+                    Ok(diff_is_blank(cur))
+                })?
+            }
+            ResolvedFastExpr::CellsGet(target_col) => {
+                fast_diff_scan(grid, col, width, expr, options.on_error, |row_ref, cur| {
+                    diff_cells_get(row_ref, cur, target_col, width)
+                })?
+            }
+            ResolvedFastExpr::CellsGetValue(target_col) => {
+                fast_diff_scan(grid, col, width, expr, options.on_error, |row_ref, cur| {
+                    diff_cells_get_val(row_ref, cur, target_col, width)
+                })?
+            }
+            ResolvedFastExpr::If(cond, then_br, else_br) => {
+                fast_diff_scan(grid, col, width, expr, options.on_error, |_, cur| {
+                    Ok(diff_fast_if(cond, then_br, else_br, cur))
+                })?
+            }
+        };
+        return Ok(changes);
+    }
+    let rewritten = rw_ctrl(expr)?;
+    if grid.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let needs = analyze_scope_needs(&rewritten);
+    let (records, row_record_indices) = if needs.needs_records() {
+        (grid.records(), grid.row_record_indices())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let capture = if needs.needs_row_at { Some(grid) } else { None };
+    let self_grid = if needs.needs_cross { Some(grid) } else { None };
     let engine = build_engine(
-        row_at_capture(grid, &rewritten),
+        capture,
         &records,
         &row_record_indices,
+        needs.needs_record,
+        None,
+        self_grid,
     );
-    let mut values = Vec::with_capacity(grid.len());
-    for row in 0..grid.len() {
-        let mut scope =
-            build_scope_with_records(grid, row, col, &records, &row_record_indices)?;
-        match eval_cell(&engine, &mut scope, &rewritten) {
-            Ok(value) => values.push(value),
-            Err(failure) => match options.on_error {
-                OnError::FailFast => return Err(failure.into_fail_fast(row)),
-                OnError::KeepOriginal => {
-                    let original = grid
-                        .row(row)?
-                        .get(col)
-                        .map(|c| c.value().clone())
-                        .unwrap_or(CellValue::Null);
-                    values.push(original);
+    let ast = match engine.compile(&rewritten) {
+        Ok(ast) => ast,
+        Err(e) => {
+            let msg = e.to_string();
+            let mut changes = Vec::new();
+            for (row, row_ref) in grid.rows().iter().enumerate() {
+                let value = apply_cell_failure(
+                    grid,
+                    row,
+                    col,
+                    options.on_error,
+                    CellFailure::Eval(msg.clone()),
+                )?;
+                let current = row_ref
+                    .get(col)
+                    .map(|c| c.value())
+                    .unwrap_or(&CellValue::Null);
+                if &value != current {
+                    changes.push((row, value));
                 }
-                OnError::StoreError => values.push(CellValue::Error(failure.message().to_string())),
-                OnError::StoreBlank => values.push(CellValue::Null),
-            },
+            }
+            return Ok(changes);
+        }
+    };
+    let column_name_val = if needs.needs_column_name {
+        Some(Dynamic::from(grid.column_model().name(col)?.to_string()))
+    } else {
+        None
+    };
+
+    let mut scope = Scope::new();
+    let mut changes = Vec::new();
+    for (row, row_ref) in grid.rows().iter().enumerate() {
+        populate_scope(
+            &mut scope,
+            grid,
+            row,
+            col,
+            &records,
+            &row_record_indices,
+            needs,
+            column_name_val.as_ref(),
+        )?;
+        let value = match eval_cell_ast(&engine, &mut scope, &ast) {
+            Ok(value) => value,
+            Err(failure) => apply_cell_failure(grid, row, col, options.on_error, failure)?,
+        };
+        let current = row_ref
+            .get(col)
+            .map(|c| c.value())
+            .unwrap_or(&CellValue::Null);
+        if &value != current {
+            changes.push((row, value));
+        }
+    }
+    Ok(changes)
+}
+
+/// Compiles `expr` once and evaluates only rows `0..grid.len().min(limit)`
+/// of column `col`, keeping the full grid context for `cells`, `row`,
+/// and `rowAt` (and the record model when referenced).
+///
+/// The on-error policy matches [`transform_column_with_options`],
+/// including compile errors: under [`OnError::FailFast`] the first
+/// evaluated row reports the parse error, while
+/// [`OnError::KeepOriginal`], [`OnError::StoreError`], and
+/// [`OnError::StoreBlank`] degrade per row. If `limit == 0` or the
+/// grid is empty, control rewriting still runs and `Ok(Vec::new())` is
+/// returned without evaluating any rows.
+pub fn preview_column_with_options(
+    grid: &Grid,
+    col: usize,
+    expr: &str,
+    options: &TransformOptions,
+    limit: usize,
+) -> Result<Vec<CellValue>, RefineError> {
+    preview_col_inner(grid, col, expr, options, limit, None)
+}
+
+fn preview_col_inner(
+    grid: &Grid,
+    col: usize,
+    expr: &str,
+    options: &TransformOptions,
+    limit: usize,
+    cross_reg: Option<&CrossLookupRegistry>,
+) -> Result<Vec<CellValue>, RefineError> {
+    let width = grid.column_model().len();
+    if col >= width {
+        return Err(RefineError::ColumnIndexOutOfBounds { index: col, len: width });
+    }
+    let count = grid.len().min(limit);
+    if let Some(fast) = resolve_fast_expr(expr, grid) {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut fallback: Option<CompiledRhaiTransform> = None;
+        let mut values = Vec::with_capacity(count);
+        for (row, row_ref) in grid.rows()[..count].iter().enumerate() {
+            let value = match eval_fast_cell(fast, row_ref, col, width)? {
+                Some(value) => value,
+                None => eval_with_fallback(
+                    &mut fallback,
+                    expr,
+                    grid,
+                    row,
+                    col,
+                    options.on_error,
+                )?,
+            };
+            values.push(value);
+        }
+        return Ok(values);
+    }
+    let rewritten = rw_ctrl(expr)?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let needs = analyze_scope_needs(&rewritten);
+    // The record model is O(rows); compute it once only when `row`,
+    // `record`, or `rowAt` may actually read it.
+    let (records, row_record_indices) = if needs.needs_records() {
+        (grid.records(), grid.row_record_indices())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let capture = if needs.needs_row_at { Some(grid) } else { None };
+    let active_reg = if needs.needs_cross { cross_reg } else { None };
+    let self_grid = if needs.needs_cross { Some(grid) } else { None };
+    let engine = build_engine(
+        capture,
+        &records,
+        &row_record_indices,
+        needs.needs_record,
+        active_reg,
+        self_grid,
+    );
+    let ast = match engine.compile(&rewritten) {
+        Ok(ast) => ast,
+        Err(e) => {
+            let msg = e.to_string();
+            let mut values = Vec::with_capacity(count);
+            for row in 0..count {
+                values.push(apply_cell_failure(
+                    grid,
+                    row,
+                    col,
+                    options.on_error,
+                    CellFailure::Eval(msg.clone()),
+                )?);
+            }
+            return Ok(values);
+        }
+    };
+    let column_name_val = if needs.needs_column_name {
+        Some(Dynamic::from(grid.column_model().name(col)?.to_string()))
+    } else {
+        None
+    };
+
+    let mut scope = Scope::new();
+    let mut values = Vec::with_capacity(count);
+    for row in 0..count {
+        populate_scope(
+            &mut scope,
+            grid,
+            row,
+            col,
+            &records,
+            &row_record_indices,
+            needs,
+            column_name_val.as_ref(),
+        )?;
+        match eval_cell_ast(&engine, &mut scope, &ast) {
+            Ok(value) => values.push(value),
+            Err(failure) => {
+                values.push(apply_cell_failure(grid, row, col, options.on_error, failure)?);
+            }
         }
     }
     Ok(values)
@@ -996,9 +1411,10 @@ pub fn transform_column_with_options(
 /// non-matching row does not abort a fail-fast transform. The
 /// on-error policy applies to the evaluated rows exactly as in
 /// [`transform_column_with_options`]; the expression rewriting,
-/// engine and record model are computed once and shared across the
-/// subset, and record-mode scope (`row.record…`) works unchanged
-/// (record scope is mode-independent in this engine).
+/// compiled AST, engine, scope buffer, and (when needed) record model
+/// are computed once and shared across the subset, and record-mode
+/// scope (`row.record…`) works unchanged (record scope is
+/// mode-independent in this engine).
 ///
 /// Row indices are validated up front, so an out-of-range index
 /// fails before any evaluation. `rows` should hold distinct indices;
@@ -1022,40 +1438,1500 @@ pub fn transform_rows_with_options(
             });
         }
     }
-    let rewritten = rewrite_controls(expr)?;
-    // Same sharing as transform_column_with_options: the record model
-    // and the engine are computed once for the whole subset.
-    let records = grid.records();
-    let row_record_indices = grid.row_record_indices();
+    if let Some(fast) = resolve_fast_expr(expr, grid) {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut fallback: Option<CompiledRhaiTransform> = None;
+        let mut values = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let value = match eval_fast_cell(fast, grid.row(row)?, col, width)? {
+                Some(value) => value,
+                None => eval_with_fallback(
+                    &mut fallback,
+                    expr,
+                    grid,
+                    row,
+                    col,
+                    options.on_error,
+                )?,
+            };
+            values.push((row, value));
+        }
+        return Ok(values);
+    }
+    let rewritten = rw_ctrl(expr)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let needs = analyze_scope_needs(&rewritten);
+    // Same sharing as preview_column_with_options: compute the record
+    // model once only when `row` or `rowAt` may read it.
+    let (records, row_record_indices) = if needs.needs_records() {
+        (grid.records(), grid.row_record_indices())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let capture = if needs.needs_row_at { Some(grid) } else { None };
+    let self_grid = if needs.needs_cross { Some(grid) } else { None };
     let engine = build_engine(
-        row_at_capture(grid, &rewritten),
+        capture,
         &records,
         &row_record_indices,
+        needs.needs_record,
+        None,
+        self_grid,
     );
+    let ast = match engine.compile(&rewritten) {
+        Ok(ast) => ast,
+        Err(e) => {
+            let msg = e.to_string();
+            let mut values = Vec::with_capacity(rows.len());
+            for &row in rows {
+                let value = apply_cell_failure(
+                    grid,
+                    row,
+                    col,
+                    options.on_error,
+                    CellFailure::Eval(msg.clone()),
+                )?;
+                values.push((row, value));
+            }
+            return Ok(values);
+        }
+    };
+    let column_name_val = if needs.needs_column_name {
+        Some(Dynamic::from(grid.column_model().name(col)?.to_string()))
+    } else {
+        None
+    };
+
+    let mut scope = Scope::new();
     let mut values = Vec::with_capacity(rows.len());
     for &row in rows {
-        let mut scope =
-            build_scope_with_records(grid, row, col, &records, &row_record_indices)?;
-        match eval_cell(&engine, &mut scope, &rewritten) {
+        populate_scope(
+            &mut scope,
+            grid,
+            row,
+            col,
+            &records,
+            &row_record_indices,
+            needs,
+            column_name_val.as_ref(),
+        )?;
+        match eval_cell_ast(&engine, &mut scope, &ast) {
             Ok(value) => values.push((row, value)),
-            Err(failure) => match options.on_error {
-                OnError::FailFast => return Err(failure.into_fail_fast(row)),
-                OnError::KeepOriginal => {
-                    let original = grid
-                        .row(row)?
-                        .get(col)
-                        .map(|c| c.value().clone())
-                        .unwrap_or(CellValue::Null);
-                    values.push((row, original));
-                }
-                OnError::StoreError => {
-                    values.push((row, CellValue::Error(failure.message().to_string())))
-                }
-                OnError::StoreBlank => values.push((row, CellValue::Null)),
-            },
+            Err(failure) => {
+                let value = apply_cell_failure(grid, row, col, options.on_error, failure)?;
+                values.push((row, value));
+            }
         }
     }
     Ok(values)
+}
+
+/// Comparison operator supported by [`FastCond`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastCmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Pure-Rust condition supported by the zero-VM `if(cond, then, else)` path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastCond<'a> {
+    IsBlank,
+    IsNonBlank,
+    EqStr(&'a str),
+    NeStr(&'a str),
+    LenCmp(FastCmp, i64),
+    /// Numeric literal stored via `f64::to_bits` so `FastCond` keeps `Eq`.
+    NumCmp(FastCmp, u64),
+    Bool(bool),
+    Null,
+}
+
+/// Pure-Rust branch expression supported by the zero-VM `if(cond, then, else)` path.
+/// Only the taken branch is evaluated, preserving exact lazy short-circuiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastBranch<'a> {
+    Value,
+    Str(&'a str),
+    Bool(bool),
+    Null,
+    Int(i64),
+    Trim,
+    ToLowercase,
+    ToUppercase,
+    TrimLowercase,
+    TrimUppercase,
+    IsBlank,
+    IsNonBlank,
+    Length,
+    Substring(i64, Option<i64>),
+}
+
+/// Canonical spreadsheet expressions that can bypass Rhai AST
+/// compilation, `Scope` construction, and VM interpretation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastExpr<'a> {
+    Value,
+    Trim,
+    ToLowercase,
+    ToUppercase,
+    TrimLowercase,
+    TrimUppercase,
+    IfBlank(&'a str),
+    IsBlank,
+    CellsGet(&'a str),
+    CellsGetValue(&'a str),
+    If(FastCond<'a>, FastBranch<'a>, FastBranch<'a>),
+}
+
+/// A [`FastExpr`] with column names already resolved against the
+/// grid's column model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedFastExpr<'a> {
+    Value,
+    Trim,
+    ToLowercase,
+    ToUppercase,
+    TrimLowercase,
+    TrimUppercase,
+    IfBlank(&'a str),
+    IsBlank,
+    CellsGet(usize),
+    CellsGetValue(usize),
+    If(FastCond<'a>, FastBranch<'a>, FastBranch<'a>),
+}
+
+/// Parses a leading unescaped single- or double-quoted string literal
+/// (rejecting backslashes and ASCII control characters `< 0x20`),
+/// returning `(contents, remaining)`.
+fn parse_simple_quoted(s: &str) -> Option<(&str, &str)> {
+    let quote = match s.as_bytes().first()? {
+        b'"' => '"',
+        b'\'' => '\'',
+        _ => return None,
+    };
+    let after_open = &s[1..];
+    let close = after_open.find(quote)?;
+    let inner = &after_open[..close];
+    if inner.bytes().any(|b| b == b'\\' || b < 0x20) {
+        return None;
+    }
+    Some((inner, &after_open[close + 1..]))
+}
+
+/// Splits an argument list into exactly 3 non-empty top-level comma-separated
+/// slices, tracking balanced parentheses and simple quoted literals (rejecting
+/// backslashes and ASCII control chars inside quotes).
+fn split_three_args(s: &str) -> Option<(&str, &str, &str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut commas = [0usize; 2];
+    let mut cnt = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == b'\\' || b < 0x20 {
+                return None;
+            }
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+            }
+            b',' if depth == 0 => {
+                if cnt >= 2 {
+                    return None;
+                }
+                commas[cnt] = idx;
+                cnt += 1;
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() || depth != 0 || cnt != 2 {
+        return None;
+    }
+    let a = s[..commas[0]].trim();
+    let b = s[commas[0] + 1..commas[1]].trim();
+    let c = s[commas[1] + 1..].trim();
+    if a.is_empty() || b.is_empty() || c.is_empty() {
+        return None;
+    }
+    Some((a, b, c))
+}
+
+fn parse_fast_cmp(s: &str) -> Option<(FastCmp, &str)> {
+    let s = s.trim_start();
+    if let Some(r) = s.strip_prefix("==") {
+        Some((FastCmp::Eq, r.trim_start()))
+    } else if let Some(r) = s.strip_prefix("!=") {
+        Some((FastCmp::Ne, r.trim_start()))
+    } else if let Some(r) = s.strip_prefix("<=") {
+        Some((FastCmp::Le, r.trim_start()))
+    } else if let Some(r) = s.strip_prefix(">=") {
+        Some((FastCmp::Ge, r.trim_start()))
+    } else if let Some(r) = s.strip_prefix('<') {
+        Some((FastCmp::Lt, r.trim_start()))
+    } else if let Some(r) = s.strip_prefix('>') {
+        Some((FastCmp::Gt, r.trim_start()))
+    } else {
+        None
+    }
+}
+
+fn flip_cmp(op: FastCmp) -> FastCmp {
+    match op {
+        FastCmp::Eq => FastCmp::Eq,
+        FastCmp::Ne => FastCmp::Ne,
+        FastCmp::Lt => FastCmp::Gt,
+        FastCmp::Le => FastCmp::Ge,
+        FastCmp::Gt => FastCmp::Lt,
+        FastCmp::Ge => FastCmp::Le,
+    }
+}
+
+fn parse_fast_int(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.is_empty() || s.starts_with('+') {
+        return None;
+    }
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+fn parse_fast_num(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if s.is_empty() || s.starts_with('+') {
+        return None;
+    }
+    let body = s.strip_prefix('-').unwrap_or(s);
+    if body.is_empty() || body.starts_with('.') || body.ends_with('.') {
+        return None;
+    }
+    let mut dot = false;
+    for &b in body.as_bytes() {
+        if b == b'.' {
+            if dot {
+                return None;
+            }
+            dot = true;
+        } else if !b.is_ascii_digit() {
+            return None;
+        }
+    }
+    let val = s.parse::<f64>().ok()?;
+    val.is_finite().then_some(val)
+}
+
+fn parse_fast_cond(s: &str) -> Option<FastCond<'_>> {
+    match s {
+        "isBlank(value)" | "value.isBlank()" => return Some(FastCond::IsBlank),
+        "isNonBlank(value)" | "value.isNonBlank()" => return Some(FastCond::IsNonBlank),
+        "true" => return Some(FastCond::Bool(true)),
+        "false" => return Some(FastCond::Bool(false)),
+        "null" => return Some(FastCond::Null),
+        _ => {}
+    }
+    if let Some(rest) = s.strip_prefix("value") {
+        if let Some(after_len) = rest
+            .strip_prefix(".length()")
+            .map(str::trim_start)
+        {
+            let (op, rhs) = parse_fast_cmp(after_len)?;
+            return Some(FastCond::LenCmp(op, parse_fast_int(rhs)?));
+        }
+        let first = rest.as_bytes().first().copied()?;
+        if matches!(first, b' ' | b'\t' | b'=' | b'!' | b'<' | b'>') {
+            let (op, rhs) = parse_fast_cmp(rest)?;
+            if matches!(op, FastCmp::Eq | FastCmp::Ne) {
+                if let Some((lit, rem)) = parse_simple_quoted(rhs) {
+                    if rem.is_empty() {
+                        return Some(if op == FastCmp::Eq {
+                            FastCond::EqStr(lit)
+                        } else {
+                            FastCond::NeStr(lit)
+                        });
+                    }
+                    return None;
+                }
+            }
+            let num = parse_fast_num(rhs)?;
+            return Some(FastCond::NumCmp(op, num.to_bits()));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("length(value)") {
+        let (op, rhs) = parse_fast_cmp(rest)?;
+        return Some(FastCond::LenCmp(op, parse_fast_int(rhs)?));
+    }
+    if let Some((lit, rest)) = parse_simple_quoted(s) {
+        let (op, rhs) = parse_fast_cmp(rest)?;
+        if rhs == "value" && matches!(op, FastCmp::Eq | FastCmp::Ne) {
+            return Some(if op == FastCmp::Eq {
+                FastCond::EqStr(lit)
+            } else {
+                FastCond::NeStr(lit)
+            });
+        }
+        return None;
+    }
+    for op_str in ["==", "!=", "<=", ">=", "<", ">"] {
+        if let Some(idx) = s.find(op_str) {
+            let lhs = s[..idx].trim();
+            let rhs = s[idx + op_str.len()..].trim();
+            if rhs == "value" {
+                let (op, _) = parse_fast_cmp(op_str)?;
+                let num = parse_fast_num(lhs)?;
+                return Some(FastCond::NumCmp(flip_cmp(op), num.to_bits()));
+            }
+        }
+    }
+    None
+}
+
+fn parse_substring_args(s: &str) -> Option<(i64, Option<i64>)> {
+    if let Some((a, b)) = s.split_once(',') {
+        Some((parse_fast_int(a)?, Some(parse_fast_int(b)?)))
+    } else {
+        Some((parse_fast_int(s)?, None))
+    }
+}
+
+fn parse_fast_branch(s: &str) -> Option<FastBranch<'_>> {
+    match s {
+        "value" => return Some(FastBranch::Value),
+        "true" => return Some(FastBranch::Bool(true)),
+        "false" => return Some(FastBranch::Bool(false)),
+        "null" => return Some(FastBranch::Null),
+        "value.trim()" => return Some(FastBranch::Trim),
+        "value.toLowercase()" => return Some(FastBranch::ToLowercase),
+        "value.toUppercase()" => return Some(FastBranch::ToUppercase),
+        "value.trim().toLowercase()" => return Some(FastBranch::TrimLowercase),
+        "value.trim().toUppercase()" => return Some(FastBranch::TrimUppercase),
+        "isBlank(value)" | "value.isBlank()" => return Some(FastBranch::IsBlank),
+        "isNonBlank(value)" | "value.isNonBlank()" => return Some(FastBranch::IsNonBlank),
+        "length(value)" | "value.length()" => return Some(FastBranch::Length),
+        _ => {}
+    }
+    if let Some((lit, rem)) = parse_simple_quoted(s) {
+        if rem.is_empty() {
+            return Some(FastBranch::Str(lit));
+        }
+        return None;
+    }
+    if let Some(rest) = s
+        .strip_prefix("value.substring(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let (from, to) = parse_substring_args(rest)?;
+        return Some(FastBranch::Substring(from, to));
+    }
+    if let Some(rest) = s
+        .strip_prefix("substring(value,")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let (from, to) = parse_substring_args(rest)?;
+        return Some(FastBranch::Substring(from, to));
+    }
+    if let Some(n) = parse_fast_int(s) {
+        return Some(FastBranch::Int(n));
+    }
+    None
+}
+
+fn parse_if_fast(s: &str) -> Option<FastExpr<'_>> {
+    let body = s.strip_prefix("if(")?.strip_suffix(')')?;
+    // Preserve exact rejection of leading whitespace after `if(`.
+    if body.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (cond_s, then_s, else_s) = split_three_args(body)?;
+    let cond = parse_fast_cond(cond_s)?;
+    let then_br = parse_fast_branch(then_s)?;
+    let else_br = parse_fast_branch(else_s)?;
+    Some(FastExpr::If(cond, then_br, else_br))
+}
+
+/// Recognizes exact canonical expressions eligible for the pure-Rust
+/// VM bypass. Any non-matching syntax, whitespace edge case, escape
+/// sequence, control character, or oversized input returns `None` so
+/// the caller falls back to `rw_ctrl` + Rhai.
+fn parse_fast_expr(expr: &str) -> Option<FastExpr<'_>> {
+    if expr.len() > MAX_EXPR_CHARS {
+        return None;
+    }
+    let s = expr.trim();
+    match s {
+        "value" => return Some(FastExpr::Value),
+        "value.trim()" => return Some(FastExpr::Trim),
+        "value.toLowercase()" => return Some(FastExpr::ToLowercase),
+        "value.toUppercase()" => return Some(FastExpr::ToUppercase),
+        "value.trim().toLowercase()" => return Some(FastExpr::TrimLowercase),
+        "value.trim().toUppercase()" => return Some(FastExpr::TrimUppercase),
+        "isBlank(value)" | "value.isBlank()" => return Some(FastExpr::IsBlank),
+        _ => {}
+    }
+    if let Some(rest) = s
+        .strip_prefix("if(isBlank(value),")
+        .or_else(|| s.strip_prefix("if(value.isBlank(),"))
+    {
+        let rest_sp = rest.trim_start_matches(' ');
+        if let Some((lit, after_lit)) = parse_simple_quoted(rest_sp) {
+            if let Some(after_comma) = after_lit.strip_prefix(',') {
+                if after_comma.trim_start_matches(' ') == "value)" {
+                    return Some(FastExpr::IfBlank(lit));
+                }
+            }
+        }
+    }
+    if s.starts_with("if(") {
+        return parse_if_fast(s);
+    }
+    if let Some(rest) = s.strip_prefix("cells[") {
+        let (col_name, rest) = parse_simple_quoted(rest)?;
+        return match rest {
+            "]" => Some(FastExpr::CellsGet(col_name)),
+            "].value" => Some(FastExpr::CellsGetValue(col_name)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Parses `expr` as a [`FastExpr`] and resolves column-lookup names
+/// once up front against `grid.column_model()`. Missing columns return
+/// `None` so the expression falls back to Rhai.
+fn resolve_fast_expr<'a>(expr: &'a str, grid: &Grid) -> Option<ResolvedFastExpr<'a>> {
+    match parse_fast_expr(expr)? {
+        FastExpr::Value => Some(ResolvedFastExpr::Value),
+        FastExpr::Trim => Some(ResolvedFastExpr::Trim),
+        FastExpr::ToLowercase => Some(ResolvedFastExpr::ToLowercase),
+        FastExpr::ToUppercase => Some(ResolvedFastExpr::ToUppercase),
+        FastExpr::TrimLowercase => Some(ResolvedFastExpr::TrimLowercase),
+        FastExpr::TrimUppercase => Some(ResolvedFastExpr::TrimUppercase),
+        FastExpr::IfBlank(lit) => Some(ResolvedFastExpr::IfBlank(lit)),
+        FastExpr::IsBlank => Some(ResolvedFastExpr::IsBlank),
+        FastExpr::CellsGet(col_name) => {
+            let target = grid.column_model().names().iter().position(|n| n == col_name)?;
+            Some(ResolvedFastExpr::CellsGet(target))
+        }
+        FastExpr::CellsGetValue(col_name) => {
+            let target = grid.column_model().names().iter().position(|n| n == col_name)?;
+            Some(ResolvedFastExpr::CellsGetValue(target))
+        }
+        FastExpr::If(cond, then_br, else_br) => Some(ResolvedFastExpr::If(cond, then_br, else_br)),
+    }
+}
+
+/// Exact ASCII subset of Unicode `White_Space` (U+0009..=U+000D,
+/// including vertical tab U+000B, and U+0020).
+#[inline]
+fn is_ascii_grel_whitespace(b: u8) -> bool {
+    b == b' ' || (0x09..=0x0D).contains(&b)
+}
+
+/// Byte-level ASCII trim fast path that delegates to `str::trim()` if
+/// the leading or trailing remaining byte is non-ASCII, preserving
+/// exact Rust/GREL Unicode whitespace semantics.
+#[inline]
+fn fast_trim_slice(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) {
+        if first > b' ' && last > b' ' && (first | last) < 0x80 {
+            return s;
+        }
+    } else {
+        return s;
+    }
+    let mut start = 0;
+    while start < bytes.len() && is_ascii_grel_whitespace(bytes[start]) {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && is_ascii_grel_whitespace(bytes[end - 1]) {
+        end -= 1;
+    }
+    let trimmed = &s[start..end];
+    if start < end && (bytes[start] | bytes[end - 1]) & 0x80 != 0 {
+        trimmed.trim()
+    } else {
+        trimmed
+    }
+}
+
+/// Outcome of a single-pass ASCII case scan that also checks for non-ASCII bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaseScan {
+    Unchanged,
+    AsciiNeedsConvert,
+    NonAscii,
+}
+
+/// Single-pass branchless scan checking both ASCII-ness and uppercase ASCII bytes.
+#[inline]
+fn scan_lower(s: &str) -> CaseScan {
+    let mut or_all = 0u8;
+    let mut needs = false;
+    for &b in s.as_bytes() {
+        or_all |= b;
+        needs |= b.is_ascii_uppercase();
+    }
+    if or_all & 0x80 != 0 {
+        CaseScan::NonAscii
+    } else if needs {
+        CaseScan::AsciiNeedsConvert
+    } else {
+        CaseScan::Unchanged
+    }
+}
+
+/// Single-pass branchless scan checking both ASCII-ness and lowercase ASCII bytes.
+#[inline]
+fn scan_upper(s: &str) -> CaseScan {
+    let mut or_all = 0u8;
+    let mut needs = false;
+    for &b in s.as_bytes() {
+        or_all |= b;
+        needs |= b.is_ascii_lowercase();
+    }
+    if or_all & 0x80 != 0 {
+        CaseScan::NonAscii
+    } else if needs {
+        CaseScan::AsciiNeedsConvert
+    } else {
+        CaseScan::Unchanged
+    }
+}
+
+#[inline]
+fn is_lower_unicode(s: &str) -> bool {
+    s.chars().all(|c| {
+        let mut it = c.to_lowercase();
+        it.next() == Some(c) && it.next().is_none()
+    })
+}
+
+#[inline]
+fn is_upper_unicode(s: &str) -> bool {
+    s.chars().all(|c| {
+        let mut it = c.to_uppercase();
+        it.next() == Some(c) && it.next().is_none()
+    })
+}
+
+/// Returns `true` when `s.to_lowercase()` is guaranteed to equal `s`.
+/// Uses a single-pass ASCII byte scan and a conservative per-char check
+/// for non-ASCII strings (including Greek sigma `Σ` and titlecase chars).
+#[cfg(test)]
+#[inline]
+fn is_already_lowercase(s: &str) -> bool {
+    match scan_lower(s) {
+        CaseScan::Unchanged => true,
+        CaseScan::AsciiNeedsConvert => false,
+        CaseScan::NonAscii => is_lower_unicode(s),
+    }
+}
+
+/// Returns `true` when `s.to_uppercase()` is guaranteed to equal `s`.
+/// Uses a single-pass ASCII byte scan and a conservative per-char check
+/// for non-ASCII strings.
+#[cfg(test)]
+#[inline]
+fn is_already_uppercase(s: &str) -> bool {
+    match scan_upper(s) {
+        CaseScan::Unchanged => true,
+        CaseScan::AsciiNeedsConvert => false,
+        CaseScan::NonAscii => is_upper_unicode(s),
+    }
+}
+
+/// ASCII fast path for `str::to_lowercase()` with full Unicode
+/// fallback for non-ASCII strings.
+#[cfg(test)]
+#[inline]
+fn fast_to_lowercase(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_lowercase()
+    }
+}
+
+/// ASCII fast path for `str::to_uppercase()` with full Unicode
+/// fallback for non-ASCII strings.
+#[cfg(test)]
+#[inline]
+fn fast_to_uppercase(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_ascii_uppercase()
+    } else {
+        s.to_uppercase()
+    }
+}
+
+/// Evaluates one row under a [`ResolvedFastExpr`].
+///
+/// Returns:
+/// - `Ok(Some(value))` when handled with exact Rhai parity.
+/// - `Ok(None)` when the cell's value triggers an error path in Rhai
+///   (e.g. `trim()` on a `Number`/`Boolean`/`Date`, or `cells["c"].value`
+///   on a non-null scalar), signaling the caller to invoke the lazy
+///   Rhai fallback so error messages and `OnError` behavior are exact.
+/// - `Err(e)` for structural bounds errors.
+fn eval_fast_cell(
+    fast: ResolvedFastExpr<'_>,
+    row_ref: &Row,
+    col: usize,
+    width: usize,
+) -> Result<Option<CellValue>, RefineError> {
+    let current = row_ref
+        .get(col)
+        .ok_or(RefineError::ColumnIndexOutOfBounds { index: col, len: width })?
+        .value();
+
+    match fast {
+        ResolvedFastExpr::Value => Ok(Some(current.clone())),
+        ResolvedFastExpr::Trim => match current {
+            CellValue::String(s) => {
+                let trimmed = fast_trim_slice(s);
+                if trimmed.len() == s.len() {
+                    Ok(Some(CellValue::String(s.clone())))
+                } else {
+                    Ok(Some(CellValue::String(trimmed.to_string())))
+                }
+            }
+            CellValue::Null | CellValue::Error(_) => Ok(Some(current.clone())),
+            CellValue::Number(_) | CellValue::Boolean(_) | CellValue::Date(_) => Ok(None),
+        },
+        ResolvedFastExpr::ToLowercase => match current {
+            CellValue::String(s) => match scan_lower(s) {
+                CaseScan::Unchanged => Ok(Some(CellValue::String(s.clone()))),
+                CaseScan::AsciiNeedsConvert => Ok(Some(CellValue::String(s.to_ascii_lowercase()))),
+                CaseScan::NonAscii => {
+                    if is_lower_unicode(s) {
+                        Ok(Some(CellValue::String(s.clone())))
+                    } else {
+                        Ok(Some(CellValue::String(s.to_lowercase())))
+                    }
+                }
+            },
+            CellValue::Null | CellValue::Error(_) => Ok(Some(current.clone())),
+            CellValue::Number(_) | CellValue::Boolean(_) | CellValue::Date(_) => Ok(None),
+        },
+        ResolvedFastExpr::ToUppercase => match current {
+            CellValue::String(s) => match scan_upper(s) {
+                CaseScan::Unchanged => Ok(Some(CellValue::String(s.clone()))),
+                CaseScan::AsciiNeedsConvert => Ok(Some(CellValue::String(s.to_ascii_uppercase()))),
+                CaseScan::NonAscii => {
+                    if is_upper_unicode(s) {
+                        Ok(Some(CellValue::String(s.clone())))
+                    } else {
+                        Ok(Some(CellValue::String(s.to_uppercase())))
+                    }
+                }
+            },
+            CellValue::Null | CellValue::Error(_) => Ok(Some(current.clone())),
+            CellValue::Number(_) | CellValue::Boolean(_) | CellValue::Date(_) => Ok(None),
+        },
+        ResolvedFastExpr::TrimLowercase => match current {
+            CellValue::String(s) => {
+                let trimmed = fast_trim_slice(s);
+                let was_trimmed = trimmed.len() != s.len();
+                match scan_lower(trimmed) {
+                    CaseScan::Unchanged => {
+                        if was_trimmed {
+                            Ok(Some(CellValue::String(trimmed.to_owned())))
+                        } else {
+                            Ok(Some(CellValue::String(s.clone())))
+                        }
+                    }
+                    CaseScan::AsciiNeedsConvert => {
+                        Ok(Some(CellValue::String(trimmed.to_ascii_lowercase())))
+                    }
+                    CaseScan::NonAscii => {
+                        if !was_trimmed && is_lower_unicode(trimmed) {
+                            Ok(Some(CellValue::String(s.clone())))
+                        } else {
+                            Ok(Some(CellValue::String(trimmed.to_lowercase())))
+                        }
+                    }
+                }
+            }
+            CellValue::Null | CellValue::Error(_) => Ok(Some(current.clone())),
+            CellValue::Number(_) | CellValue::Boolean(_) | CellValue::Date(_) => Ok(None),
+        },
+        ResolvedFastExpr::TrimUppercase => match current {
+            CellValue::String(s) => {
+                let trimmed = fast_trim_slice(s);
+                let was_trimmed = trimmed.len() != s.len();
+                match scan_upper(trimmed) {
+                    CaseScan::Unchanged => {
+                        if was_trimmed {
+                            Ok(Some(CellValue::String(trimmed.to_owned())))
+                        } else {
+                            Ok(Some(CellValue::String(s.clone())))
+                        }
+                    }
+                    CaseScan::AsciiNeedsConvert => {
+                        Ok(Some(CellValue::String(trimmed.to_ascii_uppercase())))
+                    }
+                    CaseScan::NonAscii => {
+                        if !was_trimmed && is_upper_unicode(trimmed) {
+                            Ok(Some(CellValue::String(s.clone())))
+                        } else {
+                            Ok(Some(CellValue::String(trimmed.to_uppercase())))
+                        }
+                    }
+                }
+            }
+            CellValue::Null | CellValue::Error(_) => Ok(Some(current.clone())),
+            CellValue::Number(_) | CellValue::Boolean(_) | CellValue::Date(_) => Ok(None),
+        },
+        ResolvedFastExpr::IfBlank(literal) => match current {
+            CellValue::Null | CellValue::Error(_) => {
+                Ok(Some(CellValue::String(literal.to_string())))
+            }
+            CellValue::String(s) if s.is_empty() => {
+                Ok(Some(CellValue::String(literal.to_string())))
+            }
+            _ => Ok(Some(current.clone())),
+        },
+        ResolvedFastExpr::IsBlank => Ok(Some(CellValue::Boolean(matches!(
+            current,
+            CellValue::Null | CellValue::Error(_)
+        ) || matches!(current, CellValue::String(s) if s.is_empty())))),
+        ResolvedFastExpr::CellsGet(target_col) => {
+            if row_ref.len() < width {
+                return Err(RefineError::ColumnIndexOutOfBounds {
+                    index: row_ref.len(),
+                    len: width,
+                });
+            }
+            let target = row_ref
+                .get(target_col)
+                .ok_or(RefineError::ColumnIndexOutOfBounds {
+                    index: target_col,
+                    len: width,
+                })?
+                .value();
+            Ok(Some(target.clone()))
+        }
+        ResolvedFastExpr::CellsGetValue(target_col) => {
+            if row_ref.len() < width {
+                return Err(RefineError::ColumnIndexOutOfBounds {
+                    index: row_ref.len(),
+                    len: width,
+                });
+            }
+            let target = row_ref
+                .get(target_col)
+                .ok_or(RefineError::ColumnIndexOutOfBounds {
+                    index: target_col,
+                    len: width,
+                })?
+                .value();
+            if matches!(target, CellValue::Null) {
+                Ok(Some(CellValue::Null))
+            } else {
+                Ok(None)
+            }
+        }
+        ResolvedFastExpr::If(cond, then_br, else_br) => {
+            let branch = match eval_fast_cond(cond, current) {
+                Some(true) => then_br,
+                Some(false) => else_br,
+                None => return Ok(None),
+            };
+            Ok(eval_fast_branch(branch, current))
+        }
+    }
+}
+
+#[inline]
+fn cell_is_blank(val: &CellValue) -> bool {
+    matches!(val, CellValue::Null | CellValue::Error(_))
+        || matches!(val, CellValue::String(s) if s.is_empty())
+}
+
+#[inline]
+fn cmp_i64(op: FastCmp, lhs: i64, rhs: i64) -> bool {
+    match op {
+        FastCmp::Eq => lhs == rhs,
+        FastCmp::Ne => lhs != rhs,
+        FastCmp::Lt => lhs < rhs,
+        FastCmp::Le => lhs <= rhs,
+        FastCmp::Gt => lhs > rhs,
+        FastCmp::Ge => lhs >= rhs,
+    }
+}
+
+#[inline]
+fn cmp_f64(op: FastCmp, lhs: f64, rhs: f64) -> bool {
+    match op {
+        FastCmp::Eq => lhs == rhs,
+        FastCmp::Ne => lhs != rhs,
+        FastCmp::Lt => lhs < rhs,
+        FastCmp::Le => lhs <= rhs,
+        FastCmp::Gt => lhs > rhs,
+        FastCmp::Ge => lhs >= rhs,
+    }
+}
+
+#[inline]
+fn eval_fast_cond(cond: FastCond<'_>, cur: &CellValue) -> Option<bool> {
+    match cond {
+        FastCond::IsBlank => Some(cell_is_blank(cur)),
+        FastCond::IsNonBlank => Some(!cell_is_blank(cur)),
+        FastCond::EqStr(lit) => Some(matches!(cur, CellValue::String(s) if s == lit)),
+        FastCond::NeStr(lit) => Some(!matches!(cur, CellValue::String(s) if s == lit)),
+        FastCond::LenCmp(op, rhs) => match cur {
+            CellValue::String(s) => {
+                let len = if s.is_ascii() {
+                    s.len() as i64
+                } else {
+                    s.chars().count() as i64
+                };
+                Some(cmp_i64(op, len, rhs))
+            }
+            _ => None,
+        },
+        FastCond::NumCmp(op, bits) => match cur {
+            CellValue::Number(n) => Some(cmp_f64(op, *n, f64::from_bits(bits))),
+            _ => None,
+        },
+        FastCond::Bool(b) => Some(b),
+        FastCond::Null => Some(false),
+    }
+}
+
+#[inline]
+fn eval_fast_branch(branch: FastBranch<'_>, cur: &CellValue) -> Option<CellValue> {
+    match branch {
+        FastBranch::Value => Some(cur.clone()),
+        FastBranch::Str(lit) => Some(CellValue::String(lit.to_owned())),
+        FastBranch::Bool(b) => Some(CellValue::Boolean(b)),
+        FastBranch::Null => Some(CellValue::Null),
+        FastBranch::Int(n) => Some(CellValue::Number(n as f64)),
+        FastBranch::Trim => match cur {
+            CellValue::String(s) => {
+                let trimmed = fast_trim_slice(s);
+                if trimmed.len() == s.len() {
+                    Some(CellValue::String(s.clone()))
+                } else {
+                    Some(CellValue::String(trimmed.to_owned()))
+                }
+            }
+            CellValue::Null | CellValue::Error(_) => Some(cur.clone()),
+            _ => None,
+        },
+        FastBranch::ToLowercase => match cur {
+            CellValue::String(s) => match scan_lower(s) {
+                CaseScan::Unchanged => Some(CellValue::String(s.clone())),
+                CaseScan::AsciiNeedsConvert => Some(CellValue::String(s.to_ascii_lowercase())),
+                CaseScan::NonAscii => {
+                    if is_lower_unicode(s) {
+                        Some(CellValue::String(s.clone()))
+                    } else {
+                        Some(CellValue::String(s.to_lowercase()))
+                    }
+                }
+            },
+            CellValue::Null | CellValue::Error(_) => Some(cur.clone()),
+            _ => None,
+        },
+        FastBranch::ToUppercase => match cur {
+            CellValue::String(s) => match scan_upper(s) {
+                CaseScan::Unchanged => Some(CellValue::String(s.clone())),
+                CaseScan::AsciiNeedsConvert => Some(CellValue::String(s.to_ascii_uppercase())),
+                CaseScan::NonAscii => {
+                    if is_upper_unicode(s) {
+                        Some(CellValue::String(s.clone()))
+                    } else {
+                        Some(CellValue::String(s.to_uppercase()))
+                    }
+                }
+            },
+            CellValue::Null | CellValue::Error(_) => Some(cur.clone()),
+            _ => None,
+        },
+        FastBranch::TrimLowercase => match diff_trim_lower(cur) {
+            FastDiffResult::Unchanged => Some(cur.clone()),
+            FastDiffResult::Changed(v) => Some(v),
+            FastDiffResult::Fallback => None,
+        },
+        FastBranch::TrimUppercase => match diff_trim_upper(cur) {
+            FastDiffResult::Unchanged => Some(cur.clone()),
+            FastDiffResult::Changed(v) => Some(v),
+            FastDiffResult::Fallback => None,
+        },
+        FastBranch::IsBlank => Some(CellValue::Boolean(cell_is_blank(cur))),
+        FastBranch::IsNonBlank => Some(CellValue::Boolean(!cell_is_blank(cur))),
+        FastBranch::Length => match cur {
+            CellValue::String(s) => {
+                let len = if s.is_ascii() {
+                    s.len() as f64
+                } else {
+                    s.chars().count() as f64
+                };
+                Some(CellValue::Number(len))
+            }
+            CellValue::Null | CellValue::Error(_) => Some(cur.clone()),
+            _ => None,
+        },
+        FastBranch::Substring(from, to) => match cur {
+            CellValue::String(s) => substring_impl(s, from, to).ok().map(CellValue::String),
+            CellValue::Null | CellValue::Error(_) => Some(cur.clone()),
+            _ => None,
+        },
+    }
+}
+
+#[inline]
+fn diff_fast_branch(branch: FastBranch<'_>, cur: &CellValue) -> FastDiffResult {
+    match branch {
+        FastBranch::Value => FastDiffResult::Unchanged,
+        FastBranch::Str(lit) => {
+            if matches!(cur, CellValue::String(s) if s == lit) {
+                FastDiffResult::Unchanged
+            } else {
+                FastDiffResult::Changed(CellValue::String(lit.to_owned()))
+            }
+        }
+        FastBranch::Bool(b) => {
+            if matches!(cur, CellValue::Boolean(v) if *v == b) {
+                FastDiffResult::Unchanged
+            } else {
+                FastDiffResult::Changed(CellValue::Boolean(b))
+            }
+        }
+        FastBranch::Null => {
+            if matches!(cur, CellValue::Null) {
+                FastDiffResult::Unchanged
+            } else {
+                FastDiffResult::Changed(CellValue::Null)
+            }
+        }
+        FastBranch::Int(n) => {
+            let f = n as f64;
+            if matches!(cur, CellValue::Number(v) if *v == f) {
+                FastDiffResult::Unchanged
+            } else {
+                FastDiffResult::Changed(CellValue::Number(f))
+            }
+        }
+        FastBranch::Trim => diff_trim(cur),
+        FastBranch::ToLowercase => diff_lower(cur),
+        FastBranch::ToUppercase => diff_upper(cur),
+        FastBranch::TrimLowercase => diff_trim_lower(cur),
+        FastBranch::TrimUppercase => diff_trim_upper(cur),
+        FastBranch::IsBlank => diff_is_blank(cur),
+        FastBranch::IsNonBlank => {
+            let nb = !cell_is_blank(cur);
+            if matches!(cur, CellValue::Boolean(b) if *b == nb) {
+                FastDiffResult::Unchanged
+            } else {
+                FastDiffResult::Changed(CellValue::Boolean(nb))
+            }
+        }
+        FastBranch::Length => match cur {
+            CellValue::String(s) => {
+                let len = if s.is_ascii() {
+                    s.len() as f64
+                } else {
+                    s.chars().count() as f64
+                };
+                FastDiffResult::Changed(CellValue::Number(len))
+            }
+            CellValue::Null | CellValue::Error(_) => FastDiffResult::Unchanged,
+            _ => FastDiffResult::Fallback,
+        },
+        FastBranch::Substring(from, to) => match cur {
+            CellValue::String(s) => match substring_impl(s, from, to) {
+                Ok(out) if out == *s => FastDiffResult::Unchanged,
+                Ok(out) => FastDiffResult::Changed(CellValue::String(out)),
+                Err(_) => FastDiffResult::Fallback,
+            },
+            CellValue::Null | CellValue::Error(_) => FastDiffResult::Unchanged,
+            _ => FastDiffResult::Fallback,
+        },
+    }
+}
+
+#[inline]
+fn diff_fast_if(
+    cond: FastCond<'_>,
+    then_br: FastBranch<'_>,
+    else_br: FastBranch<'_>,
+    cur: &CellValue,
+) -> FastDiffResult {
+    match eval_fast_cond(cond, cur) {
+        Some(true) => diff_fast_branch(then_br, cur),
+        Some(false) => diff_fast_branch(else_br, cur),
+        None => FastDiffResult::Fallback,
+    }
+}
+
+/// Outcome of evaluating one row under [`eval_fast_cell_diff`].
+enum FastDiffResult {
+    /// Resulting cell value equals the existing cell value; skip without allocating.
+    Unchanged,
+    /// Resulting cell value differs from the existing cell value.
+    Changed(CellValue),
+    /// Cell triggers an error path in Rhai and must use the lazy fallback.
+    Fallback,
+}
+
+#[inline]
+fn diff_trim(current: &CellValue) -> FastDiffResult {
+    match current {
+        CellValue::String(s) => {
+            let trimmed = fast_trim_slice(s);
+            if trimmed.len() == s.len() {
+                FastDiffResult::Unchanged
+            } else {
+                FastDiffResult::Changed(CellValue::String(trimmed.to_owned()))
+            }
+        }
+        CellValue::Null | CellValue::Error(_) => FastDiffResult::Unchanged,
+        CellValue::Number(_) | CellValue::Boolean(_) | CellValue::Date(_) => {
+            FastDiffResult::Fallback
+        }
+    }
+}
+
+#[inline]
+fn diff_lower(current: &CellValue) -> FastDiffResult {
+    match current {
+        CellValue::String(s) => match scan_lower(s) {
+            CaseScan::Unchanged => FastDiffResult::Unchanged,
+            CaseScan::AsciiNeedsConvert => {
+                FastDiffResult::Changed(CellValue::String(s.to_ascii_lowercase()))
+            }
+            CaseScan::NonAscii => {
+                if is_lower_unicode(s) {
+                    FastDiffResult::Unchanged
+                } else {
+                    let lower = s.to_lowercase();
+                    if lower == *s {
+                        FastDiffResult::Unchanged
+                    } else {
+                        FastDiffResult::Changed(CellValue::String(lower))
+                    }
+                }
+            }
+        },
+        CellValue::Null | CellValue::Error(_) => FastDiffResult::Unchanged,
+        CellValue::Number(_) | CellValue::Boolean(_) | CellValue::Date(_) => {
+            FastDiffResult::Fallback
+        }
+    }
+}
+
+#[inline]
+fn diff_upper(current: &CellValue) -> FastDiffResult {
+    match current {
+        CellValue::String(s) => match scan_upper(s) {
+            CaseScan::Unchanged => FastDiffResult::Unchanged,
+            CaseScan::AsciiNeedsConvert => {
+                FastDiffResult::Changed(CellValue::String(s.to_ascii_uppercase()))
+            }
+            CaseScan::NonAscii => {
+                if is_upper_unicode(s) {
+                    FastDiffResult::Unchanged
+                } else {
+                    let upper = s.to_uppercase();
+                    if upper == *s {
+                        FastDiffResult::Unchanged
+                    } else {
+                        FastDiffResult::Changed(CellValue::String(upper))
+                    }
+                }
+            }
+        },
+        CellValue::Null | CellValue::Error(_) => FastDiffResult::Unchanged,
+        CellValue::Number(_) | CellValue::Boolean(_) | CellValue::Date(_) => {
+            FastDiffResult::Fallback
+        }
+    }
+}
+
+#[inline]
+fn diff_trim_lower(current: &CellValue) -> FastDiffResult {
+    match current {
+        CellValue::String(s) => {
+            let trimmed = fast_trim_slice(s);
+            let was_trimmed = trimmed.len() != s.len();
+            match scan_lower(trimmed) {
+                CaseScan::Unchanged => {
+                    if was_trimmed {
+                        FastDiffResult::Changed(CellValue::String(trimmed.to_owned()))
+                    } else {
+                        FastDiffResult::Unchanged
+                    }
+                }
+                CaseScan::AsciiNeedsConvert => {
+                    FastDiffResult::Changed(CellValue::String(trimmed.to_ascii_lowercase()))
+                }
+                CaseScan::NonAscii => {
+                    if !was_trimmed && is_lower_unicode(trimmed) {
+                        FastDiffResult::Unchanged
+                    } else {
+                        let lower = trimmed.to_lowercase();
+                        if !was_trimmed && lower == *s {
+                            FastDiffResult::Unchanged
+                        } else {
+                            FastDiffResult::Changed(CellValue::String(lower))
+                        }
+                    }
+                }
+            }
+        }
+        CellValue::Null | CellValue::Error(_) => FastDiffResult::Unchanged,
+        CellValue::Number(_) | CellValue::Boolean(_) | CellValue::Date(_) => {
+            FastDiffResult::Fallback
+        }
+    }
+}
+
+#[inline]
+fn diff_trim_upper(current: &CellValue) -> FastDiffResult {
+    match current {
+        CellValue::String(s) => {
+            let trimmed = fast_trim_slice(s);
+            let was_trimmed = trimmed.len() != s.len();
+            match scan_upper(trimmed) {
+                CaseScan::Unchanged => {
+                    if was_trimmed {
+                        FastDiffResult::Changed(CellValue::String(trimmed.to_owned()))
+                    } else {
+                        FastDiffResult::Unchanged
+                    }
+                }
+                CaseScan::AsciiNeedsConvert => {
+                    FastDiffResult::Changed(CellValue::String(trimmed.to_ascii_uppercase()))
+                }
+                CaseScan::NonAscii => {
+                    if !was_trimmed && is_upper_unicode(trimmed) {
+                        FastDiffResult::Unchanged
+                    } else {
+                        let upper = trimmed.to_uppercase();
+                        if !was_trimmed && upper == *s {
+                            FastDiffResult::Unchanged
+                        } else {
+                            FastDiffResult::Changed(CellValue::String(upper))
+                        }
+                    }
+                }
+            }
+        }
+        CellValue::Null | CellValue::Error(_) => FastDiffResult::Unchanged,
+        CellValue::Number(_) | CellValue::Boolean(_) | CellValue::Date(_) => {
+            FastDiffResult::Fallback
+        }
+    }
+}
+
+#[inline]
+fn diff_if_blank(current: &CellValue, literal: &str) -> FastDiffResult {
+    match current {
+        CellValue::Null | CellValue::Error(_) => {
+            FastDiffResult::Changed(CellValue::String(literal.to_owned()))
+        }
+        CellValue::String(s) if s.is_empty() => {
+            if literal.is_empty() {
+                FastDiffResult::Unchanged
+            } else {
+                FastDiffResult::Changed(CellValue::String(literal.to_owned()))
+            }
+        }
+        _ => FastDiffResult::Unchanged,
+    }
+}
+
+#[inline]
+fn diff_is_blank(current: &CellValue) -> FastDiffResult {
+    let blank = matches!(current, CellValue::Null | CellValue::Error(_))
+        || matches!(current, CellValue::String(s) if s.is_empty());
+    if matches!(current, CellValue::Boolean(b) if *b == blank) {
+        FastDiffResult::Unchanged
+    } else {
+        FastDiffResult::Changed(CellValue::Boolean(blank))
+    }
+}
+
+#[inline]
+fn diff_cells_get(
+    row_ref: &Row,
+    current: &CellValue,
+    target_col: usize,
+    width: usize,
+) -> Result<FastDiffResult, RefineError> {
+    if row_ref.len() < width {
+        return Err(RefineError::ColumnIndexOutOfBounds {
+            index: row_ref.len(),
+            len: width,
+        });
+    }
+    let target = row_ref
+        .get(target_col)
+        .ok_or(RefineError::ColumnIndexOutOfBounds {
+            index: target_col,
+            len: width,
+        })?
+        .value();
+    if target == current {
+        Ok(FastDiffResult::Unchanged)
+    } else {
+        Ok(FastDiffResult::Changed(target.clone()))
+    }
+}
+
+#[inline]
+fn diff_cells_get_val(
+    row_ref: &Row,
+    current: &CellValue,
+    target_col: usize,
+    width: usize,
+) -> Result<FastDiffResult, RefineError> {
+    if row_ref.len() < width {
+        return Err(RefineError::ColumnIndexOutOfBounds {
+            index: row_ref.len(),
+            len: width,
+        });
+    }
+    let target = row_ref
+        .get(target_col)
+        .ok_or(RefineError::ColumnIndexOutOfBounds {
+            index: target_col,
+            len: width,
+        })?
+        .value();
+    if matches!(target, CellValue::Null) {
+        if matches!(current, CellValue::Null) {
+            Ok(FastDiffResult::Unchanged)
+        } else {
+            Ok(FastDiffResult::Changed(CellValue::Null))
+        }
+    } else {
+        Ok(FastDiffResult::Fallback)
+    }
+}
+
+/// Runs a monomorphized zero-allocation diff loop over `grid.rows()`,
+/// initializing `changes` and the Rhai fallback lazily.
+#[inline]
+fn fast_diff_scan(
+    grid: &Grid,
+    col: usize,
+    width: usize,
+    expr: &str,
+    on_error: OnError,
+    mut f: impl FnMut(&Row, &CellValue) -> Result<FastDiffResult, RefineError>,
+) -> Result<Vec<(usize, CellValue)>, RefineError> {
+    let mut fallback: Option<CompiledRhaiTransform> = None;
+    let mut changes = Vec::new();
+    for (row, row_ref) in grid.rows().iter().enumerate() {
+        let current = row_ref
+            .get(col)
+            .ok_or(RefineError::ColumnIndexOutOfBounds { index: col, len: width })?
+            .value();
+        match f(row_ref, current)? {
+            FastDiffResult::Unchanged => {}
+            FastDiffResult::Changed(value) => changes.push((row, value)),
+            FastDiffResult::Fallback => {
+                let value =
+                    eval_with_fallback(&mut fallback, expr, grid, row, col, on_error)?;
+                if &value != current {
+                    changes.push((row, value));
+                }
+            }
+        }
+    }
+    Ok(changes)
+}
+
+/// Zero-allocation diff evaluator for [`ResolvedFastExpr`]: checks
+/// unchanged predicates directly on borrowed cell values before
+/// allocating a new `String` or cloning a `CellValue`.
+#[inline]
+#[allow(dead_code)]
+fn eval_fast_cell_diff(
+    fast: ResolvedFastExpr<'_>,
+    row_ref: &Row,
+    col: usize,
+    width: usize,
+) -> Result<FastDiffResult, RefineError> {
+    let current = row_ref
+        .get(col)
+        .ok_or(RefineError::ColumnIndexOutOfBounds { index: col, len: width })?
+        .value();
+
+    match fast {
+        ResolvedFastExpr::Value => Ok(FastDiffResult::Unchanged),
+        ResolvedFastExpr::Trim => Ok(diff_trim(current)),
+        ResolvedFastExpr::ToLowercase => Ok(diff_lower(current)),
+        ResolvedFastExpr::ToUppercase => Ok(diff_upper(current)),
+        ResolvedFastExpr::TrimLowercase => Ok(diff_trim_lower(current)),
+        ResolvedFastExpr::TrimUppercase => Ok(diff_trim_upper(current)),
+        ResolvedFastExpr::IfBlank(literal) => Ok(diff_if_blank(current, literal)),
+        ResolvedFastExpr::IsBlank => Ok(diff_is_blank(current)),
+        ResolvedFastExpr::CellsGet(target_col) => {
+            diff_cells_get(row_ref, current, target_col, width)
+        }
+        ResolvedFastExpr::CellsGetValue(target_col) => {
+            diff_cells_get_val(row_ref, current, target_col, width)
+        }
+        ResolvedFastExpr::If(cond, then_br, else_br) => {
+            Ok(diff_fast_if(cond, then_br, else_br, current))
+        }
+    }
+}
+
+/// Precompiled Rhai state constructed lazily when a [`FastExpr`] row
+/// requires exact Rhai fallback evaluation.
+struct CompiledRhaiTransform {
+    needs: ScopeNeeds,
+    records: Vec<Record>,
+    row_record_indices: Vec<usize>,
+    engine: Engine,
+    ast: Result<AST, String>,
+    column_name_val: Option<Dynamic>,
+    scope: Scope<'static>,
+}
+
+impl CompiledRhaiTransform {
+    fn compile(grid: &Grid, col: usize, rewritten: &str) -> Result<Self, RefineError> {
+        let needs = analyze_scope_needs(rewritten);
+        let (records, row_record_indices) = if needs.needs_records() {
+            (grid.records(), grid.row_record_indices())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let capture = if needs.needs_row_at { Some(grid) } else { None };
+        let self_grid = if needs.needs_cross { Some(grid) } else { None };
+        let engine = build_engine(
+            capture,
+            &records,
+            &row_record_indices,
+            needs.needs_record,
+            None,
+            self_grid,
+        );
+        let ast = engine.compile(rewritten).map_err(|e| e.to_string());
+        let column_name_val = if needs.needs_column_name && ast.is_ok() {
+            Some(Dynamic::from(grid.column_model().name(col)?.to_string()))
+        } else {
+            None
+        };
+        Ok(Self {
+            needs,
+            records,
+            row_record_indices,
+            engine,
+            ast,
+            column_name_val,
+            scope: Scope::new(),
+        })
+    }
+
+    fn eval_row(
+        &mut self,
+        grid: &Grid,
+        row: usize,
+        col: usize,
+        on_error: OnError,
+    ) -> Result<CellValue, RefineError> {
+        let ast = match &self.ast {
+            Ok(ast) => ast,
+            Err(msg) => {
+                return apply_cell_failure(
+                    grid,
+                    row,
+                    col,
+                    on_error,
+                    CellFailure::Eval(msg.clone()),
+                );
+            }
+        };
+        populate_scope(
+            &mut self.scope,
+            grid,
+            row,
+            col,
+            &self.records,
+            &self.row_record_indices,
+            self.needs,
+            self.column_name_val.as_ref(),
+        )?;
+        match eval_cell_ast(&self.engine, &mut self.scope, ast) {
+            Ok(value) => Ok(value),
+            Err(failure) => apply_cell_failure(grid, row, col, on_error, failure),
+        }
+    }
+}
+
+/// Lazily initializes `fallback` on first use and evaluates `row`
+/// through Rhai with exact `on_error` handling.
+fn eval_with_fallback(
+    fallback: &mut Option<CompiledRhaiTransform>,
+    expr: &str,
+    grid: &Grid,
+    row: usize,
+    col: usize,
+    on_error: OnError,
+) -> Result<CellValue, RefineError> {
+    if fallback.is_none() {
+        let rewritten = rw_ctrl(expr)?;
+        *fallback = Some(CompiledRhaiTransform::compile(grid, col, &rewritten)?);
+    }
+    match fallback {
+        Some(compiled) => compiled.eval_row(grid, row, col, on_error),
+        None => Err(RefineError::Expression("missing fallback evaluator".into())),
+    }
+}
+
+/// Returns the original cell value at (`row`, `col`), or `Null` if the
+/// cell slot is absent.
+fn original_cell_value(grid: &Grid, row: usize, col: usize) -> Result<CellValue, RefineError> {
+    Ok(grid
+        .row(row)?
+        .get(col)
+        .map(|c| c.value().clone())
+        .unwrap_or(CellValue::Null))
+}
+
+/// Maps a [`CellFailure`] to a resulting cell value (or fail-fast
+/// error) according to `on_error`.
+fn apply_cell_failure(
+    grid: &Grid,
+    row: usize,
+    col: usize,
+    on_error: OnError,
+    failure: CellFailure,
+) -> Result<CellValue, RefineError> {
+    match on_error {
+        OnError::FailFast => Err(failure.into_fail_fast(row)),
+        OnError::KeepOriginal => original_cell_value(grid, row, col),
+        OnError::StoreError => Ok(CellValue::Error(failure.message().to_string())),
+        OnError::StoreBlank => Ok(CellValue::Null),
+    }
 }
 
 /// A per-cell transform failure. The distinction between evaluation
@@ -1089,11 +2965,11 @@ impl CellFailure {
     }
 }
 
-/// Evaluates one already-rewritten expression against a prepared
-/// scope, mapping both failure kinds into [`CellFailure`].
-fn eval_cell(engine: &Engine, scope: &mut Scope, rewritten: &str) -> Result<CellValue, CellFailure> {
+/// Evaluates one precompiled AST against a prepared scope, mapping both
+/// failure kinds into [`CellFailure`].
+fn eval_cell_ast(engine: &Engine, scope: &mut Scope, ast: &AST) -> Result<CellValue, CellFailure> {
     let result: Dynamic = engine
-        .eval_with_scope(scope, rewritten)
+        .eval_ast_with_scope(scope, ast)
         .map_err(|e| CellFailure::Eval(e.to_string()))?;
     dynamic_to_cell(result).map_err(|e| match e {
         RefineError::Expression(m) => CellFailure::Unstoreable(m),
@@ -1114,19 +2990,98 @@ fn eval_rewritten(
     dynamic_to_cell(result)
 }
 
+/// Clears and repopulates a reused [`Scope`] for the cell at
+/// (`row`, `col`), pushing only the bindings indicated by `needs`.
+///
+/// Using `scope.clear()` retains the scope's backing allocations while
+/// discarding any locals introduced by top-level `let` statements or
+/// mutations from the previous row. `records` and `row_record_indices`
+/// may be empty when `needs.needs_records()` is `false`; when
+/// `needs.needs_row` is `true` they must come from the same `grid`.
+/// `column_name_val` must be `Some` when `needs.needs_column_name` is
+/// `true`.
+#[allow(clippy::too_many_arguments)]
+fn populate_scope(
+    scope: &mut Scope<'_>,
+    grid: &Grid,
+    row: usize,
+    col: usize,
+    records: &[Record],
+    row_record_indices: &[usize],
+    needs: ScopeNeeds,
+    column_name_val: Option<&Dynamic>,
+) -> Result<(), RefineError> {
+    let width = grid.column_model().len();
+    if col >= width {
+        return Err(RefineError::ColumnIndexOutOfBounds { index: col, len: width });
+    }
+    let row_ref = grid.row(row)?;
+    let cell_obj = row_ref
+        .get(col)
+        .ok_or(RefineError::ColumnIndexOutOfBounds { index: col, len: width })?;
+
+    scope.clear();
+    if needs.needs_value {
+        scope.push("value", cell_to_dynamic(cell_obj.value()));
+    }
+    if needs.needs_cell {
+        let mut cell_map = Map::new();
+        cell_map.insert(
+            "recon".into(),
+            recon_to_dynamic(cell_obj.recon(), cell_obj.ext_data()),
+        );
+        cell_map.insert("value".into(), cell_to_dynamic(cell_obj.value()));
+        cell_map.insert(
+            "errorMessage".into(),
+            match cell_obj.value() {
+                CellValue::Error(msg) => Dynamic::from(msg.clone()),
+                _ => Dynamic::UNIT,
+            },
+        );
+        scope.push("cell", cell_map);
+    }
+    if needs.needs_row_index {
+        scope.push("rowIndex", row as INT);
+    }
+    if let Some(col_name) = column_name_val {
+        scope.push("columnName", col_name.clone());
+    }
+    if needs.needs_pi {
+        scope.push_constant("PI", std::f64::consts::PI);
+    }
+    if needs.needs_cells || needs.needs_row {
+        let cells = cells_map_for(grid, row_ref)?;
+        if needs.needs_row {
+            let row_map = row_map_for(
+                grid,
+                row,
+                row_ref,
+                &cells,
+                records,
+                row_record_indices,
+                needs.needs_record,
+            )?;
+            scope.push("row", row_map);
+        }
+        if needs.needs_cells {
+            scope.push("cells", cells);
+        }
+    }
+    Ok(())
+}
+
 /// Builds the variable scope for the cell at (`row`, `col`) with a
 /// precomputed record model (see [`Grid::records`] /
-/// [`Grid::row_record_indices`]). `records` and `row_record_indices`
-/// must come from the same `grid`. Single-cell `eval` computes the
-/// record model per call; [`transform_column_with_options`]
-/// evaluates every row, so it precomputes the model once and shares
-/// it between the engine (the `rowAt` capture) and every row's scope.
+/// [`Grid::row_record_indices`]). When `records` is empty (expression
+/// does not reference `row` / `record` / `rowAt`), `row` is skipped.
+/// `inc_rec_cells` gates materializing `row.record.cells`.
 fn build_scope_with_records<'a>(
     grid: &'a Grid,
     row: usize,
     col: usize,
     records: &[Record],
     row_record_indices: &[usize],
+    inc_rec_cells: bool,
 ) -> Result<Scope<'a>, RefineError> {
     let width = grid.column_model().len();
     if col >= width {
@@ -1182,8 +3137,18 @@ fn build_scope_with_records<'a>(
     // the module docs for the value-mapped shape deviation from
     // master's CellTuple).
     let cells = cells_map_for(grid, row_ref)?;
-    let row_map = row_map_for(grid, row, row_ref, &cells, records, row_record_indices)?;
-    scope.push("row", row_map);
+    if !records.is_empty() && row < row_record_indices.len() {
+        let row_map = row_map_for(
+            grid,
+            row,
+            row_ref,
+            &cells,
+            records,
+            row_record_indices,
+            inc_rec_cells,
+        )?;
+        scope.push("row", row_map);
+    }
 
     scope.push("cells", cells);
     Ok(scope)
@@ -1207,11 +3172,31 @@ fn cells_map_for(grid: &Grid, row_ref: &Row) -> Result<Map, RefineError> {
     Ok(cells)
 }
 
-/// Builds the `row` map for one row — the shape the `row` binding and
-/// `rowAt(i)` (issue #200) both expose: index, cell_count, cells (a
-/// clone of the [`cells_map_for`] map), columnNames, record, flagged,
-/// starred. `records` and `row_record_indices` must come from the
-/// same `grid`, and `row` must be in range.
+/// Materializes `row.record.cells`: column name -> array of non-blank
+/// values across the record's rows.
+fn rec_cells_map(grid: &Grid, record: &Record) -> Result<Map, RefineError> {
+    let mut rec_cells = Map::new();
+    for (i, name) in grid.column_model().names().iter().enumerate() {
+        let mut vals = Array::new();
+        for r in record.from_row_index..=record.to_row_index {
+            let rec_row = grid.row(r)?;
+            if let Some(cell) = rec_row.get(i) {
+                if cell_value_non_blank(cell.value()) {
+                    vals.push(cell_to_dynamic(cell.value()));
+                }
+            }
+        }
+        rec_cells.insert(name.as_str().into(), Dynamic::from_array(vals));
+    }
+    Ok(rec_cells)
+}
+
+/// Builds the `row` map for one row — the shape `row`, `rowAt(i)`
+/// (issue #200), and `cross()` expose: index, cell_count, cells,
+/// columnNames, recordIndex, record, flagged, starred.
+/// `row.record.cells` is only materialized when `inc_rec_cells` is
+/// `true` so expressions that only read `row.index`, `row.recordIndex`,
+/// or `row.cells` pay zero record-cell allocation overhead.
 fn row_map_for(
     grid: &Grid,
     row: usize,
@@ -1219,6 +3204,7 @@ fn row_map_for(
     cells: &Map,
     records: &[Record],
     row_record_indices: &[usize],
+    inc_rec_cells: bool,
 ) -> Result<Map, RefineError> {
     let mut row_map = Map::new();
     row_map.insert("index".into(), Dynamic::from(row as INT));
@@ -1241,26 +3227,13 @@ fn row_map_for(
                 .collect(),
         ),
     );
-    // `row.record` — OpenRefine's WrappedRow.WrappedRecord (issue
-    // #3577): the record containing this row, with master's field
-    // names. Master's Record.toRowIndex is EXCLUSIVE (rowCount =
-    // toRowIndex - fromRowIndex); grid::Record's to_row_index is
-    // INCLUSIVE, so toRowIndex is emitted as to_row_index + 1 and
-    // rowCount as row_count(). `cells` maps each column name to the
-    // array of its non-blank values across the record's rows —
-    // DEVIATION: master's RecordCells yields a list of WrappedCell
-    // objects whose `.value` maps over the list (HasFieldsListImpl);
-    // we yield the values directly, consistent with this engine's
-    // `cells` binding, so row.record.cells["col"] behaves like
-    // master's row.record.cells["col"].value. Blankness follows
-    // ExpressionUtils.isNonBlankData (null, error and empty-string
-    // values are skipped). Record grouping follows grid::Record,
-    // which matches master's RecordModel range grouping (new record
-    // at row 0, at non-blank key cells, at fully-blank rows, and
-    // before any non-blank key row; single-column grids yield one
-    // record per row) — see the grid.rs docs for the remaining
-    // deviations (keyed column groups, dependency-based membership).
+    // `row.recordIndex` & `row.record` — OpenRefine's
+    // WrappedRow.WrappedRecord (issue #3577): master's toRowIndex is
+    // EXCLUSIVE; grid::Record's to_row_index is INCLUSIVE, so
+    // toRowIndex is emitted as to_row_index + 1. `row.record.cells` is
+    // populated lazily only when `inc_rec_cells` is true.
     let record = &records[row_record_indices[row]];
+    row_map.insert("recordIndex".into(), Dynamic::from(record.index as INT));
     let mut record_map = Map::new();
     record_map.insert("index".into(), Dynamic::from(record.index as INT));
     record_map.insert(
@@ -1272,20 +3245,12 @@ fn row_map_for(
         Dynamic::from(record.to_row_index as INT + 1),
     );
     record_map.insert("rowCount".into(), Dynamic::from(record.row_count() as INT));
-    let mut record_cells = Map::new();
-    for (i, name) in grid.column_model().names().iter().enumerate() {
-        let mut values = Array::new();
-        for r in record.from_row_index..=record.to_row_index {
-            let record_row = grid.row(r)?;
-            if let Some(c) = record_row.get(i) {
-                if cell_value_non_blank(c.value()) {
-                    values.push(cell_to_dynamic(c.value()));
-                }
-            }
-        }
-        record_cells.insert(name.as_str().into(), Dynamic::from_array(values));
+    if inc_rec_cells {
+        record_map.insert(
+            "cells".into(),
+            Dynamic::from_map(rec_cells_map(grid, record)?),
+        );
     }
-    record_map.insert("cells".into(), Dynamic::from_map(record_cells));
     row_map.insert("record".into(), Dynamic::from_map(record_map));
     // `row.flagged` / `row.starred` — master's Row.getField surfaces
     // the public boolean flagged/starred fields (default false,
@@ -1314,6 +3279,7 @@ fn row_at_impl(
     records: &[Record],
     row_record_indices: &[usize],
     index: INT,
+    inc_rec_cells: bool,
 ) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
     let row = match usize::try_from(index) {
         Ok(row) => row,
@@ -1331,9 +3297,81 @@ fn row_at_impl(
     }
     let row_ref = grid.row(row).map_err(refine_to_eval_err)?;
     let cells = cells_map_for(grid, row_ref).map_err(refine_to_eval_err)?;
-    let map = row_map_for(grid, row, row_ref, &cells, records, row_record_indices)
-        .map_err(refine_to_eval_err)?;
+    let map = row_map_for(
+        grid,
+        row,
+        row_ref,
+        &cells,
+        records,
+        row_record_indices,
+        inc_rec_cells,
+    )
+    .map_err(refine_to_eval_err)?;
     Ok(Dynamic::from_map(map))
+}
+
+fn err_cross_no_reg() -> Box<rhai::EvalAltResult> {
+    "cross: no project lookup registry attached (use eval_with_cross or transform_column_with_cross)"
+        .into()
+}
+
+/// Implements `cross(val, proj, col)` using an optional external
+/// [`CrossLookupRegistry`] and an optional current-grid self-join registry.
+/// Accepts either a scalar value or a `cell` map, returns read-only row
+/// maps matching `row`/`rowAt`, propagates `GrelError`, and returns an
+/// empty array for null keys or misses.
+fn cross_impl(
+    ext_reg: Option<&CrossLookupRegistry>,
+    self_reg: Option<&CrossLookupRegistry>,
+    val: Dynamic,
+    proj: &str,
+    col: &str,
+    inc_rec_cells: bool,
+) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+    let val = if let Some(map) = val.clone().try_cast::<Map>() {
+        match map.get("value") {
+            Some(inner) => inner.clone(),
+            None => {
+                return Err(refine_to_eval_err(RefineError::Expression(
+                    "cross: map argument must be a cell with a 'value' field".to_string(),
+                )));
+            }
+        }
+    } else {
+        val
+    };
+    if val.is::<GrelError>() {
+        return Ok(val);
+    }
+    if val.is_unit() {
+        return Ok(Dynamic::from_array(Array::new()));
+    }
+    let reg = if proj.is_empty() {
+        self_reg.ok_or_else(err_cross_no_reg)?
+    } else {
+        ext_reg.ok_or_else(err_cross_no_reg)?
+    };
+    let key = dynamic_to_cell(val).map_err(refine_to_eval_err)?;
+    let (grid, idxs, (recs, row_rec_idxs)) = reg
+        .lookup_with_records(proj, col, &key)
+        .map_err(refine_to_eval_err)?;
+    let mut out = Array::with_capacity(idxs.len());
+    for row_idx in idxs {
+        let row_ref = grid.row(row_idx).map_err(refine_to_eval_err)?;
+        let cells = cells_map_for(&grid, row_ref).map_err(refine_to_eval_err)?;
+        let map = row_map_for(
+            &grid,
+            row_idx,
+            row_ref,
+            &cells,
+            &recs,
+            &row_rec_idxs,
+            inc_rec_cells,
+        )
+        .map_err(refine_to_eval_err)?;
+        out.push(Dynamic::from_map(map));
+    }
+    Ok(Dynamic::from_array(out))
 }
 
 /// Maps a cell value to its rhai representation (see module docs).
@@ -1557,6 +3595,9 @@ fn build_engine(
     grid: Option<&Grid>,
     records: &[Record],
     row_record_indices: &[usize],
+    inc_rec_cells: bool,
+    cross_reg: Option<&CrossLookupRegistry>,
+    self_grid: Option<&Grid>,
 ) -> Engine {
     let mut engine = Engine::new();
 
@@ -1569,7 +3610,10 @@ fn build_engine(
     engine.set_max_array_size(100_000);
     engine.set_max_map_size(10_000);
     engine.set_max_call_levels(64);
-    engine.set_max_expr_depths(64, 32);
+    // Lazy 3-arg `if(...)` expands to a block-scoped `let` + `if`/`else`
+    // (~9–10 parser depth units per level); MAX_CONTROL_DEPTH (64) still
+    // rejects deeply nested controls before compilation.
+    engine.set_max_expr_depths(128, 32);
 
     engine.register_type_with_name::<GrelDate>("GrelDate");
     engine.register_type_with_name::<GrelError>("GrelError");
@@ -1716,6 +3760,7 @@ fn build_engine(
         "cells",
         "columnNames",
         "record",
+        "recordIndex",
         "flagged",
         "starred",
     ] {
@@ -1727,11 +3772,9 @@ fn build_engine(
     // Returns the same map as the `row` binding for an arbitrary
     // 0-based row index; out-of-range yields null, negative indices
     // are an evaluation error. The capture is one Arc<Grid> clone per
-    // engine build, paid only when the expression references `rowAt`
-    // (see row_at_capture); the record model travels with it so
-    // `rowAt(i).record` works. Read-only by construction: the
-    // returned map holds owned Dynamic copies. User loops are bounded
-    // by max_operations above.
+    // engine build, paid only when the expression references `rowAt`;
+    // `row.record.cells` is materialized only when `inc_rec_cells` is
+    // true.
     if let Some(grid) = grid {
         let grid = std::sync::Arc::new(grid.clone());
         let records = std::sync::Arc::new(records.to_vec());
@@ -1744,7 +3787,60 @@ fn build_engine(
                     records.as_slice(),
                     row_record_indices.as_slice(),
                     index,
+                    inc_rec_cells,
                 )
+            },
+        );
+    }
+
+    // `cross(val, proj, col)` — cross-project or current-grid self-join hash
+    // lookup. Empty or omitted `proj` resolves against `self_grid` (matching
+    // OpenRefine's Cross.java); non-empty `proj` requires `cross_reg`.
+    if cross_reg.is_some() || self_grid.is_some() {
+        let ext_reg = cross_reg.map(|r| std::sync::Arc::new(r.clone()));
+        let self_reg = self_grid.map(|g| {
+            let mut sr = CrossLookupRegistry::new();
+            sr.register_self(std::sync::Arc::new(g.clone()));
+            std::sync::Arc::new(sr)
+        });
+        let ext2 = ext_reg.clone();
+        let self2 = self_reg.clone();
+        let self1 = self_reg.clone();
+        engine.register_fn(
+            "cross",
+            move |val: Dynamic, proj: &str, col: &str| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+                cross_impl(ext_reg.as_deref(), self_reg.as_deref(), val, proj, col, inc_rec_cells)
+            },
+        );
+        engine.register_fn(
+            "cross",
+            move |val: Dynamic, proj: &str| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+                cross_impl(ext2.as_deref(), self2.as_deref(), val, proj, "", inc_rec_cells)
+            },
+        );
+        engine.register_fn(
+            "cross",
+            move |val: Dynamic| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+                cross_impl(None, self1.as_deref(), val, "", "", inc_rec_cells)
+            },
+        );
+    } else {
+        engine.register_fn(
+            "cross",
+            |_val: Dynamic, _proj: &str, _col: &str| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+                Err(err_cross_no_reg())
+            },
+        );
+        engine.register_fn(
+            "cross",
+            |_val: Dynamic, _proj: &str| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+                Err(err_cross_no_reg())
+            },
+        );
+        engine.register_fn(
+            "cross",
+            |_val: Dynamic| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+                Err(err_cross_no_reg())
             },
         );
     }
@@ -3015,9 +5111,10 @@ fn build_engine(
     engine.register_fn("xor", |e: GrelError, _b: bool| e);
     engine.register_fn("xor", |e: GrelError, _b: bool, _c: Dynamic| e);
 
-    // GREL's if(cond, a, b) function form, reached via the control
-    // rewriter (rewrite_controls). Both branches are evaluated eagerly
-    // (rhai native functions are eager), unlike GREL's lazy if control.
+    // GREL's eager if helper: kept registered for direct calls and as the
+    // fallback target for wrong-arity/empty-arg `if(...)` calls. Normal
+    // 3-argument `if(cond, a, b)` calls are rewritten to a lazy rhai
+    // if-expression in `emit_control`.
     engine.register_fn("grel_if", |cond: bool, a: Dynamic, b: Dynamic| -> Dynamic {
         if cond {
             a
@@ -4142,9 +6239,7 @@ fn grel_regex_impl(
     source: &str,
     case_insensitive: bool,
 ) -> Result<GrelRegex, Box<rhai::EvalAltResult>> {
-    let compiled = regex::RegexBuilder::new(source)
-        .case_insensitive(case_insensitive)
-        .build()
+    let compiled = crate::grid::build_regex(source, case_insensitive)
         .map_err(|e| -> Box<rhai::EvalAltResult> {
             format!("bad regular expression /{source}/: {e}").into()
         })?;
@@ -4272,9 +6367,7 @@ fn match_impl(
     case_insensitive: bool,
 ) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
     let anchored = format!("\\A(?:{})\\z", source);
-    let re = regex::RegexBuilder::new(&anchored)
-        .case_insensitive(case_insensitive)
-        .build()
+    let re = crate::grid::build_regex(&anchored, case_insensitive)
         .map_err(|e| -> Box<rhai::EvalAltResult> {
             format!("bad regular expression /{source}/: {e}").into()
         })?;
@@ -7185,7 +9278,7 @@ fn sum_impl(a: &Array) -> FLOAT {
 /// control nesting deeper than [`MAX_CONTROL_DEPTH`] are rejected
 /// with [`RefineError::Expression`], so the recursion below cannot
 /// overflow the stack on adversarial input.
-fn rewrite_controls(expr: &str) -> Result<String, RefineError> {
+fn rw_ctrl(expr: &str) -> Result<String, RefineError> {
     rewrite_controls_at_depth(expr, 0)
 }
 
@@ -7210,7 +9303,7 @@ fn rewrite_range(
     end: usize,
     depth: usize,
 ) -> Result<String, RefineError> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(end - start);
     let mut i = start;
     // Whether a '/' at the next position would start a regex literal.
     // Mirrors the regexPossible argument of OpenRefine's
@@ -7339,13 +9432,19 @@ fn rewrite_range(
                 // Method-position controls are left for rhai: the
                 // receiver expression cannot be captured here, so
                 // they surface as ordinary rhai method calls, which
-                // hit the registered (eager) functions. For and/or
-                // that means method-position calls (x.and(y)) stay
-                // eager — the short-circuit rewrite applies to
-                // function-position calls only; for reduce it means
-                // x.reduce(...) is not rewritten (use the function
-                // form). Documented limitation, like argsToArray's.
-                if (ident == "argsToArray" || ident == "and" || ident == "or" || ident == "reduce")
+                // hit the registered (eager) functions. For `if`,
+                // leaving `x.if(...)` untouched prevents emitting
+                // invalid `x.({ ... })` syntax. For and/or that means
+                // method-position calls (x.and(y)) stay eager — the
+                // short-circuit rewrite applies to function-position
+                // calls only; for reduce it means x.reduce(...) is not
+                // rewritten (use the function form). Documented
+                // limitation, like argsToArray's.
+                if (ident == "if"
+                    || ident == "argsToArray"
+                    || ident == "and"
+                    || ident == "or"
+                    || ident == "reduce")
                     && out.ends_with('.')
                 {
                     out.push_str(&ident);
@@ -7650,10 +9749,22 @@ fn emit_control(ident: &str, args: &[String]) -> Option<String> {
             && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
     match ident {
-        // `if` is rewritten at any arity (identity replacement, as
-        // the original rewriter did); the registered grel_if then
-        // reports arity errors. The other controls require their
-        // exact arity and identifier-shaped variable arguments.
+        // Three-argument `if(cond, then, else)` rewrites to a lazy rhai
+        // if-expression so the unchosen branch is never evaluated.
+        // Truthiness matches `grel_if` exactly: `true` takes `then`,
+        // `false` or null (`()`) takes `else`, and any other condition
+        // type (including `GrelError`, strings, numbers, arrays) errors
+        // via `grel_strict_bool`. Binding `cond` once to the reserved
+        // temp `__grel_if_cond` avoids re-evaluation, and rhai's
+        // short-circuiting `&&` keeps null away from `grel_strict_bool`.
+        // Empty arguments or non-3 arities fall back to `grel_if(...)`
+        // so existing arity/syntax error behavior is preserved.
+        "if" if args.len() == 3 && !args.iter().any(|a| a.trim().is_empty()) => Some(format!(
+            "({{ let __grel_if_cond = ({}); if !grel_is_null(__grel_if_cond) && grel_strict_bool(__grel_if_cond) {{ {} }} else {{ {} }} }})",
+            arg(0),
+            arg(1),
+            arg(2)
+        )),
         "if" if !args.is_empty() => {
             let joined = args
                 .iter()
@@ -7932,8 +10043,9 @@ mod tests {
         Grid::with_rows(cm, vec![Row::new(vec![matched, plain])]).unwrap()
     }
 
+    // cell recon access exposes judgment match and candidates
     #[test]
-    fn cell_recon_access_exposes_judgment_match_and_candidates() {
+    fn cell_recon_access_exposes_judgment_match() {
         let g = recon_grid();
         // Matched cell: full recon bean access (OpenRefine's
         // cell.recon.* properties).
@@ -8002,19 +10114,19 @@ mod tests {
         // (match is a rhai reserved keyword that cannot follow a
         // dot), while match(...) calls are still renamed.
         assert_eq!(
-            rewrite_controls("cell.recon.match.id").unwrap(),
+            rw_ctrl("cell.recon.match.id").unwrap(),
             "cell.recon[\"match\"].id"
         );
         assert_eq!(
-            rewrite_controls("cell.recon.match").unwrap(),
+            rw_ctrl("cell.recon.match").unwrap(),
             "cell.recon[\"match\"]"
         );
         assert_eq!(
-            rewrite_controls("match(value, /a/)").unwrap(),
+            rw_ctrl("match(value, /a/)").unwrap(),
             "grel_match(value, grel_regex(\"a\", false))"
         );
         assert_eq!(
-            rewrite_controls("value.match(/a/)").unwrap(),
+            rw_ctrl("value.match(/a/)").unwrap(),
             "value.grel_match(grel_regex(\"a\", false))"
         );
     }
@@ -8100,8 +10212,9 @@ mod tests {
         );
     }
 
+    // split drops empty segments unless preserved
     #[test]
-    fn split_drops_empty_segments_unless_preserved() {
+    fn split_drops_emp_segments_unless_keep() {
         // Default: empty segments dropped (GREL preserveTokens=false).
         assert_eq!(
             eval_on("\"a,,b,\".split(\",\").join(\"|\")", 0, 0).unwrap(),
@@ -8131,8 +10244,9 @@ mod tests {
         );
     }
 
+    // substring basic range and negative indices
     #[test]
-    fn substring_basic_range_and_negative_indices() {
+    fn substring_basic_range_and_negative_idxs() {
         assert_eq!(
             eval_on("\"profound\".substring(3)", 0, 0).unwrap(),
             CellValue::string("found")
@@ -8153,8 +10267,9 @@ mod tests {
         );
     }
 
+    // substring out of range is an expression error
     #[test]
-    fn substring_out_of_range_is_an_expression_error() {
+    fn substring_out_of_range_is_an_expr_err() {
         assert!(matches!(
             eval_on("\"abc\".substring(10)", 0, 0).unwrap_err(),
             RefineError::Expression(_)
@@ -8308,8 +10423,9 @@ mod tests {
         );
     }
 
+    // if rewrite skips string literals and longer identifiers
     #[test]
-    fn if_rewrite_skips_string_literals_and_longer_identifiers() {
+    fn if_rewrite_skips_txt_literals_longer_ids() {
         // "if(" inside a string literal must not be rewritten.
         assert_eq!(
             eval_on("\"if(x)\".length()", 0, 0).unwrap(),
@@ -8320,14 +10436,189 @@ mod tests {
             CellValue::number(9.0)
         );
         // Unit tests of the rewriter itself.
-        assert_eq!(rewrite_controls("if(a, b)").unwrap(), "grel_if(a, b)");
-        assert_eq!(rewrite_controls("if (a, b)").unwrap(), "grel_if(a, b)");
-        assert_eq!(rewrite_controls("notify(a)").unwrap(), "notify(a)");
-        assert_eq!(rewrite_controls("\"if(a)\"").unwrap(), "\"if(a)\"");
-        assert_eq!(rewrite_controls("x.if").unwrap(), "x.if");
+        assert_eq!(rw_ctrl("if(a, b)").unwrap(), "grel_if(a, b)");
+        assert_eq!(rw_ctrl("if (a, b)").unwrap(), "grel_if(a, b)");
+        assert_eq!(rw_ctrl("notify(a)").unwrap(), "notify(a)");
+        assert_eq!(rw_ctrl("\"if(a)\"").unwrap(), "\"if(a)\"");
+        assert_eq!(rw_ctrl("x.if").unwrap(), "x.if");
         assert_eq!(
-            rewrite_controls("if(a, \"if(b)\", if(c, d, e))").unwrap(),
-            "grel_if(a, \"if(b)\", grel_if(c, d, e))"
+            rw_ctrl("if(a, \"if(b)\", if(c, d, e))").unwrap(),
+            "({ let __grel_if_cond = (a); if !grel_is_null(__grel_if_cond) && grel_strict_bool(__grel_if_cond) { \"if(b)\" } else { ({ let __grel_if_cond = (c); if !grel_is_null(__grel_if_cond) && grel_strict_bool(__grel_if_cond) { d } else { e } }) } })"
+        );
+        // Identifiers ending in `if` and method-position `.if(` stay untouched.
+        assert_eq!(rw_ctrl("elif(a, b, c)").unwrap(), "elif(a, b, c)");
+        assert_eq!(rw_ctrl("my_if(a, b, c)").unwrap(), "my_if(a, b, c)");
+        assert_eq!(rw_ctrl("x.if(a, b, c)").unwrap(), "x.if(a, b, c)");
+        // Wrong arity and empty arguments keep the grel_if fallback.
+        assert_eq!(
+            rw_ctrl("if(a, b, c, d)").unwrap(),
+            "grel_if(a, b, c, d)"
+        );
+        assert_eq!(
+            rw_ctrl("if(true, , \"b\")").unwrap(),
+            "grel_if(true, , \"b\")"
+        );
+    }
+
+    #[test]
+    fn if_short_circuits_unchosen_branch() {
+        // Unchosen branch must never evaluate or trigger runtime errors.
+        assert_eq!(
+            eval_on(r#"if(true, "ok", 1 / 0)"#, 0, 0).unwrap(),
+            CellValue::string("ok")
+        );
+        assert_eq!(
+            eval_on(r#"if(false, 1 / 0, "ok")"#, 0, 0).unwrap(),
+            CellValue::string("ok")
+        );
+        assert_eq!(
+            eval_on(r#"if(true, "ok", value.substring(100))"#, 0, 0).unwrap(),
+            CellValue::string("ok")
+        );
+        assert_eq!(
+            eval_on(r#"if(false, toDate("not-a-date"), "ok")"#, 0, 0).unwrap(),
+            CellValue::string("ok")
+        );
+        assert_eq!(
+            eval_on(r#"if(true, "ok", "abc".find(/[/))"#, 0, 0).unwrap(),
+            CellValue::string("ok")
+        );
+        assert_eq!(
+            eval_on(r#"if(false, "abc".match(/[/), "ok")"#, 0, 0).unwrap(),
+            CellValue::string("ok")
+        );
+        assert_eq!(
+            eval_on(r#"if(null, 1 / 0, "ok")"#, 0, 0).unwrap(),
+            CellValue::string("ok")
+        );
+        // The chosen branch still evaluates and surfaces errors.
+        assert!(eval_on(r#"if(true, 1 / 0, "ok")"#, 0, 0).is_err());
+        assert!(eval_on(r#"if(false, "ok", 1 / 0)"#, 0, 0).is_err());
+        // Expression, chaining, indexing, null, and argument positions.
+        assert_eq!(
+            eval_on(r#"if(true, "a", 1 / 0) + "!""#, 0, 0).unwrap(),
+            CellValue::string("a!")
+        );
+        assert_eq!(
+            eval_on(r#"if(false, 1 / 0, " a ").trim()"#, 0, 0).unwrap(),
+            CellValue::string("a")
+        );
+        assert_eq!(
+            eval_on(r#"if(true, [1, 2], 1 / 0).join(",")"#, 0, 0).unwrap(),
+            CellValue::string("1,2")
+        );
+        assert_eq!(
+            eval_on(r#"if(true, [10, 20], 1 / 0)[1]"#, 0, 0).unwrap(),
+            CellValue::number(20.0)
+        );
+        assert_eq!(eval_on("if(true, null, 1 / 0)", 0, 0).unwrap(), CellValue::Null);
+        assert_eq!(eval_on("if(false, 1 / 0, null)", 0, 0).unwrap(), CellValue::Null);
+        assert_eq!(
+            eval_on(r#"argsToArray(if(true, 1, 1 / 0), if(false, 1 / 0, 2)).join(",")"#, 0, 0)
+                .unwrap(),
+            CellValue::string("1,2")
+        );
+    }
+
+    // if handles nesting strings regexes and truthiness parity
+    #[test]
+    fn if_hnd_nesting_txts_regexes_truthiness() {
+        // Nested if(...) in condition, then, and else branches.
+        assert_eq!(
+            eval_on(
+                r#"if(if(true, true, 1 / 0), if(false, 1 / 0, "yes"), 1 / 0)"#,
+                0,
+                0
+            )
+            .unwrap(),
+            CellValue::string("yes")
+        );
+        assert_eq!(
+            eval_on(
+                r#"if(if(false, 1 / 0, false), 1 / 0, if(true, "nested-else", 1 / 0))"#,
+                0,
+                0
+            )
+            .unwrap(),
+            CellValue::string("nested-else")
+        );
+        assert_eq!(
+            eval_on(
+                r#"if(if(null, 1 / 0, false), 1 / 0, "null-cond")"#,
+                0,
+                0
+            )
+            .unwrap(),
+            CellValue::string("null-cond")
+        );
+        // Strings (with escapes, "if(", and commas) and regexes with commas.
+        assert_eq!(
+            eval_on(r#"if(true, "if(a, b, c), ok", 1 / 0)"#, 0, 0).unwrap(),
+            CellValue::string("if(a, b, c), ok")
+        );
+        assert_eq!(
+            eval_on(r#"if(false, 1 / 0, "a\"b,c")"#, 0, 0).unwrap(),
+            CellValue::string("a\"b,c")
+        );
+        assert_eq!(
+            eval_on(r#"if(true, 'it\'s, "if(x,y,z)"', 1 / 0)"#, 0, 0).unwrap(),
+            CellValue::string("it's, \"if(x,y,z)\"")
+        );
+        assert_eq!(
+            eval_on(r#"if(true, "end\\", 1 / 0)"#, 0, 0).unwrap(),
+            CellValue::string("end\\")
+        );
+        assert_eq!(
+            eval_on(r#"if("a,b".find(/a,b/).length() > 0, "matched", 1 / 0)"#, 0, 0).unwrap(),
+            CellValue::string("matched")
+        );
+        assert_eq!(
+            eval_on(r#"if(false, 1 / 0, "a,b".replace(/a,b/, "z"))"#, 0, 0).unwrap(),
+            CellValue::string("z")
+        );
+        // Truthiness parity with grel_if: only bool and null are accepted.
+        for bad_cond in [r#""true""#, "1", "0", r#""""#, "[]"] {
+            assert!(
+                eval_on(&format!(r#"if({bad_cond}, "a", "b")"#), 0, 0).is_err(),
+                "expected non-boolean condition {bad_cond} to error"
+            );
+        }
+        // Wrong arity, empty arg, and method-position calls still error.
+        assert!(eval_on(r#"if(true, "a")"#, 0, 0).is_err());
+        assert!(eval_on(r#"if(true, "a", "b", "c")"#, 0, 0).is_err());
+        assert!(eval_on("if()", 0, 0).is_err());
+        assert!(eval_on(r#"if(true, , "b")"#, 0, 0).is_err());
+        assert!(eval_on("value.if(true, 1, 2)", 0, 0).is_err());
+    }
+
+    // if lazy evaluation works across eval entry points
+    #[test]
+    fn if_lazy_evaluation_works_across_eval() {
+        let g = Grid::with_rows(
+            ColumnModel::new(vec!["s".to_string()]).unwrap(),
+            vec![
+                Row::from_values(vec![CellValue::string("skip")]),
+                Row::from_values(vec![CellValue::string("0123456789abc")]),
+            ],
+        )
+        .unwrap();
+        let expr = r#"if(value == "skip", "none", value.substring(10))"#;
+        let opts = TransformOptions::default();
+        assert!(validate_syntax(expr).is_ok());
+        assert_eq!(
+            preview_column_with_options(&g, 0, expr, &opts, 1).unwrap(),
+            vec![CellValue::string("none")]
+        );
+        assert_eq!(
+            transform_column_with_options(&g, 0, expr, &opts).unwrap(),
+            vec![CellValue::string("none"), CellValue::string("abc")]
+        );
+        assert_eq!(
+            transform_rows_with_options(&g, &[0, 1], 0, expr, &opts).unwrap(),
+            vec![
+                (0, CellValue::string("none")),
+                (1, CellValue::string("abc")),
+            ]
         );
     }
 
@@ -8371,8 +10662,9 @@ mod tests {
         assert_eq!(grid, before);
     }
 
+    // transform column fails fast with row context
     #[test]
-    fn transform_column_fails_fast_with_row_context() {
+    fn xform_col_fails_fast_with_row_context() {
         let grid = sample_grid();
         // Row 0's name is 6 chars; substring(10) fails on row 0.
         let err = transform_column(&grid, 0, "value.substring(10)").unwrap_err();
@@ -8411,8 +10703,9 @@ mod tests {
         ));
     }
 
+    // wrong argument type is an expression error
     #[test]
-    fn wrong_argument_type_is_an_expression_error() {
+    fn wrong_argument_type_is_an_expr_err() {
         assert!(matches!(
             eval_on("(42).trim()", 0, 0).unwrap_err(),
             RefineError::Expression(_)
@@ -8428,8 +10721,9 @@ mod tests {
         ));
     }
 
+    // out of range row and column are bounds errors
     #[test]
-    fn out_of_range_row_and_column_are_bounds_errors() {
+    fn out_of_range_row_and_col_are_bounds_errs() {
         let grid = sample_grid();
         assert!(matches!(
             eval("value", &grid, 99, 0).unwrap_err(),
@@ -8572,35 +10866,35 @@ mod tests {
     #[test]
     fn control_rewriter_unit_tests() {
         assert_eq!(
-            rewrite_controls("with(value, v, v.trim())").unwrap(),
+            rw_ctrl("with(value, v, v.trim())").unwrap(),
             "({ let v = (value); (v.trim()) })"
         );
         assert_eq!(
-            rewrite_controls("forEach(value.split(\",\"), v, v.trim())").unwrap(),
+            rw_ctrl("forEach(value.split(\",\"), v, v.trim())").unwrap(),
             "(value.split(\",\")).map(|v| v.trim())"
         );
         assert_eq!(
-            rewrite_controls("forEachIndex(a, i, v, v + i)").unwrap(),
+            rw_ctrl("forEachIndex(a, i, v, v + i)").unwrap(),
             "(a).map(|v, i| v + i)"
         );
         assert_eq!(
-            rewrite_controls("forRange(0, 10, 2, v, v * 2)").unwrap(),
+            rw_ctrl("forRange(0, 10, 2, v, v * 2)").unwrap(),
             "grel_range(0, 10, 2).map(|v| v * 2)"
         );
         // Nesting: arguments are rewritten recursively.
         assert_eq!(
-            rewrite_controls("with(x, a, forEach(y, b, b + a))").unwrap(),
+            rw_ctrl("with(x, a, forEach(y, b, b + a))").unwrap(),
             "({ let a = (x); ((y).map(|b| b + a)) })"
         );
         // Strings and longer identifiers are untouched.
         assert_eq!(
-            rewrite_controls("\"with(a, b, c)\"").unwrap(),
+            rw_ctrl("\"with(a, b, c)\"").unwrap(),
             "\"with(a, b, c)\""
         );
-        assert_eq!(rewrite_controls("notify(a)").unwrap(), "notify(a)");
+        assert_eq!(rw_ctrl("notify(a)").unwrap(), "notify(a)");
         // Malformed calls are left unrewritten.
-        assert_eq!(rewrite_controls("with(1, 2)").unwrap(), "with(1, 2)");
-        assert_eq!(rewrite_controls("forEach(a, 1, b)").unwrap(), "forEach(a, 1, b)");
+        assert_eq!(rw_ctrl("with(1, 2)").unwrap(), "with(1, 2)");
+        assert_eq!(rw_ctrl("forEach(a, 1, b)").unwrap(), "forEach(a, 1, b)");
     }
 
     // ----- resource limits -------------------------------------------
@@ -8624,7 +10918,7 @@ mod tests {
         assert_eq!(eval_on(&ok, 0, 0).unwrap(), CellValue::number(1.0));
         // The rewriter itself reports the depth error.
         assert!(matches!(
-            rewrite_controls(&expr).unwrap_err(),
+            rw_ctrl(&expr).unwrap_err(),
             RefineError::Expression(_)
         ));
     }
@@ -8638,12 +10932,12 @@ mod tests {
             RefineError::Expression(_)
         ));
         assert!(matches!(
-            rewrite_controls(&big).unwrap_err(),
+            rw_ctrl(&big).unwrap_err(),
             RefineError::Expression(_)
         ));
         // At the limit it still works.
         let at_limit = format!("\"{}\"", "a".repeat(MAX_EXPR_CHARS - 2));
-        assert!(rewrite_controls(&at_limit).is_ok());
+        assert!(rw_ctrl(&at_limit).is_ok());
     }
 
     #[test]
@@ -8672,8 +10966,9 @@ mod tests {
         );
     }
 
+    // runaway expressions hit the operation limit
     #[test]
-    fn runaway_expressions_hit_the_operation_limit() {
+    fn runaway_exprs_hit_the_op_limit() {
         // An infinite loop is stopped by the engine's operation cap
         // (rhai counts one operation per statement/expression) and
         // surfaces as an evaluation error.
@@ -8712,8 +11007,9 @@ mod tests {
         );
     }
 
+    // ngram fingerprint function matches the keyer
     #[test]
-    fn ngram_fingerprint_function_matches_the_keyer() {
+    fn ngram_fingerprint_function_match_keyer() {
         assert_eq!(
             eval_on("\"Paris\".ngramFingerprint(2)", 0, 0).unwrap(),
             CellValue::string("arispari")
@@ -8789,8 +11085,9 @@ mod tests {
         );
     }
 
+    // levenshtein distance function returns the edit count
     #[test]
-    fn levenshtein_distance_function_returns_the_edit_count() {
+    fn levenshtein_distance_function_ret_edit() {
         // OpenRefine's documented example.
         assert_eq!(
             eval_on("levenshteinDistance(\"New York\", \"newyork\")", 0, 0).unwrap(),
@@ -8899,8 +11196,9 @@ mod tests {
         );
     }
 
+    // to date month position is pinned per call
     #[test]
-    fn to_date_month_position_is_pinned_per_call() {
+    fn date_month_position_pinned_per_call() {
         let g = sample_grid();
         // Issue #3020 scenario: the month position must not switch
         // per cell. The 1-arg form is always month-first, so
@@ -9073,8 +11371,9 @@ mod tests {
         assert_eq!(eval_on("cells[\"nope\"].reverse()", 0, 0).unwrap(), CellValue::Null);
     }
 
+    // uniques dedupes keeping first occurrence order
     #[test]
-    fn uniques_dedupes_keeping_first_occurrence_order() {
+    fn uniques_dedupes_keeping_first_occurrence() {
         assert_eq!(
             eval_on("[1, 2, 1, 3, 2].uniques().join(\",\")", 0, 0).unwrap(),
             CellValue::string("1,2,3")
@@ -9214,8 +11513,9 @@ mod tests {
 
     // ----- on-error policies ------------------------------------------
 
+    // transform on error fail fast is the default
     #[test]
-    fn transform_on_error_fail_fast_is_the_default() {
+    fn xform_on_err_fail_fast_is_the_dfl() {
         let grid = sample_grid();
         // Row 0's name is 6 chars, so substring(10) fails on row 0.
         let err = transform_column_with_options(
@@ -9281,8 +11581,9 @@ mod tests {
         assert_eq!(values, vec![CellValue::Null, CellValue::Null, CellValue::Null]);
     }
 
+    // transform on error policies only affect failing rows
     #[test]
-    fn transform_on_error_policies_only_affect_failing_rows() {
+    fn xform_err_policies_affect_failing_rows() {
         // Rows 0 and 2 parse as dates, row 1 does not.
         let cm = ColumnModel::new(vec!["d".to_string()]).unwrap();
         let rows = vec![
@@ -9303,8 +11604,9 @@ mod tests {
         );
     }
 
+    // transform on error applies to unstorable results
     #[test]
-    fn transform_on_error_applies_to_unstorable_results() {
+    fn xform_err_applies_unstorable_results() {
         let grid = sample_grid();
         // split returns an array, which cannot be stored in a cell.
         let options = TransformOptions { on_error: OnError::StoreBlank };
@@ -9369,8 +11671,9 @@ mod tests {
         );
     }
 
+    // last index of returns char index of last occurrence
     #[test]
-    fn last_index_of_returns_char_index_of_last_occurrence() {
+    fn last_idx_ret_char_idx_last_occurrence() {
         // OpenRefine's documented example.
         assert_eq!(
             eval_on("\"parallel\".lastIndexOf(\"a\")", 0, 0).unwrap(),
@@ -9396,8 +11699,9 @@ mod tests {
         );
     }
 
+    // replace chars translates character by character
     #[test]
-    fn replace_chars_translates_character_by_character() {
+    fn repl_chars_translates_ch_by_ch() {
         // OpenRefine's documented example.
         assert_eq!(
             eval_on(
@@ -9460,8 +11764,9 @@ mod tests {
         );
     }
 
+    // diff date form matches java chrono unit semantics
     #[test]
-    fn diff_date_form_matches_java_chrono_unit_semantics() {
+    fn diff_date_form_match_java_chrono_unit() {
         let d = |s: &str| format!("toDate(\"{s}\")");
         // diff(d1, d2, unit) = d1 MINUS d2 (ChronoUnit.between(d2, d1)).
         assert_eq!(
@@ -9672,8 +11977,9 @@ mod tests {
         assert_eq!(eval_on("cells[\"nope\"].not()", 0, 0).unwrap(), CellValue::Null);
     }
 
+    // and or short circuit per issues 1145 2121
     #[test]
-    fn and_or_short_circuit_per_issues_1145_2121() {
+    fn or_short_circuit_per_issues_1145_2121() {
         let g = sample_grid();
         // DEVIATION from master (issues #1145/#2121): master's And/Or
         // are eager, so the failing side is always evaluated; here the
@@ -9729,12 +12035,12 @@ mod tests {
         // Rewriter output shape (function position rewrites, method
         // position and property access do not).
         assert_eq!(
-            rewrite_controls("and(a, b)").unwrap(),
+            rw_ctrl("and(a, b)").unwrap(),
             "({ let __grel_and0 = (a); if grel_is_null(__grel_and0) { () } else if grel_is_error(__grel_and0) { __grel_and0 } else if !grel_strict_bool(__grel_and0) { false } else { let __grel_and1 = (b); if !grel_strict_bool(__grel_and1) { false } else { true } } })"
         );
-        assert_eq!(rewrite_controls("x.and(y)").unwrap(), "x.and(y)");
-        assert_eq!(rewrite_controls("null").unwrap(), "()");
-        assert_eq!(rewrite_controls("a.null").unwrap(), "a.null");
+        assert_eq!(rw_ctrl("x.and(y)").unwrap(), "x.and(y)");
+        assert_eq!(rw_ctrl("null").unwrap(), "()");
+        assert_eq!(rw_ctrl("a.null").unwrap(), "a.null");
     }
 
     #[test]
@@ -9806,24 +12112,25 @@ mod tests {
         // Rewriter output shape (function position rewrites; method
         // position does not).
         assert_eq!(
-            rewrite_controls("reduce(a, v, acc, 0, v + acc)").unwrap(),
+            rw_ctrl("reduce(a, v, acc, 0, v + acc)").unwrap(),
             "({ let __grel_reduce_arr = (a); if grel_is_null(__grel_reduce_arr) { () } else if grel_is_error(__grel_reduce_arr) { __grel_reduce_arr } else { let acc = (0); for v in grel_expect_array(__grel_reduce_arr) { acc = (v + acc); } acc } })"
         );
         assert_eq!(
-            rewrite_controls("x.reduce(v, acc, 0, e)").unwrap(),
+            rw_ctrl("x.reduce(v, acc, 0, e)").unwrap(),
             "x.reduce(v, acc, 0, e)"
         );
     }
 
+    // scientific notation number literals issue 6384
     #[test]
-    fn scientific_notation_number_literals_issue_6384() {
+    fn scientific_notation_num_literals_issue() {
         // OpenRefine issue #6384 (open upstream): master's Scanner has
         // no exponent support. BEYOND-PARITY support here comes free
         // from rhai's native float literals (tokenizer accepts e/E
         // with an optional sign and digits), because the rewriter's
         // number scan (digits+dots) followed by its identifier scan
         // (e/E + digits) reassembles exponent literals VERBATIM —
-        // verified by the rewrite_controls assertions below. These
+        // verified by the rw_ctrl assertions below. These
         // tests pin the behavior; all expectations use exactly
         // representable binary values to avoid float-rounding flakes.
         assert_eq!(eval_on("1e5", 0, 0).unwrap(), CellValue::number(100000.0));
@@ -9851,15 +12158,16 @@ mod tests {
         );
         // The rewriter passes exponent literals through verbatim.
         assert_eq!(
-            rewrite_controls("1.5e-3 + 1E5").unwrap(),
+            rw_ctrl("1.5e-3 + 1E5").unwrap(),
             "1.5e-3 + 1E5"
         );
-        assert_eq!(rewrite_controls("1e5 / 2").unwrap(), "1e5 / 2");
-        assert_eq!(rewrite_controls("2 * 1e3").unwrap(), "2 * 1e3");
+        assert_eq!(rw_ctrl("1e5 / 2").unwrap(), "1e5 / 2");
+        assert_eq!(rw_ctrl("2 * 1e3").unwrap(), "2 * 1e3");
     }
 
+    // join with format specification issue 4962
     #[test]
-    fn join_with_format_specification_issue_4962() {
+    fn join_with_fmt_specification_issue_4962() {
         let g = sample_grid();
         // BEYOND-PARITY addition per OpenRefine issue #4962 (master's
         // Join takes exactly two arguments): the optional third
@@ -10051,8 +12359,9 @@ mod tests {
         assert!(eval("any(1)", &g, 0, 0).is_err());
     }
 
+    // cells value access on null cell issue 1036
     #[test]
-    fn cells_value_access_on_null_cell_issue_1036() {
+    fn cells_val_access_on_null_cell_issue_1036() {
         let g = sample_grid();
         // OpenRefine issue #1036: master returns null for
         // cells["col"].value on a blank cell (CellTuple yields null
@@ -10161,8 +12470,9 @@ mod tests {
         );
     }
 
+    // row cells column names and cell value fields
     #[test]
-    fn row_cells_column_names_and_cell_value_fields() {
+    fn row_cells_col_names_and_cell_val_fields() {
         let g = sample_grid();
         // `row.cells` behaves exactly like the top-level `cells`
         // binding (master: WrappedRow.getField("cells") returns a
@@ -10229,8 +12539,9 @@ mod tests {
         );
     }
 
+    // row flagged starred and master record grouping
     #[test]
-    fn row_flagged_starred_and_master_record_grouping() {
+    fn row_flagged_starred_master_rec_grouping() {
         // `row.flagged` / `row.starred` — master's public boolean Row
         // fields (default false), mirrored by row::Row.
         let g = sample_grid();
@@ -10316,8 +12627,9 @@ mod tests {
         );
     }
 
+    // row at returns the row map for an arbitrary row
     #[test]
-    fn row_at_returns_the_row_map_for_an_arbitrary_row() {
+    fn row_at_ret_row_map_arbitrary_row() {
         // Issue #200 (beyond-parity, owner-approved design): read-only
         // cross-row access. sample_grid: name/age/city; rows:
         // (" Alice", 30, "Paris"), ("Bob", 25, null), (null, null, "Lyon").
@@ -10388,8 +12700,9 @@ mod tests {
         );
     }
 
+    // row at record access matches the row binding
     #[test]
-    fn row_at_record_access_matches_the_row_binding() {
+    fn row_at_rec_access_match_the_row_binding() {
         // Same grid shape as the row.flagged/starred grouping test:
         // key column "k"; grouping indices [0, 1, 1, 2, 3].
         let rows = vec![
@@ -10441,8 +12754,9 @@ mod tests {
         );
     }
 
+    // row at out of range yields null and negative indices error
     #[test]
-    fn row_at_out_of_range_yields_null_and_negative_indices_error() {
+    fn row_at_out_range_yields_null_negative() {
         // Out of range -> null (rhai unit), like a missing map key.
         assert_eq!(eval_on("rowAt(99)", 0, 0).unwrap(), CellValue::Null);
         assert_eq!(
@@ -10474,8 +12788,9 @@ mod tests {
         }
     }
 
+    // row at works in transforms without mutating the grid
     #[test]
-    fn row_at_works_in_transforms_without_mutating_the_grid() {
+    fn row_at_works_xforms_wo_mutating_grid() {
         let g = sample_grid();
         let before = g.clone();
         // Every row reads row 0's name — the perf-relevant shape: one
@@ -10494,8 +12809,9 @@ mod tests {
         assert_eq!(values2[0], CellValue::string("rowAt"));
     }
 
+    // index brackets use grel semantics not rhai core
     #[test]
-    fn index_brackets_use_grel_semantics_not_rhai_core() {
+    fn idx_brackets_use_grel_semantics_not_rhai() {
         // Main-session ruling (bit-field leak): index brackets rewrite
         // to `.grel_index(idx)` method calls (see rewrite_range), so
         // rhai's core bit-field indexing on INT never applies.
@@ -10544,16 +12860,16 @@ mod tests {
         // Rewriter shape: array literals in prefix position are not
         // rewritten; index brackets are; `[` after `in` stays a literal.
         assert_eq!(
-            rewrite_controls("[1, 2][0]").unwrap(),
+            rw_ctrl("[1, 2][0]").unwrap(),
             "[1, 2].grel_index(0)"
         );
         assert_eq!(
-            rewrite_controls("cells[\"a\"]").unwrap(),
+            rw_ctrl("cells[\"a\"]").unwrap(),
             "cells.grel_index(\"a\")"
         );
-        assert_eq!(rewrite_controls("x in [1, 2]").unwrap(), "x in [1, 2]");
+        assert_eq!(rw_ctrl("x in [1, 2]").unwrap(), "x in [1, 2]");
         assert_eq!(
-            rewrite_controls("a[0][1]").unwrap(),
+            rw_ctrl("a[0][1]").unwrap(),
             "a.grel_index(0).grel_index(1)"
         );
     }
@@ -10617,11 +12933,11 @@ mod tests {
         // Rewriter shape; method-position calls are not rewritten
         // (documented limitation, like the other controls).
         assert_eq!(
-            rewrite_controls("filter(a, v, v > 1)").unwrap(),
+            rw_ctrl("filter(a, v, v > 1)").unwrap(),
             "(a).filter(|v| v > 1)"
         );
         assert_eq!(
-            rewrite_controls("x.filter(v, v)").unwrap(),
+            rw_ctrl("x.filter(v, v)").unwrap(),
             "x.filter(v, v)"
         );
     }
@@ -10824,8 +13140,9 @@ mod tests {
         );
     }
 
+    // beyond parity functions match documented intent
     #[test]
-    fn beyond_parity_functions_match_documented_intent() {
+    fn beyond_parity_functions_match_documented() {
         // Audit of the beyond-parity surface (no master to copy):
         // each function pinned against its documented intent in
         // grel_reference.rs / the module docs.
@@ -11118,12 +13435,13 @@ mod tests {
         // "String not properly closed").
         assert!(eval_on("'abc", 0, 0).is_err());
         // Rewriter shape.
-        assert_eq!(rewrite_controls("'a\\nb'").unwrap(), "\"a\\nb\"");
-        assert_eq!(rewrite_controls("'it\\'s'").unwrap(), "\"it's\"");
+        assert_eq!(rw_ctrl("'a\\nb'").unwrap(), "\"a\\nb\"");
+        assert_eq!(rw_ctrl("'it\\'s'").unwrap(), "\"it's\"");
     }
 
+    // split by lengths and has field match java
     #[test]
-    fn split_by_lengths_and_has_field_match_java() {
+    fn split_by_lens_and_has_field_match_java() {
         // splitByLengths (SplitByLengths.java): one segment per
         // length; the uncovered remainder is DISCARDED.
         assert_eq!(
@@ -11883,8 +14201,9 @@ mod tests {
         );
     }
 
+    // abs round floor ceil follow java semantics
     #[test]
-    fn abs_round_floor_ceil_follow_java_semantics() {
+    fn abs_round_floor_ceil_follow_java() {
         assert_eq!(eval_on("abs(-3)", 0, 0).unwrap(), CellValue::number(3.0));
         assert_eq!(eval_on("abs(-3.5)", 0, 0).unwrap(), CellValue::number(3.5));
         assert_eq!(eval_on("value.abs()", 0, 1).unwrap(), CellValue::number(30.0));
@@ -12016,20 +14335,21 @@ mod tests {
 
     // ----- Batch 2: forNonBlank control -----------------------------------
 
+    // for non blank rewriter emits lazy if expression
     #[test]
-    fn for_non_blank_rewriter_emits_lazy_if_expression() {
+    fn non_blank_rewriter_emits_lazy_if_expr() {
         assert_eq!(
-            rewrite_controls("forNonBlank(a, v, x, y)").unwrap(),
+            rw_ctrl("forNonBlank(a, v, x, y)").unwrap(),
             "({ let __grel_nb = (a); if grel_is_non_blank(__grel_nb) { let v = __grel_nb; (x) } else { (y) } })"
         );
         // Malformed shapes (wrong arity, non-identifier variable) are
         // left unrewritten so rhai reports a natural error.
         assert_eq!(
-            rewrite_controls("forNonBlank(a, 1, x, y)").unwrap(),
+            rw_ctrl("forNonBlank(a, 1, x, y)").unwrap(),
             "forNonBlank(a, 1, x, y)"
         );
         assert_eq!(
-            rewrite_controls("forNonBlank(a, v, x)").unwrap(),
+            rw_ctrl("forNonBlank(a, v, x)").unwrap(),
             "forNonBlank(a, v, x)"
         );
     }
@@ -12085,8 +14405,9 @@ mod tests {
 
     // ----- Batch 2: smartSplit --------------------------------------------
 
+    // smart split guesses and honors separators
     #[test]
-    fn smart_split_guesses_and_honors_separators() {
+    fn smart_split_guesses_and_honors_seps() {
         // Comma guess (OpenRefine SmartSplitTests).
         assert_eq!(
             eval_on(
@@ -12212,8 +14533,9 @@ mod tests {
 
     // ----- Batch 2: replaceEach -------------------------------------------
 
+    // replace each matches openrefine test vectors
     #[test]
-    fn replace_each_matches_openrefine_test_vectors() {
+    fn repl_each_match_openrefine_test_vectors() {
         // All expected values verified against OpenRefine's
         // ReplaceEachTest (canonical GitHub sources).
         assert_eq!(
@@ -12503,8 +14825,9 @@ mod tests {
         );
     }
 
+    // to string with format formats dates and numbers
     #[test]
-    fn to_string_with_format_formats_dates_and_numbers() {
+    fn to_txt_with_fmt_fmts_dates_and_nums() {
         let g = date_grid();
         // Date patterns (java.time DateTimeFormatter subset).
         assert_eq!(
@@ -12788,8 +15111,9 @@ mod tests {
         );
     }
 
+    // week of month and epoch millis match java
     #[test]
-    fn week_of_month_and_epoch_millis_match_java() {
+    fn week_month_epoch_millis_match_java() {
         assert_eq!(week_of_month(2026, 12, 20), 4);
         assert_eq!(week_of_month(2026, 12, 1), 1);
         assert_eq!(week_of_month(2026, 12, 6), 2);
@@ -12813,8 +15137,9 @@ mod tests {
         assert_eq!(format_fixed(FLOAT::NEG_INFINITY, 2), "-Infinity");
     }
 
+    // format date pattern supports the documented subset
     #[test]
-    fn format_date_pattern_supports_the_documented_subset() {
+    fn fmt_date_pattern_supp_documented_subset() {
         let iso = "2026-12-20T15:48:18Z";
         assert_eq!(format_date_pattern(iso, "yyyy-MM-dd").unwrap(), "2026-12-20");
         assert_eq!(format_date_pattern(iso, "MMM-dd-yyyy").unwrap(), "Dec-20-2026");
@@ -12859,8 +15184,9 @@ mod tests {
         );
     }
 
+    // replace each repeatedly converges or errors
     #[test]
-    fn replace_each_repeatedly_converges_or_errors() {
+    fn repl_each_repeatedly_converges_or_errs() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(
             replace_each_repeatedly("abcde", &s(&["ab", "d"]), &s(&["d", "t"])).unwrap(),
@@ -12875,8 +15201,9 @@ mod tests {
         );
     }
 
+    // smart split impl handles quotes and delimiters
     #[test]
-    fn smart_split_impl_handles_quotes_and_delimiters() {
+    fn smart_split_impl_hnd_quotes_and_delims() {
         let join = |a: Array| {
             a.iter()
                 .map(dynamic_to_text)
@@ -12924,8 +15251,9 @@ mod tests {
         assert_eq!(join(partition_impl("abc", "", false, true)), "abc,,");
     }
 
+    // hex and digest helpers match known vectors
     #[test]
-    fn hex_and_digest_helpers_match_known_vectors() {
+    fn hex_digest_helpers_match_known_vectors() {
         assert_eq!(to_hex(&[0x01, 0xab, 0xff]), "01abff");
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
@@ -12950,33 +15278,33 @@ mod tests {
     #[test]
     fn regex_literals_are_rewritten() {
         assert_eq!(
-            rewrite_controls("/a+b/").unwrap(),
+            rw_ctrl("/a+b/").unwrap(),
             "grel_regex(\"a+b\", false)"
         );
         // Escaped slash stays verbatim in the body; trailing i is the
         // case-insensitive flag.
         assert_eq!(
-            rewrite_controls("/a\\/b/i").unwrap(),
+            rw_ctrl("/a\\/b/i").unwrap(),
             "grel_regex(\"a\\\\/b\", true)"
         );
         // Division is untouched.
-        assert_eq!(rewrite_controls("a / b").unwrap(), "a / b");
-        assert_eq!(rewrite_controls("10 / 2").unwrap(), "10 / 2");
-        assert_eq!(rewrite_controls("value / 2").unwrap(), "value / 2");
-        assert_eq!(rewrite_controls("(a + b) / c").unwrap(), "(a + b) / c");
+        assert_eq!(rw_ctrl("a / b").unwrap(), "a / b");
+        assert_eq!(rw_ctrl("10 / 2").unwrap(), "10 / 2");
+        assert_eq!(rw_ctrl("value / 2").unwrap(), "value / 2");
+        assert_eq!(rw_ctrl("(a + b) / c").unwrap(), "(a + b) / c");
         // match(...) is renamed because match is a rhai keyword.
         assert_eq!(
-            rewrite_controls("match(value, /a/)").unwrap(),
+            rw_ctrl("match(value, /a/)").unwrap(),
             "grel_match(value, grel_regex(\"a\", false))"
         );
         assert_eq!(
-            rewrite_controls("value.match(/a/)").unwrap(),
+            rw_ctrl("value.match(/a/)").unwrap(),
             "value.grel_match(grel_regex(\"a\", false))"
         );
         // Strings are untouched.
-        assert_eq!(rewrite_controls("\"a/b\"").unwrap(), "\"a/b\"");
+        assert_eq!(rw_ctrl("\"a/b\"").unwrap(), "\"a/b\"");
         // Unterminated regex falls through unchanged.
-        assert_eq!(rewrite_controls("/ abc").unwrap(), "/ abc");
+        assert_eq!(rw_ctrl("/ abc").unwrap(), "/ abc");
     }
 
     #[test]
@@ -13010,14 +15338,14 @@ mod tests {
         );
         // Rewriter-level checks for operator and comma positions.
         assert_eq!(
-            rewrite_controls("1 + /a/").unwrap(),
+            rw_ctrl("1 + /a/").unwrap(),
             "1 + grel_regex(\"a\", false)"
         );
         assert_eq!(
-            rewrite_controls("foo(/a/, /b/)").unwrap(),
+            rw_ctrl("foo(/a/, /b/)").unwrap(),
             "foo(grel_regex(\"a\", false), grel_regex(\"b\", false))"
         );
-        assert_eq!(rewrite_controls("6 / 2 / 3").unwrap(), "6 / 2 / 3");
+        assert_eq!(rw_ctrl("6 / 2 / 3").unwrap(), "6 / 2 / 3");
         // Escaped slashes stay verbatim in the body and match a
         // literal '/'.
         assert_eq!(
@@ -13494,8 +15822,9 @@ mod tests {
         assert!(time_since_impl(0, Some("fortnight")).is_err());
     }
 
+    // ext to dynamic maps property ids to values
     #[test]
-    fn ext_to_dynamic_maps_property_ids_to_values() {
+    fn ext_to_dynamic_maps_property_ids_to_vals() {
         let mut ext = CellExtData::new();
         ext.insert("P569", CellValue::string("1950-03-11"));
         ext.insert("P19", CellValue::number(42.0));
@@ -13520,15 +15849,16 @@ mod tests {
         assert!(d.cast::<Map>().is_empty());
     }
 
+    // ext map property access yields null for missing ids
     #[test]
-    fn ext_map_property_access_yields_null_for_missing_ids() {
+    fn ext_map_property_access_yields_null_miss() {
         let mut ext = CellExtData::new();
         ext.insert("P569", CellValue::string("1950-03-11"));
         let mut scope = Scope::new();
         scope.push("ext", ext_to_dynamic(Some(&ext)));
         scope.push("noext", ext_to_dynamic(None));
         // No grid capture: this expression never calls rowAt.
-        let engine = build_engine(None, &[], &[]);
+        let engine = build_engine(None, &[], &[], false, None, None);
 
         let hit: Dynamic = engine
             .eval_with_scope(&mut scope, r#"ext["P569"]"#)
@@ -13548,11 +15878,12 @@ mod tests {
         assert!(miss3.is_unit());
     }
 
+    // args to array collects arguments into an array
     #[test]
-    fn args_to_array_collects_arguments_into_an_array() {
+    fn args_array_collects_arguments_array() {
         // The rewriter emits a plain array literal.
-        assert_eq!(rewrite_controls("argsToArray(1, 2)").unwrap(), "[1, 2]");
-        assert_eq!(rewrite_controls("argsToArray()").unwrap(), "[]");
+        assert_eq!(rw_ctrl("argsToArray(1, 2)").unwrap(), "[1, 2]");
+        assert_eq!(rw_ctrl("argsToArray()").unwrap(), "[]");
         // Any arity, including zero; elements evaluate eagerly.
         assert_eq!(
             eval_on("argsToArray(1, 2, 3).length()", 0, 0).unwrap(),
@@ -13586,8 +15917,9 @@ mod tests {
         assert!(eval_on("value.argsToArray(1)", 0, 0).is_err());
     }
 
+    // parse uri matches the canonical java test vector
     #[test]
-    fn parse_uri_matches_the_canonical_java_test_vector() {
+    fn parse_uri_match_canonical_java_test() {
         // OpenRefine's ParseUriTest sampleUri.
         let u = "https://www.openrefine.org:80/documentation#download?format=xml&os=mac";
         let q = |key: &str| format!("parseUri(\"{u}\").{key}");
@@ -13902,8 +16234,9 @@ mod tests {
         .unwrap()
     }
 
+    // null receiver yields null across the library
     #[test]
-    fn null_receiver_yields_null_across_the_library() {
+    fn null_receiver_yields_null_across_library() {
         let g = audit_grid();
         // Every function with a unit-receiver overload — the
         // engine-wide convention, verified against the registrations
@@ -13979,8 +16312,9 @@ mod tests {
         }
     }
 
+    // null receiver special cases match the documented convention
     #[test]
-    fn null_receiver_special_cases_match_the_documented_convention() {
+    fn null_receiver_special_cases_match() {
         let g = audit_grid();
         // Dynamic-receiver functions that answer about null directly.
         assert_eq!(eval("isBlank(value)", &g, 0, 0).unwrap(), CellValue::boolean(true));
@@ -14022,8 +16356,9 @@ mod tests {
         );
     }
 
+    // documented non propagating functions error on null
     #[test]
-    fn documented_non_propagating_functions_error_on_null() {
+    fn documented_non_propagating_functions_err() {
         let g = audit_grid();
         // Numeric functions, mod, range and multinomial deliberately
         // do not null-propagate (see the module docs): a null receiver
@@ -14054,8 +16389,9 @@ mod tests {
         }
     }
 
+    // error receiver propagates across the library
     #[test]
-    fn error_receiver_propagates_across_the_library() {
+    fn err_receiver_propagates_across_library() {
         let g = audit_grid();
         // Error values propagate unchanged through functions with
         // GrelError overloads.
@@ -14086,8 +16422,9 @@ mod tests {
         );
     }
 
+    // get fields extracts keys from maps and arrays
     #[test]
-    fn get_fields_extracts_keys_from_maps_and_arrays() {
+    fn get_fields_extracts_keys_maps_arrays() {
         let g = audit_grid();
         // A map yields its keys, sorted for determinism.
         assert_eq!(
@@ -14156,8 +16493,9 @@ mod tests {
         );
     }
 
+    // unicode type reports java category names per code point
     #[test]
-    fn unicode_type_reports_java_category_names_per_code_point() {
+    fn uni_type_reports_java_category_names_per() {
         let g = sample_grid();
         // One entry per Unicode code point, with Java Character.getType
         // names (UnicodeType.java's translateType table).
@@ -14204,8 +16542,9 @@ mod tests {
         );
     }
 
+    // split by char type groups runs by category
     #[test]
-    fn split_by_char_type_groups_runs_by_category() {
+    fn split_char_type_groups_runs_category() {
         let g = sample_grid();
         // Letter/digit/letter runs (commons-lang splitByCharacterType).
         assert_eq!(
@@ -14241,4 +16580,1127 @@ mod tests {
             CellValue::Null
         );
     }
+
+    // ----- AST reuse, scope pruning, validate_syntax, preview ---------
+
+    // validate syntax accepts valid grel and rejects invalid syntax
+    #[test]
+    fn vld_syntax_accepts_valid_grel_rej_inv() {
+        for expr in [
+            "value.trim().toLowercase()",
+            "if(isBlank(value), \"x\", cells[\"city\"])",
+            "rowAt(0).cells[\"name\"]",
+            "with(value, v, v.trim())",
+            "value.match(/foo/i)",
+            "cell.recon.match.id",
+            "null",
+        ] {
+            assert!(validate_syntax(expr).is_ok(), "expected valid syntax: {expr}");
+        }
+
+        for expr in ["value.trim(", "1 + * 2", "[1, 2"] {
+            assert!(
+                matches!(validate_syntax(expr), Err(RefineError::Expression(_))),
+                "expected syntax error: {expr}"
+            );
+        }
+
+        let huge = format!("value{}", " ".repeat(MAX_EXPR_CHARS));
+        assert!(matches!(
+            validate_syntax(&huge),
+            Err(RefineError::Expression(_))
+        ));
+    }
+
+    // preview column with options respects limit and keeps full grid context
+    #[test]
+    fn prv_col_w_opts_respects_limit_keeps_full() {
+        let grid = sample_grid();
+        let default_opts = TransformOptions::default();
+
+        assert_eq!(
+            preview_column_with_options(&grid, 0, "value.trim()", &default_opts, 0).unwrap(),
+            Vec::<CellValue>::new()
+        );
+        assert_eq!(
+            preview_column_with_options(&grid, 0, "value.trim()", &default_opts, 2).unwrap(),
+            vec![CellValue::string("Alice"), CellValue::string("Bob")]
+        );
+        assert_eq!(
+            preview_column_with_options(&grid, 0, "value.trim()", &default_opts, 10).unwrap(),
+            vec![
+                CellValue::string("Alice"),
+                CellValue::string("Bob"),
+                CellValue::Null,
+            ]
+        );
+        // Full grid context is preserved for rowAt even when limit < grid.len().
+        assert_eq!(
+            preview_column_with_options(&grid, 0, "rowAt(2).cells[\"city\"]", &default_opts, 1)
+                .unwrap(),
+            vec![CellValue::string("Lyon")]
+        );
+        assert!(matches!(
+            preview_column_with_options(&grid, 9, "value", &default_opts, 1),
+            Err(RefineError::ColumnIndexOutOfBounds { index: 9, len: 3 })
+        ));
+        let keep = TransformOptions {
+            on_error: OnError::KeepOriginal,
+        };
+        assert_eq!(
+            preview_column_with_options(&grid, 0, "value.substring(10)", &keep, 1).unwrap(),
+            vec![CellValue::string(" Alice")]
+        );
+        let err = preview_column_with_options(&grid, 0, "value.substring(10)", &default_opts, 1)
+            .unwrap_err();
+        assert!(matches!(err, RefineError::Expression(m) if m.contains("row 0")));
+    }
+
+    // analyze scope needs prunes unused bindings
+    #[test]
+    fn analyze_scope_needs_prunes_unused() {
+        assert_eq!(
+            analyze_scope_needs("value.trim()"),
+            ScopeNeeds {
+                needs_value: true,
+                ..ScopeNeeds::default()
+            }
+        );
+        assert_eq!(
+            analyze_scope_needs("cells.grel_index(\"row\").value"),
+            ScopeNeeds {
+                needs_cells: true,
+                ..ScopeNeeds::default()
+            }
+        );
+        let row_needs = analyze_scope_needs("row.cells.grel_index(\"city\")");
+        assert_eq!(
+            row_needs,
+            ScopeNeeds {
+                needs_row: true,
+                ..ScopeNeeds::default()
+            }
+        );
+        assert!(row_needs.needs_records());
+
+        let row_at_needs = analyze_scope_needs("rowAt(0).cells.grel_index(\"name\")");
+        assert_eq!(
+            row_at_needs,
+            ScopeNeeds {
+                needs_row_at: true,
+                ..ScopeNeeds::default()
+            }
+        );
+        assert!(row_at_needs.needs_records());
+
+        assert_eq!(
+            analyze_scope_needs("rowAt(row.index - 1)"),
+            ScopeNeeds {
+                needs_row: true,
+                needs_row_at: true,
+                ..ScopeNeeds::default()
+            }
+        );
+        assert_eq!(
+            analyze_scope_needs("0..rowIndex"),
+            ScopeNeeds {
+                needs_row_index: true,
+                ..ScopeNeeds::default()
+            }
+        );
+        assert_eq!(
+            analyze_scope_needs("\"rowAt cells row cell value\""),
+            ScopeNeeds::default()
+        );
+        assert_eq!(
+            analyze_scope_needs("cell.recon.id"),
+            ScopeNeeds {
+                needs_cell: true,
+                ..ScopeNeeds::default()
+            }
+        );
+        assert_eq!(
+            analyze_scope_needs("columnName"),
+            ScopeNeeds {
+                needs_column_name: true,
+                ..ScopeNeeds::default()
+            }
+        );
+        assert_eq!(
+            analyze_scope_needs("PI"),
+            ScopeNeeds {
+                needs_pi: true,
+                ..ScopeNeeds::default()
+            }
+        );
+        assert!(analyze_scope_needs("`${cells.grel_index(\"city\")}`").needs_cells);
+    }
+
+    // ast reuse matches eval and isolates scope between rows
+    #[test]
+    fn ast_reuse_match_eval_isolates_scope_btw() {
+        let grid = sample_grid();
+        let opts = TransformOptions::default();
+        for expr in [
+            "value.trim()",
+            "cells[\"city\"]",
+            "row.index + \":\" + row.columnNames[0]",
+            "if row.index > 0 { rowAt(row.index - 1).cells[\"name\"] } else { \"first\" }",
+            "columnName + \":\" + rowIndex",
+            "cell.value",
+            "PI",
+        ] {
+            let expected: Vec<CellValue> = (0..grid.len())
+                .map(|r| eval(expr, &grid, r, 0).unwrap())
+                .collect();
+            let actual = transform_column_with_options(&grid, 0, expr, &opts).unwrap();
+            assert_eq!(actual, expected, "mismatch for expression: {expr}");
+        }
+
+        // Top-level `let` in one row must not leak into the reused scope.
+        assert_eq!(
+            transform_column_with_options(&grid, 0, "let x = rowIndex; x", &opts).unwrap(),
+            vec![
+                CellValue::number(0.0),
+                CellValue::number(1.0),
+                CellValue::number(2.0),
+            ]
+        );
+        assert_eq!(
+            transform_rows_with_options(&grid, &[2, 0], 0, "cells[\"city\"]", &opts).unwrap(),
+            vec![
+                (2, CellValue::string("Lyon")),
+                (0, CellValue::string("Paris")),
+            ]
+        );
+    }
+
+    #[test]
+    fn compile_error_honors_on_error_policies() {
+        let grid = sample_grid();
+        let expr = "value.trim(";
+
+        let fail_fast = transform_column_with_options(
+            &grid,
+            0,
+            expr,
+            &TransformOptions {
+                on_error: OnError::FailFast,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(fail_fast, RefineError::Expression(m) if m.contains("row 0")));
+
+        let keep = TransformOptions {
+            on_error: OnError::KeepOriginal,
+        };
+        assert_eq!(
+            transform_column_with_options(&grid, 0, expr, &keep).unwrap(),
+            vec![
+                CellValue::string(" Alice"),
+                CellValue::string("Bob"),
+                CellValue::Null,
+            ]
+        );
+
+        let stored = transform_column_with_options(
+            &grid,
+            0,
+            expr,
+            &TransformOptions {
+                on_error: OnError::StoreError,
+            },
+        )
+        .unwrap();
+        assert_eq!(stored.len(), 3);
+        assert!(stored.iter().all(|v| matches!(v, CellValue::Error(_))));
+
+        assert_eq!(
+            transform_column_with_options(
+                &grid,
+                0,
+                expr,
+                &TransformOptions {
+                    on_error: OnError::StoreBlank,
+                },
+            )
+            .unwrap(),
+            vec![CellValue::Null, CellValue::Null, CellValue::Null]
+        );
+
+        assert_eq!(
+            preview_column_with_options(&grid, 0, expr, &keep, 2).unwrap(),
+            vec![CellValue::string(" Alice"), CellValue::string("Bob")]
+        );
+        assert_eq!(
+            transform_rows_with_options(&grid, &[2, 0], 0, expr, &keep).unwrap(),
+            vec![(2, CellValue::Null), (0, CellValue::string(" Alice"))]
+        );
+        let row_fail_fast = transform_rows_with_options(
+            &grid,
+            &[2, 0],
+            0,
+            expr,
+            &TransformOptions {
+                on_error: OnError::FailFast,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(row_fail_fast, RefineError::Expression(m) if m.contains("row 2")));
+    }
+
+    fn force_rhai_preview(
+        grid: &Grid,
+        col: usize,
+        expr: &str,
+        on_error: OnError,
+        limit: usize,
+    ) -> Result<Vec<CellValue>, RefineError> {
+        let count = grid.len().min(limit);
+        let rewritten = rw_ctrl(expr)?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut compiled = CompiledRhaiTransform::compile(grid, col, &rewritten)?;
+        let mut values = Vec::with_capacity(count);
+        for row in 0..count {
+            values.push(compiled.eval_row(grid, row, col, on_error)?);
+        }
+        Ok(values)
+    }
+
+    fn force_rhai_rows(
+        grid: &Grid,
+        rows: &[usize],
+        col: usize,
+        expr: &str,
+        on_error: OnError,
+    ) -> Result<Vec<(usize, CellValue)>, RefineError> {
+        let rewritten = rw_ctrl(expr)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut compiled = CompiledRhaiTransform::compile(grid, col, &rewritten)?;
+        let mut values = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let value = compiled.eval_row(grid, row, col, on_error)?;
+            values.push((row, value));
+        }
+        Ok(values)
+    }
+
+    fn assert_same_result<T: PartialEq + std::fmt::Debug>(
+        actual: Result<T, RefineError>,
+        expected: Result<T, RefineError>,
+        ctx: &str,
+    ) {
+        match (actual, expected) {
+            (Ok(a), Ok(e)) => assert_eq!(a, e, "{ctx}"),
+            (Err(a), Err(e)) => assert_eq!(a.to_string(), e.to_string(), "{ctx}"),
+            (a, e) => panic!("{ctx}: mismatch between actual {a:?} and expected {e:?}"),
+        }
+    }
+
+    fn mixed_types_grid() -> Grid {
+        let cm = ColumnModel::new(vec!["val".to_string(), "other".to_string()]).unwrap();
+        let date = CellValue::date("2024-06-15T12:30:00Z").unwrap();
+        let rows = vec![
+            Row::from_values(vec![CellValue::string("  Alice  "), CellValue::Null]),
+            Row::from_values(vec![CellValue::string(""), CellValue::string("Paris")]),
+            Row::from_values(vec![CellValue::string("   "), CellValue::Null]),
+            Row::from_values(vec![
+                CellValue::string(" \x0B\u{00A0}hi\u{00A0} "),
+                CellValue::number(7.5),
+            ]),
+            Row::from_values(vec![CellValue::string("  CAFÉ  "), CellValue::boolean(false)]),
+            Row::from_values(vec![CellValue::string("  straße  "), date.clone()]),
+            Row::from_values(vec![CellValue::Null, CellValue::error("other boom")]),
+            Row::from_values(vec![CellValue::error("boom"), CellValue::Null]),
+            Row::from_values(vec![CellValue::number(42.5), CellValue::string("Lyon")]),
+            Row::from_values(vec![CellValue::boolean(true), CellValue::Null]),
+            Row::from_values(vec![date, CellValue::string("Berlin")]),
+        ];
+        Grid::with_rows(cm, rows).unwrap()
+    }
+
+    // fast expr parser matches canonical and rejects others
+    #[test]
+    fn fast_expr_parser_match_canonical_rej() {
+        assert_eq!(parse_fast_expr("value"), Some(FastExpr::Value));
+        assert_eq!(parse_fast_expr("  value  "), Some(FastExpr::Value));
+        assert_eq!(parse_fast_expr("value.trim()"), Some(FastExpr::Trim));
+        assert_eq!(
+            parse_fast_expr("value.toLowercase()"),
+            Some(FastExpr::ToLowercase)
+        );
+        assert_eq!(
+            parse_fast_expr("value.toUppercase()"),
+            Some(FastExpr::ToUppercase)
+        );
+        assert_eq!(
+            parse_fast_expr("value.trim().toLowercase()"),
+            Some(FastExpr::TrimLowercase)
+        );
+        assert_eq!(
+            parse_fast_expr("value.trim().toUppercase()"),
+            Some(FastExpr::TrimUppercase)
+        );
+        assert_eq!(
+            parse_fast_expr("if(isBlank(value), \"N/A\", value)"),
+            Some(FastExpr::IfBlank("N/A"))
+        );
+        assert_eq!(
+            parse_fast_expr("if(isBlank(value),\"\",value)"),
+            Some(FastExpr::IfBlank(""))
+        );
+        assert_eq!(
+            parse_fast_expr("if(isBlank(value), 'it\"s', value)"),
+            Some(FastExpr::IfBlank("it\"s"))
+        );
+        assert_eq!(
+            parse_fast_expr("if(isBlank(value), \"it's\", value)"),
+            Some(FastExpr::IfBlank("it's"))
+        );
+        assert_eq!(
+            parse_fast_expr("if(value.isBlank(), \"N/A\", value)"),
+            Some(FastExpr::IfBlank("N/A"))
+        );
+        assert_eq!(
+            parse_fast_expr("if(value.isBlank(), 'it\"s', value)"),
+            Some(FastExpr::IfBlank("it\"s"))
+        );
+        assert_eq!(parse_fast_expr("isBlank(value)"), Some(FastExpr::IsBlank));
+        assert_eq!(parse_fast_expr("value.isBlank()"), Some(FastExpr::IsBlank));
+        assert_eq!(
+            parse_fast_expr("cells[\"city\"]"),
+            Some(FastExpr::CellsGet("city"))
+        );
+        assert_eq!(
+            parse_fast_expr("cells['city']"),
+            Some(FastExpr::CellsGet("city"))
+        );
+        assert_eq!(
+            parse_fast_expr("cells[\"city\"].value"),
+            Some(FastExpr::CellsGetValue("city"))
+        );
+        assert_eq!(
+            parse_fast_expr("cells['first name'].value"),
+            Some(FastExpr::CellsGetValue("first name"))
+        );
+
+        let rejected = [
+            "value.trim() + \"x\"",
+            "value.trim(1)",
+            "value.strip()",
+            "value.toLowercase().trim()",
+            "value .trim()",
+            "if(isBlank(value), \"a\\\"b\", value)",
+            "if(isBlank(value), 'a\\'b', value)",
+            "if(isBlank(value), \"a\\nb\", value)",
+            "if(isBlank(value), \"a\nb\", value)",
+            "if(isBlank(value), \"x\" + \"y\", value)",
+            "if( isBlank(value), \"x\", value)",
+            "if(value == \"a\", value.substring(1, 2, 3), value)",
+            "if(value == \"a\", error(\"boom\"), value)",
+            "if(value == \"a\", value.trim(), \"b\", \"c\")",
+            "if(value == \"a\", , value)",
+            "if(value == \"a\", \"x\", value) + \"y\"",
+            "isBlank(value, 1)",
+            "value.isBlank(1)",
+            "cells[\"a\" + \"b\"]",
+            "cells[\"a\\\"b\"]",
+            "cells[\"city\"].trim()",
+            "cells[0]",
+            "cells[ \"city\" ]",
+            "row.cells[\"city\"]",
+        ];
+        for expr in rejected {
+            assert_eq!(parse_fast_expr(expr), None, "should reject {expr:?}");
+        }
+
+        let oversized = format!("if(isBlank(value), \"{}\", value)", "x".repeat(MAX_EXPR_CHARS));
+        assert_eq!(parse_fast_expr(&oversized), None);
+    }
+
+    // fast trim and case match stdlib including unicode and vtab
+    #[test]
+    fn fast_trim_case_match_stdlib_including() {
+        let samples = [
+            "",
+            "   ",
+            "\t\x0B\x0C\r\n",
+            "\u{00A0}  hi \u{2003}",
+            "\u{00A0}",
+            "  hello\u{00A0}",
+            "\u{00A0}hello  ",
+            "  Alice  ",
+            "CAFÉ",
+            "  straße  ",
+            "  ASCII 123  ",
+        ];
+        for s in samples {
+            assert_eq!(fast_trim_slice(s), s.trim(), "trim mismatch for {s:?}");
+            assert_eq!(
+                fast_to_lowercase(s),
+                s.to_lowercase(),
+                "lowercase mismatch for {s:?}"
+            );
+            assert_eq!(
+                fast_to_uppercase(s),
+                s.to_uppercase(),
+                "uppercase mismatch for {s:?}"
+            );
+        }
+    }
+
+    // fast expr matches rhai across all cell types and on error policies
+    #[test]
+    fn fast_expr_match_rhai_across_cell_types() {
+        let grid = mixed_types_grid();
+        let exprs = [
+            "value",
+            "value.trim()",
+            "value.toLowercase()",
+            "value.toUppercase()",
+            "value.trim().toLowercase()",
+            "value.trim().toUppercase()",
+            "if(isBlank(value), \"FALLBACK\", value)",
+            "if(isBlank(value), 'it\"s', value)",
+            "if(isBlank(value), \"it's\", value)",
+            "if(value.isBlank(), \"FALLBACK\", value)",
+            "if(value.isBlank(), 'it\"s', value)",
+            "isBlank(value)",
+            "value.isBlank()",
+            "cells[\"other\"]",
+            "cells[\"other\"].value",
+            "cells[\"missing\"]",
+            "cells[\"missing\"].value",
+        ];
+        let policies = [
+            OnError::FailFast,
+            OnError::KeepOriginal,
+            OnError::StoreError,
+            OnError::StoreBlank,
+        ];
+        let row_subset = [10, 0, 2, 6, 7, 8, 9];
+
+        for expr in exprs {
+            assert!(validate_syntax(expr).is_ok(), "validate_syntax for {expr:?}");
+            assert_eq!(
+                resolve_fast_expr(expr, &grid).is_some(),
+                !expr.contains("missing"),
+                "resolve_fast_expr presence for {expr:?}"
+            );
+            for on_error in policies {
+                let opts = TransformOptions { on_error };
+                assert_same_result(
+                    transform_column_with_options(&grid, 0, expr, &opts),
+                    force_rhai_preview(&grid, 0, expr, on_error, grid.len()),
+                    &format!("transform {expr} {on_error:?}"),
+                );
+                for limit in [0, 5, 100] {
+                    assert_same_result(
+                        preview_column_with_options(&grid, 0, expr, &opts, limit),
+                        force_rhai_preview(&grid, 0, expr, on_error, limit),
+                        &format!("preview({limit}) {expr} {on_error:?}"),
+                    );
+                }
+                assert_same_result(
+                    transform_rows_with_options(&grid, &[], 0, expr, &opts),
+                    force_rhai_rows(&grid, &[], 0, expr, on_error),
+                    &format!("rows([]) {expr} {on_error:?}"),
+                );
+                assert_same_result(
+                    transform_rows_with_options(&grid, &row_subset, 0, expr, &opts),
+                    force_rhai_rows(&grid, &row_subset, 0, expr, on_error),
+                    &format!("rows(subset) {expr} {on_error:?}"),
+                );
+            }
+        }
+
+        // Verify isBlank parity explicitly: Null, Error, and "" take the fallback,
+        // while whitespace-only strings and non-string scalars stay untouched.
+        let replaced = transform_column_with_options(
+            &grid,
+            0,
+            "if(isBlank(value), \"FALLBACK\", value)",
+            &TransformOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(replaced[0], CellValue::string("  Alice  "));
+        assert_eq!(replaced[1], CellValue::string("FALLBACK"));
+        assert_eq!(replaced[2], CellValue::string("   "));
+        assert_eq!(replaced[6], CellValue::string("FALLBACK"));
+        assert_eq!(replaced[7], CellValue::string("FALLBACK"));
+        assert_eq!(replaced[8], CellValue::number(42.5));
+        assert_eq!(replaced[9], CellValue::boolean(true));
+
+        let flags = transform_column_with_options(
+            &grid,
+            0,
+            "isBlank(value)",
+            &TransformOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(flags[0], CellValue::boolean(false));
+        assert_eq!(flags[1], CellValue::boolean(true));
+        assert_eq!(flags[2], CellValue::boolean(false));
+        assert_eq!(flags[6], CellValue::boolean(true));
+        assert_eq!(flags[7], CellValue::boolean(true));
+        assert_eq!(flags[8], CellValue::boolean(false));
+        assert_eq!(flags[9], CellValue::boolean(false));
+    }
+
+    // fast expr matches eval without fallback on text null error grid
+    #[test]
+    fn fast_expr_match_eval_wo_fb_text_null_err() {
+        let cm = ColumnModel::new(vec!["text".to_string(), "blank_col".to_string()]).unwrap();
+        let rows = vec![
+            Row::from_values(vec![CellValue::string("  Alice  "), CellValue::Null]),
+            Row::from_values(vec![CellValue::string(""), CellValue::Null]),
+            Row::from_values(vec![CellValue::string("   "), CellValue::Null]),
+            Row::from_values(vec![CellValue::string("  CAFÉ  "), CellValue::Null]),
+            Row::from_values(vec![CellValue::string("  straße  "), CellValue::Null]),
+            Row::from_values(vec![CellValue::Null, CellValue::Null]),
+            Row::from_values(vec![CellValue::error("boom"), CellValue::Null]),
+        ];
+        let grid = Grid::with_rows(cm, rows).unwrap();
+        let opts = TransformOptions {
+            on_error: OnError::FailFast,
+        };
+        let exprs = [
+            "value",
+            "value.trim()",
+            "value.toLowercase()",
+            "value.toUppercase()",
+            "value.trim().toLowercase()",
+            "value.trim().toUppercase()",
+            "if(isBlank(value), \"X\", value)",
+            "if(value.isBlank(), \"X\", value)",
+            "isBlank(value)",
+            "value.isBlank()",
+            "cells[\"blank_col\"]",
+            "cells[\"blank_col\"].value",
+        ];
+        for expr in exprs {
+            let actual = transform_column_with_options(&grid, 0, expr, &opts).unwrap();
+            let expected: Vec<CellValue> = (0..grid.len())
+                .map(|row| eval(expr, &grid, row, 0).unwrap())
+                .collect();
+            assert_eq!(actual, expected, "eval mismatch for {expr}");
+        }
+    }
+
+    // fast case predicates match stdlib including unicode specials
+    #[test]
+    fn fast_case_predicates_match_stdlib() {
+        let samples = [
+            "",
+            "   ",
+            "abc123!?",
+            "ABC123!?",
+            "Alice",
+            "alice",
+            "ALICE",
+            "café",
+            "CAFÉ",
+            "straße",
+            "STRASSE",
+            "\u{0130}", // İ -> i\u{0307}
+            "\u{01C5}", // ǅ (titlecase)
+            "\u{03A3}", // Σ (Greek capital sigma)
+            "\u{03C2}", // ς (Greek final sigma)
+            "\u{0391}\u{03A3}", // ΑΣ -> ας
+        ];
+        for s in samples {
+            if is_already_lowercase(s) {
+                assert_eq!(s.to_lowercase(), s, "false-positive lowercase for {s:?}");
+            }
+            if is_already_uppercase(s) {
+                assert_eq!(s.to_uppercase(), s, "false-positive uppercase for {s:?}");
+            }
+        }
+        assert!(is_already_lowercase("already lower 123"));
+        assert!(!is_already_lowercase("Has Upper"));
+        assert!(is_already_uppercase("ALREADY UPPER 123"));
+        assert!(!is_already_uppercase("has lower"));
+    }
+
+    // transform column diff matches filtered transform column across policies
+    #[test]
+    fn xform_col_diff_match_filt_xform_col() {
+        let grid = mixed_types_grid();
+        let exprs = [
+            "value",
+            "value.trim()",
+            "value.toLowercase()",
+            "value.toUppercase()",
+            "value.trim().toLowercase()",
+            "value.trim().toUppercase()",
+            "if(isBlank(value), \"FALLBACK\", value)",
+            "if(isBlank(value), \"\", value)",
+            "if(value.isBlank(), \"FALLBACK\", value)",
+            "isBlank(value)",
+            "value.isBlank()",
+            "cells[\"other\"]",
+            "cells[\"other\"].value",
+            "cells[\"val\"]",
+            "cells[\"missing\"]",
+            "value + \"!\"",
+            "value.trim(",
+        ];
+        let policies = [
+            OnError::FailFast,
+            OnError::KeepOriginal,
+            OnError::StoreError,
+            OnError::StoreBlank,
+        ];
+        for expr in exprs {
+            for on_error in policies {
+                let opts = TransformOptions { on_error };
+                let actual = transform_column_diff_with_options(&grid, 0, expr, &opts);
+                let expected = transform_column_with_options(&grid, 0, expr, &opts).map(|vals| {
+                    vals.into_iter()
+                        .enumerate()
+                        .filter(|(row, new_val)| {
+                            let old_val = grid
+                                .row(*row)
+                                .unwrap()
+                                .get(0)
+                                .map(|c| c.value())
+                                .unwrap_or(&CellValue::Null);
+                            new_val != old_val
+                        })
+                        .collect::<Vec<_>>()
+                });
+                assert_same_result(actual, expected, &format!("diff {expr} {on_error:?}"));
+            }
+        }
+        assert_eq!(
+            transform_column_diff_with_options(&grid, 0, "value", &TransformOptions::default())
+                .unwrap(),
+            Vec::new()
+        );
+    }
+
+    // fast if lazy matches rhai across cell types and on-error policies
+    #[test]
+    fn fast_if_lazy_match_rhai_all_types() {
+        let grid = mixed_types_grid();
+        let exprs = [
+            "if(value == \"___never___\", value.substring(99), value)",
+            "if(value != \"___never___\", value, value.substring(99))",
+            "if(\"  Alice  \" == value, \"HIT\", value)",
+            "if(value == 'a,b', 'c,d', value)",
+            "if(isBlank(value), \"x\", \"y\")",
+            "if(value.isBlank(), \"x\", \"y\")",
+            "if(isNonBlank(value), value.trim(), \"EMPTY\")",
+            "if(value.isNonBlank(), value.trim().toLowercase(), null)",
+            "if(value.length() > 3, value.substring(0, 2), value)",
+            "if(length(value) >= 5, value.toUppercase(), \"short\")",
+            "if(value.length() == 0, \"EMPTY\", length(value))",
+            "if(value > 10, \"BIG\", value)",
+            "if(10 <= value, 1, 0)",
+            "if(value == 42.5, true, false)",
+            "if(true, \"ok\", value.substring(99))",
+            "if(false, value.substring(99), \"fallback\")",
+            "if(null, value.substring(99), \"from_null\")",
+            "if(value == \"___never___\", substring(value, 99), value.trim())",
+            "if(value == \"___never___\", value.substring(99), value.isBlank())",
+            "if(value == \"___never___\", value.substring(99), value.isNonBlank())",
+            "if(value == \"___never___\", value.substring(99), value.trim().toUppercase())",
+        ];
+        let policies = [
+            OnError::FailFast,
+            OnError::KeepOriginal,
+            OnError::StoreError,
+            OnError::StoreBlank,
+        ];
+        for expr in exprs {
+            assert!(
+                matches!(parse_fast_expr(expr), Some(FastExpr::If(..))),
+                "expected FastExpr::If for {expr:?}"
+            );
+            assert!(validate_syntax(expr).is_ok(), "validate_syntax for {expr:?}");
+            for on_error in policies {
+                let opts = TransformOptions { on_error };
+                assert_same_result(
+                    transform_column_with_options(&grid, 0, expr, &opts),
+                    force_rhai_preview(&grid, 0, expr, on_error, grid.len()),
+                    &format!("if transform {expr} {on_error:?}"),
+                );
+                let actual_diff = transform_column_diff_with_options(&grid, 0, expr, &opts);
+                let expected_diff =
+                    force_rhai_preview(&grid, 0, expr, on_error, grid.len()).map(|vals| {
+                        vals.into_iter()
+                            .enumerate()
+                            .filter(|(row, new_val)| {
+                                let old_val = grid
+                                    .row(*row)
+                                    .unwrap()
+                                    .get(0)
+                                    .map(|c| c.value())
+                                    .unwrap_or(&CellValue::Null);
+                                new_val != old_val
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                assert_same_result(
+                    actual_diff,
+                    expected_diff,
+                    &format!("if diff {expr} {on_error:?}"),
+                );
+            }
+        }
+    }
+
+    // row.recordIndex and lazy record.cells group multi-row records
+    #[test]
+    fn row_rec_idx_and_lazy_rec_cells() {
+        let cm = ColumnModel::new(vec!["id".into(), "tag".into(), "note".into()]).unwrap();
+        let grid = Grid::with_rows(
+            cm,
+            vec![
+                Row::from_values(vec![
+                    CellValue::string("R0"),
+                    CellValue::string("a"),
+                    CellValue::string(""),
+                ]),
+                Row::from_values(vec![
+                    CellValue::Null,
+                    CellValue::string("b"),
+                    CellValue::string(" "),
+                ]),
+                Row::from_values(vec![
+                    CellValue::Null,
+                    CellValue::Error("bad".into()),
+                    CellValue::string("ok"),
+                ]),
+                Row::from_values(vec![
+                    CellValue::Null,
+                    CellValue::Null,
+                    CellValue::Null,
+                ]),
+                Row::from_values(vec![
+                    CellValue::string("R2"),
+                    CellValue::string("z"),
+                    CellValue::Null,
+                ]),
+            ],
+        )
+        .unwrap();
+
+        let opts = TransformOptions::default();
+        // Record 0 = rows 0..3, Record 1 = blank row 3, Record 2 = row 4.
+        let rec_idxs = transform_column_with_options(&grid, 0, "row.recordIndex", &opts).unwrap();
+        assert_eq!(
+            rec_idxs,
+            vec![
+                CellValue::Number(0.0),
+                CellValue::Number(0.0),
+                CellValue::Number(0.0),
+                CellValue::Number(1.0),
+                CellValue::Number(2.0),
+            ]
+        );
+        // recordIndex matches row.record.index and rowAt(i).recordIndex.
+        for r in 0..grid.len() {
+            let ri = eval("row.recordIndex", &grid, r, 0).unwrap();
+            assert_eq!(ri, eval("row.record.index", &grid, r, 0).unwrap());
+            assert_eq!(
+                ri,
+                eval(&format!("rowAt({r}).recordIndex"), &grid, 0, 0).unwrap()
+            );
+        }
+        // Out-of-range rowAt yields null via get$recordIndex unit getter.
+        assert_eq!(eval("rowAt(99).recordIndex", &grid, 0, 0).unwrap(), CellValue::Null);
+
+        // When only row.recordIndex is referenced, record.cells is omitted lazily.
+        assert_eq!(
+            eval("hasField(row.record, \"cells\")", &grid, 0, 0).unwrap(),
+            CellValue::Boolean(true)
+        );
+        // Blank (null, "", error) skipped; whitespace-only " " kept.
+        assert_eq!(
+            eval("row.record.cells[\"tag\"].join(\"|\")", &grid, 1, 0).unwrap(),
+            CellValue::string("a|b")
+        );
+        assert_eq!(
+            eval("row.record.cells[\"note\"].join(\"|\")", &grid, 2, 0).unwrap(),
+            CellValue::string(" |ok")
+        );
+        // Separate record is isolated.
+        assert_eq!(
+            eval("row.record.cells[\"tag\"].join(\"|\")", &grid, 4, 0).unwrap(),
+            CellValue::string("z")
+        );
+        // Works identically across preview, subset transform, and diff.
+        assert_eq!(
+            preview_column_with_options(&grid, 0, "row.record.cells[\"tag\"].join(\",\")", &opts, 2)
+                .unwrap(),
+            vec![CellValue::string("a,b"), CellValue::string("a,b")]
+        );
+        assert_eq!(
+            transform_rows_with_options(&grid, &[1, 4], 0, "row.recordIndex", &opts).unwrap(),
+            vec![(1, CellValue::Number(0.0)), (4, CellValue::Number(2.0))]
+        );
+        let diff = transform_column_diff_with_options(&grid, 0, "row.recordIndex", &opts).unwrap();
+        assert_eq!(diff.len(), 5);
+    }
+
+    // ScopeNeeds detects record and cross without slowing row.recordIndex
+    #[test]
+    fn scope_needs_rec_and_cross_flags() {
+        let rec_idx = analyze_scope_needs("row.recordIndex");
+        assert!(rec_idx.needs_row);
+        assert!(!rec_idx.needs_record);
+        assert!(rec_idx.needs_records());
+
+        let rec_cells = analyze_scope_needs("row.record.cells.grel_index(\"tag\")");
+        assert!(rec_cells.needs_row);
+        assert!(rec_cells.needs_record);
+        assert!(rec_cells.needs_records());
+
+        let row_at_rec = analyze_scope_needs("rowAt(0).record.cells.grel_index(\"tag\")");
+        assert!(row_at_rec.needs_row_at);
+        assert!(row_at_rec.needs_record);
+
+        let quoted = analyze_scope_needs("cells.grel_index(\"record\")");
+        assert!(quoted.needs_cells);
+        assert!(!quoted.needs_record);
+        assert!(!quoted.needs_records());
+
+        assert!(analyze_scope_needs("value.cross(\"P\", \"k\")").needs_cross);
+        assert!(analyze_scope_needs("cross(value, \"P\", \"k\")").needs_cross);
+        assert!(!analyze_scope_needs("\"cross record\"").needs_cross);
+        assert!(!analyze_scope_needs("\"cross record\"").needs_record);
+    }
+
+    // FastExpr remains active for canonical trims and cell lookups
+    #[test]
+    fn fast_expr_not_regressed_by_rec() {
+        assert_eq!(parse_fast_expr("value.trim()"), Some(FastExpr::Trim));
+        assert_eq!(parse_fast_expr("value.recordIndex"), None);
+        assert_eq!(parse_fast_expr("row.recordIndex"), None);
+        let grid = sample_grid();
+        let trimmed = transform_column(&grid, 0, "value.trim()").unwrap();
+        assert_eq!(trimmed[0], CellValue::string("Alice"));
+    }
+
+    // cross() supports hit, multi-match, miss, null, types, and errors
+    #[test]
+    fn cross_eval_hit_multi_miss_and_err() {
+        let books_cm = ColumnModel::new(vec!["author_id".into(), "title".into()]).unwrap();
+        let books = Grid::with_rows(
+            books_cm,
+            vec![
+                Row::from_values(vec![CellValue::Number(1.0), CellValue::string("B1")]),
+                Row::from_values(vec![CellValue::Number(2.0), CellValue::string("B2")]),
+                Row::from_values(vec![CellValue::Number(99.0), CellValue::string("B3")]),
+                Row::from_values(vec![CellValue::Null, CellValue::string("B4")]),
+                Row::from_values(vec![CellValue::string("1"), CellValue::string("B5")]),
+                Row::from_values(vec![CellValue::Number(-0.0), CellValue::string("B6")]),
+            ],
+        )
+        .unwrap();
+
+        let authors_cm = ColumnModel::new(vec!["id".into(), "name".into()]).unwrap();
+        let authors = Grid::with_rows(
+            authors_cm,
+            vec![
+                Row::from_values(vec![CellValue::Number(1.0), CellValue::string("Ada")]),
+                Row::from_values(vec![CellValue::Number(1.0), CellValue::string("Alan")]),
+                Row::from_values(vec![CellValue::Number(2.0), CellValue::string("Grace")]),
+                Row::from_values(vec![CellValue::Number(0.0), CellValue::string("Zero")]),
+            ],
+        )
+        .unwrap();
+
+        let mut reg = CrossLookupRegistry::new();
+        reg.register("Authors", authors);
+
+        // Single match hit (function and method syntax).
+        assert_eq!(
+            eval_with_cross(
+                "cross(value, \"Authors\", \"id\")[0].cells[\"name\"]",
+                &books,
+                1,
+                0,
+                &reg
+            )
+            .unwrap(),
+            CellValue::string("Grace")
+        );
+        assert_eq!(
+            eval_with_cross(
+                "value.cross(\"Authors\", \"id\")[0].cells[\"name\"]",
+                &books,
+                1,
+                0,
+                &reg
+            )
+            .unwrap(),
+            CellValue::string("Grace")
+        );
+        // 2-arg form defaults to target project's key column ("id").
+        assert_eq!(
+            eval_with_cross("cross(value, \"Authors\")[0].cells[\"name\"]", &books, 1, 0, &reg)
+                .unwrap(),
+            CellValue::string("Grace")
+        );
+        // Multi-match returns all matching rows in order.
+        assert_eq!(
+            eval_with_cross(
+                "forEach(cross(value, \"Authors\", \"id\"), r, r.cells[\"name\"]).join(\"|\")",
+                &books,
+                0,
+                0,
+                &reg
+            )
+            .unwrap(),
+            CellValue::string("Ada|Alan")
+        );
+        // Record access on crossed row works when `record` is referenced.
+        assert_eq!(
+            eval_with_cross(
+                "cross(value, \"Authors\", \"id\")[0].record.cells[\"name\"].join(\"|\")",
+                &books,
+                1,
+                0,
+                &reg
+            )
+            .unwrap(),
+            CellValue::string("Grace")
+        );
+        // Miss and null key return empty arrays.
+        assert_eq!(
+            eval_with_cross("cross(value, \"Authors\", \"id\").len()", &books, 2, 0, &reg)
+                .unwrap(),
+            CellValue::Number(0.0)
+        );
+        assert_eq!(
+            eval_with_cross("cross(value, \"Authors\", \"id\").len()", &books, 3, 0, &reg)
+                .unwrap(),
+            CellValue::Number(0.0)
+        );
+        // Strict key typing: "1" != 1.0, while -0.0 == 0.0.
+        assert_eq!(
+            eval_with_cross("cross(value, \"Authors\", \"id\").len()", &books, 4, 0, &reg)
+                .unwrap(),
+            CellValue::Number(0.0)
+        );
+        assert_eq!(
+            eval_with_cross(
+                "cross(value, \"Authors\", \"id\")[0].cells[\"name\"]",
+                &books,
+                5,
+                0,
+                &reg
+            )
+            .unwrap(),
+            CellValue::string("Zero")
+        );
+        // Missing project and missing column return clear errors.
+        let err = eval_with_cross("cross(value, \"Missing\", \"id\")", &books, 0, 0, &reg)
+            .unwrap_err();
+        assert!(matches!(err, RefineError::Expression(m) if m.contains("Missing")));
+        let err = eval_with_cross("cross(value, \"Authors\", \"nope\")", &books, 0, 0, &reg)
+            .unwrap_err();
+        assert!(matches!(err, RefineError::Expression(m) if m.contains("nope")));
+    }
+
+    // transform_column_with_cross works and plain eval reports no registry
+    #[test]
+    fn cross_xform_and_no_reg_error() {
+        let left_cm = ColumnModel::new(vec!["k".into()]).unwrap();
+        let left = Grid::with_rows(
+            left_cm,
+            vec![
+                Row::from_values(vec![CellValue::string("a")]),
+                Row::from_values(vec![CellValue::string("b")]),
+            ],
+        )
+        .unwrap();
+        let right_cm = ColumnModel::new(vec!["k".into(), "v".into()]).unwrap();
+        let right = Grid::with_rows(
+            right_cm,
+            vec![Row::from_values(vec![
+                CellValue::string("a"),
+                CellValue::string("hit"),
+            ])],
+        )
+        .unwrap();
+
+        let mut reg = CrossLookupRegistry::new();
+        reg.register("Right", right);
+
+        let opts = TransformOptions::default();
+        let vals = transform_column_with_cross(
+            &left,
+            0,
+            "forEach(cross(value, \"Right\", \"k\"), r, r.cells[\"v\"]).join(\",\")",
+            &opts,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(vals, vec![CellValue::string("hit"), CellValue::string("")]);
+
+        // Plain eval without a registry produces an actionable error.
+        let err = eval("cross(value, \"Right\", \"k\")", &left, 0, 0).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::Expression(m) if m.contains("no project lookup registry")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    // Tests cross() current-grid self-join and cell-map unwrapping.
+    #[test]
+    fn cross_self_join_and_cell_map() {
+        let cm = ColumnModel::new(vec!["k".into(), "lbl".into()]).unwrap();
+        let grid = Grid::with_rows(
+            cm,
+            vec![
+                Row::from_values(vec![CellValue::string("a"), CellValue::string("first")]),
+                Row::from_values(vec![CellValue::string("a"), CellValue::string("second")]),
+                Row::from_values(vec![CellValue::string("b"), CellValue::string("solo")]),
+            ],
+        )
+        .unwrap();
+
+        // 1-arg self-join works without an external registry.
+        assert_eq!(
+            eval(
+                "forEach(cross(value), r, r.cells[\"lbl\"]).join(\"|\")",
+                &grid,
+                0,
+                0
+            )
+            .unwrap(),
+            CellValue::string("first|second")
+        );
+        // Empty project name self-joins on an explicit column.
+        assert_eq!(
+            eval(
+                "cross(value, \"\", \"lbl\")[0].cells[\"k\"]",
+                &grid,
+                2,
+                1
+            )
+            .unwrap(),
+            CellValue::string("b")
+        );
+        // cell map unwraps .value just like OpenRefine's WrappedCell.
+        assert_eq!(
+            eval(
+                "forEach(cross(cell, \"\", \"k\"), r, r.cells[\"lbl\"]).join(\"|\")",
+                &grid,
+                0,
+                0
+            )
+            .unwrap(),
+            CellValue::string("first|second")
+        );
+    }
 }
+
+

@@ -1,0 +1,6 @@
+{"ts": "2025-06-10T08:00:01Z", "service": "edge-proxy", "metric": "latency_ms", "value": 18, "host": "web-01"}
+{"ts": "2025-06-10T08:00:05Z", "service": "Edge-Proxy", "metric": "latency_ms", "value": 21, "host": "web-01"}
+{"ts": "2025-06-10T08:00:12Z", "service": "api-gw", "metric": "error_rate", "value": 0.04, "host": "web-02"}
+{"ts": "2025-06-10T08:00:25Z", "service": "pg-writer", "metric": "latency_ms", "value": 1420, "host": "db-01"}
+{"ts": "2025-06-10T08:00:31Z", "service": "queue-proc", "metric": "depth", "value": 12, "host": "worker-01"}
+{"ts": "2025-06-10T08:00:40Z", "service": "queue-proc", "metric": "latency_ms", "value": null, "host": "worker-01"}

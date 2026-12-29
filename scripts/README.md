@@ -5,11 +5,23 @@
 | Script / utility | Purpose | Output |
 |---|---|---|
 | `scripts/generate_datasets.sh` | Generates deterministic CSV datasets with awk | `scripts/data/customers_{10k,100k,1m}.csv` |
-| `scripts/openrefine_driver.sh` | Submits project creation, four transforms (including a no-op floor), preview, and CSV export to a running OpenRefine; reports the median of `--reps` runs | `RESULT\|<dataset>\|<metric>\|<seconds>` lines |
-| `scripts/run_benchmarks.sh` | Orchestrates datasets, criterion, the OpenRefine driver, and report generation; exits non-zero when a requested side fails, and never reuses a skipped side's stale outputs | Logs, driver output, `scripts/results.md` |
-| `scripts/run_bench_smoke.sh` | Quick smoke pass over every criterion target (`--quick`, fast-first, graceful FAILED rows); derives targets from `crates/bench/Cargo.toml` at runtime; `--sha` stamps citable output, `--only` runs a subset | stdout + `scripts/results/bench-smoke-results.md` (gitignored; citable only when `--sha` is passed) |
+| `scripts/generate_exhaustive_fixtures.py` | Generates 10K TSV/JSON/XML/XLSX/ODS fixtures from `customers_10k.csv` for `--exhaustive` | `scripts/data/customers_10k.{tsv,json,xml,xlsx,ods}` |
+| `scripts/bench_or.sh` | Headlessly times OpenRefine 3.10.x via curl (`--profile common\|dev\|exhaustive`, `--sizes`, `--only-metrics`) | `RESULT\|<dataset>\|<metric>\|<seconds>` lines |
+| `scripts/bench_io.sh` | Headlessly times public `https://mgbilby.github.io/REFINErs/` via Playwright (`--profile common\|dev\|exhaustive`, `--scales`, `--only-metrics`) | `UI_RESULT\|<dataset>\|<metric>\|<ms>` lines |
+| `scripts/bench_ui.sh` | Starts local `devserver` and benchmarks `crates/refiners-app/dist` via Playwright (`--profile common\|dev\|exhaustive`, `--scales`, `--only-metrics`) | `UI_RESULT\|<dataset>\|<metric>\|<ms>` lines |
+| `scripts/bench_all.sh` | Orchestrates OpenRefine, REFINErs.io, REFINErs.ui, and optional `--with-srv` under `--common`, `--dev`, or `--exhaustive` into unified comparison tables (all ms); supports `--only-1m`, `--fill-missing`, and `--only-failed` | `bench/benchmarks_{common,dev,exhaustive}.md` (or `--tag <name>`) |
+| `scripts/run_benchmarks.sh` | Legacy Criterion + OpenRefine orchestrator | Logs, driver output, `scripts/results.md` |
+| `scripts/bench_core.sh` | Quick smoke pass over every criterion target (`--quick`, fast-first, graceful FAILED rows); derives targets from `crates/bench/Cargo.toml` at runtime; `--sha` stamps citable output, `--only` runs a subset, `--only-failed` retries only `FAILED` targets from `OUT_MD` | stdout + `scripts/results/bench-smoke-results.md` (gitignored; citable only when `--sha` is passed) |
 | `scripts/test_run_benchmarks.sh` | Mocked regression test for `run_benchmarks.sh` (skip-flag and stale-result handling); runs the real orchestrator in a `mktemp` sandbox with a stub `cargo` and stub OpenRefine driver — no network, no repo-state changes | Exit 0 with `ALL SCENARIOS PASSED`, non-zero on any scenario failure |
 | `crates/bench/src/bin/dump_datasets.rs` | Writes datasets from the Rust generator | Directory supplied on the command line |
+
+## Tiered Comparison Profiles (`bench_all.sh`)
+
+| Flag | Default output | Scope |
+|---|---|---|
+| `--common` (default) | `bench/benchmarks_common.md` | 10 most common shared features (`App Start`, `CSV Import`, `Preview expression`, `Transform: trim_lower`, `Undo`, `Redo`, `Text Facet`, `Sort ascending`, `Clustering: fingerprint`, `CSV Export`) |
+| `--dev` | `bench/benchmarks_dev.md` | 10K & 100K bottleneck targets where REFINErs.io / REFINErs.ui lag OpenRefine (`App Start`, `CSV Import`, `Preview`, all 4 GREL transforms including `noop`, `Undo`, `Redo`, `Text Facet`, `Numeric Facet`, `Sort`, `Clustering`, `Add column`, `CSV` & `XLSX` exports) |
+| `--exhaustive` | `bench/benchmarks_exhaustive.md` | All UI-reachable parallel features (multi-format 10K imports, all GREL transforms, history extract/apply, facets/search, sort & rows/records toggle, column & row ops, all 7 shared clustering algorithms, and real parallel exports including Template & Project Archive) |
 
 ## Datasets
 
@@ -39,7 +51,7 @@
 
 ## Criterion targets
 
-The manifest currently declares **22 targets**. `run_bench_smoke.sh` derives its target list
+The manifest currently declares **22 targets**. `bench_core.sh` derives its target list
 from `crates/bench/Cargo.toml`, so newly declared targets are not silently omitted.
 
 | Target | Source | Workload |
@@ -69,10 +81,10 @@ from `crates/bench/Cargo.toml`, so newly declared targets are not silently omitt
 
 ## Criterion results
 
-No citable milestone numbers exist yet. Run `scripts/run_bench_smoke.sh` for a preliminary
+No citable milestone numbers exist yet. Run `scripts/bench_core.sh` for a preliminary
 `--quick` pass (output goes to the gitignored `scripts/results/`); per the results contract
-in `docs/BENCHMARKING.md` a number is citable only with the commit SHA it was measured at.
-Full milestone runs are owner-run.
+in `bench/BENCHMARKING.md` a number is citable only with the commit SHA it was measured at.
+Full runs should be executed on the target host and recorded with the commit SHA; current side-by-side comparison reports live in `bench/benchmarks_vm1_exhaustive.md` and `bench/benchmarks_vm2_exhaustive.md`.
 
 ## Commands and artifacts
 
@@ -82,12 +94,15 @@ Full milestone runs are owner-run.
 | Write Rust datasets | `cargo run --manifest-path crates/bench/Cargo.toml --bin dump_datasets -- /tmp/rust-data` |
 | Cross-check generators | `diff -r /tmp/rust-data scripts/data` |
 | Run full criterion suite | `cargo bench --manifest-path crates/bench/Cargo.toml` |
-| Run smoke pass (fixture acceptance before full runs) | `bash scripts/run_bench_smoke.sh --sha <commit-sha>` (`--only <t1,t2,...>` for a subset) |
-| Run OpenRefine driver | `bash scripts/openrefine_driver.sh --base-url http://127.0.0.1:3333 --reps 3` |
-| Run orchestrator | `bash scripts/run_benchmarks.sh` |
+| Run smoke pass (fixture acceptance before full runs) | `bash scripts/bench_core.sh --sha <commit-sha>` (`--only <t1,t2,...>` for a subset) |
+| Run 10-feature comparison (`--common`) | `bash scripts/bench_all.sh --common --or-dir ../OpenRefine --reps 3` (`bench/benchmarks_common.md`) |
+| Run dev bottleneck suite (`--dev`) | `bash scripts/bench_all.sh --dev --or-dir ../OpenRefine --reps 3` (`bench/benchmarks_dev.md`) |
+| Run full parity suite (`--exhaustive`) | `bash scripts/bench_all.sh --exhaustive --or-dir ../OpenRefine --reps 3` (`bench/benchmarks_exhaustive.md`) |
+| Run OpenRefine driver | `bash scripts/bench_or.sh --base-url http://127.0.0.1:3333 --reps 3 --profile common` |
+| Run orchestrator (Criterion) | `bash scripts/run_benchmarks.sh` |
 | Criterion report | `crates/bench/target/criterion/report/index.html` |
 | Raw estimates | `crates/bench/target/criterion/<group>/<case>/<size>/new/estimates.json` |
-| Combined report | `scripts/results.md` (generated by the orchestrator) |
+| Combined report | `scripts/results.md` (generated by `run_benchmarks.sh`) |
 
 ## Caveats
 

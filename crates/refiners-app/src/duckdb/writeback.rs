@@ -100,17 +100,60 @@
 //! all-or-nothing per operation.
 
 use std::fmt;
+use std::fmt::Write as _;
 
 use refiners_core::{Cell, CellValue, Grid, Operation, RefineError};
 #[cfg(target_arch = "wasm32")]
 use refiners_core::History;
-use refiners_export::sql_exporter::escape_identifier;
 use serde_json::Value;
 
 use super::compare::PushdownError;
-use super::{number_column, text_column, DuckDbError};
+use super::DuckDbError;
 #[cfg(target_arch = "wasm32")]
 use super::bindings;
+
+/// Appends a double-quoted SQL identifier directly into `out`
+/// (double quotes doubled — matching `escape_identifier`).
+fn push_sql_identifier(out: &mut String, name: &str) {
+    out.push('"');
+    let bytes = name.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            if start < i {
+                out.push_str(&name[start..i]);
+            }
+            out.push_str("\"\"");
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&name[start..]);
+    }
+    out.push('"');
+}
+
+/// Appends a single-quoted DuckDB string literal directly into `out`
+/// (single quotes doubled, backslashes untouched — matching
+/// [`super::escape_literal`]).
+fn push_sql_literal(out: &mut String, value: &str) {
+    out.push('\'');
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\'' {
+            if start < i {
+                out.push_str(&value[start..i]);
+            }
+            out.push_str("''");
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&value[start..]);
+    }
+    out.push('\'');
+}
 
 /// Maximum cell changes in one write-back operation. Bounds the
 /// parse/plan/apply cost of a single undo step; beyond it
@@ -247,25 +290,13 @@ pub fn json_to_cell(value: &Value) -> Result<CellValue, WritebackError> {
 
 // ----- result parsing -----
 
-/// Parses a write-back result (`[{"__row": N, "value": V}, …]`) into
-/// `(row index, new cell)` pairs, **sorted by row index**.
-///
-/// Fail-fast validation, all before any grid mutation: the JSON must
-/// be an array of at most [`MAX_WRITEBACK_CHANGES`] objects, each with
-/// an integer `"__row"` in `0..row_count` and a `"value"` mappable by
-/// [`json_to_cell`]; row indices must be unique. Because the output is
-/// sorted, unique and in-bounds, a result with exactly `row_count`
-/// rows covers every row exactly once, in row order — the contract
-/// [`plan_add_column_writeback`] relies on.
-pub fn parse_writeback_rows(
-    json: &str,
+/// Validates and parses one array of write-back row objects
+/// (`[{"__row": N, "value": V}, …]`) into sorted, unique, in-bounds
+/// `(row index, new cell)` pairs.
+fn parse_writeback_row_array(
+    rows: &[Value],
     row_count: usize,
 ) -> Result<Vec<(usize, CellValue)>, WritebackError> {
-    let value: Value =
-        serde_json::from_str(json).map_err(|e| WritebackError::InvalidJson(e.to_string()))?;
-    let rows = value.as_array().ok_or_else(|| {
-        WritebackError::InvalidJson("expected a JSON array of rows".to_string())
-    })?;
     if rows.len() > MAX_WRITEBACK_CHANGES {
         return Err(WritebackError::TooManyChanges {
             limit: MAX_WRITEBACK_CHANGES,
@@ -309,6 +340,63 @@ pub fn parse_writeback_rows(
         }
     }
     Ok(changes)
+}
+
+/// Parses a write-back result (`[{"__row": N, "value": V}, …]`) into
+/// `(row index, new cell)` pairs, **sorted by row index**.
+///
+/// Fail-fast validation, all before any grid mutation: the JSON must
+/// be an array of at most [`MAX_WRITEBACK_CHANGES`] objects, each with
+/// an integer `"__row"` in `0..row_count` and a `"value"` mappable by
+/// [`json_to_cell`]; row indices must be unique. Because the output is
+/// sorted, unique and in-bounds, a result with exactly `row_count`
+/// rows covers every row exactly once, in row order — the contract
+/// [`plan_add_column_writeback`] relies on.
+pub fn parse_writeback_rows(
+    json: &str,
+    row_count: usize,
+) -> Result<Vec<(usize, CellValue)>, WritebackError> {
+    let value: Value =
+        serde_json::from_str(json).map_err(|e| WritebackError::InvalidJson(e.to_string()))?;
+    let rows = value.as_array().ok_or_else(|| {
+        WritebackError::InvalidJson("expected a JSON array of rows".to_string())
+    })?;
+    parse_writeback_row_array(rows, row_count)
+}
+
+/// Parses a [`super::query_batch`] result (`[[…rows…], …]`, one inner
+/// row array per statement) for [`mass_edit_batch_query`], enforcing
+/// [`MAX_WRITEBACK_CHANGES`] on each statement and on the batch sum.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn parse_batch_writeback_rows(
+    json: &str,
+    expected_count: usize,
+    row_count: usize,
+) -> Result<Vec<Vec<(usize, CellValue)>>, WritebackError> {
+    let value: Value =
+        serde_json::from_str(json).map_err(|e| WritebackError::InvalidJson(e.to_string()))?;
+    let sets = value.as_array().ok_or_else(|| {
+        WritebackError::InvalidJson("expected a JSON array of result sets".to_string())
+    })?;
+    if sets.len() != expected_count {
+        return Err(WritebackError::InvalidJson(format!(
+            "expected {expected_count} batch result sets, got {}",
+            sets.len()
+        )));
+    }
+    let mut results = Vec::with_capacity(sets.len());
+    let mut total_changes = 0usize;
+    for (idx, set) in sets.iter().enumerate() {
+        let rows = set.as_array().ok_or_else(|| {
+            WritebackError::InvalidJson(format!(
+                "batch result set {idx} is not a JSON array of rows"
+            ))
+        })?;
+        let changes = parse_writeback_row_array(rows, row_count)?;
+        total_changes = check_batch_change_cap(total_changes, changes.len())?;
+        results.push(changes);
+    }
+    Ok(results)
 }
 
 // ----- operation planning (pure, host-tested) -----
@@ -395,11 +483,11 @@ pub enum TextTransform {
 }
 
 impl TextTransform {
-    fn as_sql(&self, col_sql: &str) -> String {
+    fn fn_name(&self) -> &'static str {
         match self {
-            TextTransform::Trim => format!("trim({col_sql})"),
-            TextTransform::Lower => format!("lower({col_sql})"),
-            TextTransform::Upper => format!("upper({col_sql})"),
+            TextTransform::Trim => "trim",
+            TextTransform::Lower => "lower",
+            TextTransform::Upper => "upper",
         }
     }
 }
@@ -447,33 +535,44 @@ pub fn mass_edit_sql(table: &str, shape: &WritebackShape) -> Result<String, Writ
     if table.is_empty() {
         return Err(WritebackError::EmptyTableName);
     }
-    let table_sql = escape_identifier(table);
+    let mut sql = String::with_capacity(table.len().saturating_add(128));
     match shape {
         WritebackShape::ReplaceLiteral { col, from, to } => {
             if to.contains('\0') {
                 return Err(WritebackError::NulByteInLiteral);
             }
-            let col_sql = text_column(*col);
-            let predicate = match from {
-                Some(from) => {
-                    if from.contains('\0') {
-                        return Err(WritebackError::NulByteInLiteral);
-                    }
-                    format!("{col_sql} = {}", super::escape_literal(from))
+            if let Some(from) = from {
+                if from.contains('\0') {
+                    return Err(WritebackError::NulByteInLiteral);
                 }
-                None => format!("{col_sql} IS NULL"),
-            };
-            Ok(format!(
-                "SELECT rowid AS \"{ROW_FIELD}\", {} AS \"{VALUE_FIELD}\" FROM {table_sql} WHERE {predicate} ORDER BY \"{ROW_FIELD}\"",
-                super::escape_literal(to)
-            ))
+            }
+            let _ = write!(sql, "SELECT rowid AS \"{ROW_FIELD}\", ");
+            push_sql_literal(&mut sql, to);
+            let _ = write!(sql, " AS \"{VALUE_FIELD}\" FROM ");
+            push_sql_identifier(&mut sql, table);
+            let _ = write!(sql, " WHERE \"c{col}\"");
+            match from {
+                Some(from) => {
+                    sql.push_str(" = ");
+                    push_sql_literal(&mut sql, from);
+                }
+                None => sql.push_str(" IS NULL"),
+            }
+            let _ = write!(sql, " ORDER BY \"{ROW_FIELD}\"");
+            Ok(sql)
         }
         WritebackShape::TextTransform { col, transform } => {
-            let col_sql = text_column(*col);
-            let expr = transform.as_sql(&col_sql);
-            Ok(format!(
-                "SELECT rowid AS \"{ROW_FIELD}\", {expr} AS \"{VALUE_FIELD}\" FROM {table_sql} WHERE {col_sql} IS NOT NULL ORDER BY \"{ROW_FIELD}\""
-            ))
+            let _ = write!(
+                sql,
+                "SELECT rowid AS \"{ROW_FIELD}\", {}(\"c{col}\") AS \"{VALUE_FIELD}\" FROM ",
+                transform.fn_name()
+            );
+            push_sql_identifier(&mut sql, table);
+            let _ = write!(
+                sql,
+                " WHERE \"c{col}\" IS NOT NULL ORDER BY \"{ROW_FIELD}\""
+            );
+            Ok(sql)
         }
     }
 }
@@ -509,15 +608,21 @@ pub fn add_column_sql(
     if table.is_empty() {
         return Err(WritebackError::EmptyTableName);
     }
-    let table_sql = escape_identifier(table);
-    let expr = match shape {
-        AddColumnShape::RowNumber => "rowid + 1".to_string(),
-        AddColumnShape::CopyText { from_col } => text_column(*from_col),
-        AddColumnShape::CopyNumber { from_col } => number_column(*from_col),
-    };
-    Ok(format!(
-        "SELECT rowid AS \"{ROW_FIELD}\", {expr} AS \"{VALUE_FIELD}\" FROM {table_sql} ORDER BY \"{ROW_FIELD}\""
-    ))
+    let mut sql = String::with_capacity(table.len().saturating_add(96));
+    let _ = write!(sql, "SELECT rowid AS \"{ROW_FIELD}\", ");
+    match shape {
+        AddColumnShape::RowNumber => sql.push_str("rowid + 1"),
+        AddColumnShape::CopyText { from_col } => {
+            let _ = write!(sql, "\"c{from_col}\"");
+        }
+        AddColumnShape::CopyNumber { from_col } => {
+            let _ = write!(sql, "\"c{from_col}__num\"");
+        }
+    }
+    let _ = write!(sql, " AS \"{VALUE_FIELD}\" FROM ");
+    push_sql_identifier(&mut sql, table);
+    let _ = write!(sql, " ORDER BY \"{ROW_FIELD}\"");
+    Ok(sql)
 }
 
 // ----- request validation (shared by the executors) -----
@@ -602,6 +707,43 @@ pub async fn mass_edit_query(
     Err(DuckDbError::Unavailable)
 }
 
+/// Cache-aware counterpart to [`mass_edit_query`]: validates request and
+/// SQL first, calls `super::ensure_grid_loaded(grid, table, rev)` so
+/// already-fresh DuckDB tables skip `load_grid_batched`, then executes
+/// the write-back query.
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+pub async fn mass_edit_query_cached(
+    grid: &Grid,
+    table: &str,
+    rev: u64,
+    shape: &WritebackShape,
+) -> Result<Operation, DuckDbError> {
+    validate_mass_edit_request(grid, shape).map_err(plan_err)?;
+    let sql = mass_edit_sql(table, shape).map_err(plan_err)?;
+    super::validate_query(&sql).map_err(DuckDbError::InvalidSql)?;
+    super::ensure_grid_loaded(grid, table, rev).await?;
+    let json = run_sql(&sql).await?;
+    plan_column_writeback(grid, shape.target_col(), &json).map_err(plan_err)
+}
+
+/// Host stub for [`mass_edit_query_cached`]: validates and plans, then
+/// reports unavailable.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code)]
+pub async fn mass_edit_query_cached(
+    grid: &Grid,
+    table: &str,
+    _rev: u64,
+    shape: &WritebackShape,
+) -> Result<Operation, DuckDbError> {
+    let _ = super::plan_grid_load(grid, table).map_err(DuckDbError::Load)?;
+    validate_mass_edit_request(grid, shape).map_err(plan_err)?;
+    let sql = mass_edit_sql(table, shape).map_err(plan_err)?;
+    super::validate_query(&sql).map_err(DuckDbError::InvalidSql)?;
+    Err(DuckDbError::Unavailable)
+}
+
 // ----- batch write-back (Batch-gated) -----
 
 /// Validates a batch of shapes and returns the per-shape SQL
@@ -674,15 +816,13 @@ pub async fn mass_edit_batch_query(
     // ONE load for the whole batch: every SELECT below sees the same
     // snapshot.
     super::load_grid_batched(grid, table).await?;
+    // Pack all generated SELECT statements into a single worker
+    // round-trip instead of sequential per-shape run_sql calls.
+    let batch_json = super::query_batch(&statements).await?;
+    let per_shape =
+        parse_batch_writeback_rows(&batch_json, shapes.len(), grid.len()).map_err(plan_err)?;
     let mut operations = Vec::with_capacity(shapes.len());
-    let mut total_changes = 0usize;
-    for (shape, sql) in shapes.iter().zip(statements.iter()) {
-        let json = run_sql(sql).await?;
-        let changes = parse_writeback_rows(&json, grid.len()).map_err(plan_err)?;
-        total_changes =
-            check_batch_change_cap(total_changes, changes.len()).map_err(plan_err)?;
-        // Build the operation from the already-parsed changes (avoids
-        // the double parse plan_column_writeback would do).
+    for (shape, changes) in shapes.iter().zip(per_shape) {
         let op = Operation::mass_edit(grid, shape.target_col(), changes)
             .map_err(|err| plan_err(WritebackError::Core(err)))?;
         operations.push(op);
@@ -751,6 +891,47 @@ pub async fn add_column_query(
     Err(DuckDbError::Unavailable)
 }
 
+/// Cache-aware counterpart to [`add_column_query`]: validates request
+/// and SQL first, calls `super::ensure_grid_loaded(grid, table, rev)`
+/// so already-fresh DuckDB tables skip `load_grid_batched`, then runs
+/// the add-column write-back query.
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+pub async fn add_column_query_cached(
+    grid: &Grid,
+    table: &str,
+    rev: u64,
+    index: usize,
+    name: &str,
+    shape: &AddColumnShape,
+) -> Result<Operation, DuckDbError> {
+    validate_add_column_request(grid, index, name, shape).map_err(plan_err)?;
+    let sql = add_column_sql(table, shape).map_err(plan_err)?;
+    super::validate_query(&sql).map_err(DuckDbError::InvalidSql)?;
+    super::ensure_grid_loaded(grid, table, rev).await?;
+    let json = run_sql(&sql).await?;
+    plan_add_column_writeback(grid, index, name, &json).map_err(plan_err)
+}
+
+/// Host stub for [`add_column_query_cached`]: validates and plans, then
+/// reports unavailable.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code)]
+pub async fn add_column_query_cached(
+    grid: &Grid,
+    table: &str,
+    _rev: u64,
+    index: usize,
+    name: &str,
+    shape: &AddColumnShape,
+) -> Result<Operation, DuckDbError> {
+    let _ = super::plan_grid_load(grid, table).map_err(DuckDbError::Load)?;
+    validate_add_column_request(grid, index, name, shape).map_err(plan_err)?;
+    let sql = add_column_sql(table, shape).map_err(plan_err)?;
+    super::validate_query(&sql).map_err(DuckDbError::InvalidSql)?;
+    Err(DuckDbError::Unavailable)
+}
+
 // ----- write-back round-trip proofs (P3) -----
 
 /// Base for the sentinel value used by the mass-edit proof; suffixed
@@ -776,35 +957,41 @@ pub fn pick_mass_edit_proof_shape(grid: &Grid) -> Option<WritebackShape> {
         return None;
     }
     let mut sentinel = PROOF_SENTINEL_BASE.to_string();
-    let texts: std::collections::HashSet<String> = grid
-        .rows()
-        .iter()
-        .filter_map(|row| {
-            let value = row.get(0).expect("row width invariant").value();
-            if matches!(value, CellValue::Null) {
-                None
-            } else {
-                Some(value.to_string())
+    let mut texts: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(grid.len());
+    let mut first_non_null: Option<String> = None;
+    let mut num_buf = String::with_capacity(32);
+    for row in grid.rows() {
+        let value = row.get(0).expect("row width invariant").value();
+        let text: &str = match value {
+            CellValue::Null => continue,
+            CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => s.as_str(),
+            CellValue::Boolean(b) => {
+                if *b {
+                    "true"
+                } else {
+                    "false"
+                }
             }
-        })
-        .collect();
+            CellValue::Number(n) => {
+                num_buf.clear();
+                let _ = write!(num_buf, "{n}");
+                num_buf.as_str()
+            }
+        };
+        if first_non_null.is_none() {
+            first_non_null = Some(text.to_string());
+        }
+        if !texts.contains(text) {
+            texts.insert(text.to_string());
+        }
+    }
     while texts.contains(&sentinel) {
         sentinel.push('_');
     }
-    for row in grid.rows() {
-        let value = row.get(0).expect("row width invariant").value();
-        if !matches!(value, CellValue::Null) {
-            return Some(WritebackShape::ReplaceLiteral {
-                col: 0,
-                from: Some(value.to_string()),
-                to: sentinel,
-            });
-        }
-    }
-    // Column 0 is all NULL: fill-null changes every row.
     Some(WritebackShape::ReplaceLiteral {
         col: 0,
-        from: None,
+        from: first_non_null,
         to: sentinel,
     })
 }
@@ -829,15 +1016,25 @@ pub fn expected_mass_edit_grid(
         });
     }
     let mut expected = grid.clone();
+    let mut num_buf = String::with_capacity(32);
     for i in 0..expected.len() {
         let cell = expected
             .row_mut(i)?
             .get_mut(col)
             .expect("row width invariant");
         let matches = match from {
-            Some(from) => {
-                !matches!(cell.value(), CellValue::Null) && cell.value().to_string() == from
-            }
+            Some(from) => match cell.value() {
+                CellValue::Null => false,
+                CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => {
+                    s.as_str() == from
+                }
+                CellValue::Boolean(b) => (if *b { "true" } else { "false" }) == from,
+                CellValue::Number(n) => {
+                    num_buf.clear();
+                    let _ = write!(num_buf, "{n}");
+                    num_buf.as_str() == from
+                }
+            },
             None => matches!(cell.value(), CellValue::Null),
         };
         if matches {
@@ -1122,8 +1319,9 @@ mod tests {
 
     // ----- SQL generation (shapes validated against the DuckDB CLI) -----
 
+    // mass edit sql matches cli validated shapes
     #[test]
-    fn mass_edit_sql_matches_cli_validated_shapes() {
+    fn mass_edit_sql_match_cli_validated_shapes() {
         // ReplaceLiteral with a match value.
         assert_eq!(
             mass_edit_sql(
@@ -1182,8 +1380,9 @@ mod tests {
         .contains("trim(\"c1\")"));
     }
 
+    // mass edit sql escapes literals and rejects nul
     #[test]
-    fn mass_edit_sql_escapes_literals_and_rejects_nul() {
+    fn mass_edit_sql_escapes_literals_rej_nul() {
         // Quotes are doubled (standard-conforming literals).
         let sql = mass_edit_sql(
             "t",
@@ -1243,8 +1442,9 @@ mod tests {
         );
     }
 
+    // add column sql matches cli validated shapes
     #[test]
-    fn add_column_sql_matches_cli_validated_shapes() {
+    fn add_col_sql_match_cli_validated_shapes() {
         // Row numbers.
         assert_eq!(
             add_column_sql("t", &AddColumnShape::RowNumber).unwrap(),
@@ -1353,8 +1553,9 @@ mod tests {
         ));
     }
 
+    // plan add column writeback builds an add column
     #[test]
-    fn plan_add_column_writeback_builds_an_add_column() {
+    fn plan_add_col_writeback_builds_an_add_col() {
         let g = grid(
             &["a"],
             vec![vec![CellValue::string("x")], vec![CellValue::string("y")]],
@@ -1381,8 +1582,9 @@ mod tests {
         }
     }
 
+    // plan add column writeback validates request and coverage
     #[test]
-    fn plan_add_column_writeback_validates_request_and_coverage() {
+    fn plan_add_col_writeback_vld_req_coverage() {
         let g = grid(&["a"], vec![vec![CellValue::string("x")]]);
         let full = r#"[{"__row":0,"value":1}]"#;
         // Incomplete coverage.
@@ -1412,8 +1614,9 @@ mod tests {
 
     // ----- host proof: apply/revert round-trips -----
 
+    // mass edit apply then undo restores the grid exactly
     #[test]
-    fn mass_edit_apply_then_undo_restores_the_grid_exactly() {
+    fn mass_edit_apply_then_undo_restores_grid() {
         let mut g = grid(
             &["city"],
             vec![
@@ -1451,8 +1654,9 @@ mod tests {
         );
     }
 
+    // mass edit clears recon and undo restores it
     #[test]
-    fn mass_edit_clears_recon_and_undo_restores_it() {
+    fn mass_edit_clears_recon_undo_restores() {
         let mut g = grid(
             &["city"],
             vec![vec![CellValue::string("old")], vec![CellValue::string("x")]],
@@ -1481,8 +1685,9 @@ mod tests {
         assert_eq!(g.row(0).unwrap().get(0).unwrap().recon(), Some(&recon));
     }
 
+    // add column apply then undo restores the grid exactly
     #[test]
-    fn add_column_apply_then_undo_restores_the_grid_exactly() {
+    fn add_col_apply_then_undo_restores_grid() {
         let mut g = grid(
             &["a"],
             vec![vec![CellValue::string("x")], vec![CellValue::string("y")]],
@@ -1531,8 +1736,9 @@ mod tests {
 
     // ----- write-back round-trip proofs (P3) -----
 
+    // pick mass edit proof shape guarantees a change
     #[test]
-    fn pick_mass_edit_proof_shape_guarantees_a_change() {
+    fn pick_mass_edit_proof_shape_guarantees() {
         // Mixed column: replaces the first non-null cell's text.
         let g = grid(
             &["a"],
@@ -1575,8 +1781,9 @@ mod tests {
         }
     }
 
+    // expected mass edit grid matches the operation path
     #[test]
-    fn expected_mass_edit_grid_matches_the_operation_path() {
+    fn exp_mass_edit_grid_match_the_op_path() {
         // Host proxy for the wasm proof: the pure reference must agree
         // with an operation built from a (hand-written, CLI-shaped)
         // query result and applied through History.
@@ -1612,8 +1819,9 @@ mod tests {
         assert_eq!(expected.row(2).unwrap().get(0).unwrap().value(), &CellValue::Null);
     }
 
+    // expected mass edit grid fill null matches operation path
     #[test]
-    fn expected_mass_edit_grid_fill_null_matches_operation_path() {
+    fn exp_mass_edit_grid_fill_null_match_op() {
         // An all-null column makes the picker choose the fill-null
         // shape (from = None); every NULL row then appears in the
         // simulated result, matching the reference's replace-all-NULLs
@@ -1637,8 +1845,9 @@ mod tests {
         assert_eq!(applied, expected);
     }
 
+    // expected add column grid matches the operation path
     #[test]
-    fn expected_add_column_grid_matches_the_operation_path() {
+    fn exp_add_col_grid_match_the_op_path() {
         let g = grid(
             &["a"],
             vec![vec![CellValue::string("x")], vec![CellValue::string("y")]],
@@ -1665,8 +1874,9 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host writeback proof stubs run references then report unavailable
     #[test]
-    fn host_writeback_proof_stubs_run_references_then_report_unavailable() {
+    fn host_writeback_proof_stubs_run() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -1698,8 +1908,9 @@ mod tests {
     // ----- host stubs -----
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host stubs validate then report unavailable
     #[test]
-    fn host_stubs_validate_then_report_unavailable() {
+    fn host_stubs_vld_then_report_unavailable() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -1798,8 +2009,9 @@ mod tests {
         ]
     }
 
+    // batch statements rejects empty and matches per shape sql
     #[test]
-    fn batch_statements_rejects_empty_and_matches_per_shape_sql() {
+    fn batch_statements_rej_emp_match_per_shape() {
         assert_eq!(
             batch_statements(&[], "t"),
             Err(WritebackError::EmptyBatch)
@@ -1851,8 +2063,9 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    // mass edit batch query host stub validates then reports unavailable
     #[test]
-    fn mass_edit_batch_query_host_stub_validates_then_reports_unavailable() {
+    fn mass_edit_batch_query_host_stub_vld_then() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

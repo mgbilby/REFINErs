@@ -31,8 +31,10 @@ impl Row {
 
     /// Builds a row from raw values, wrapping each in a [`Cell`].
     pub fn from_values(values: Vec<CellValue>) -> Self {
+        let mut cells = Vec::with_capacity(values.len());
+        cells.extend(values.into_iter().map(Cell::new));
         Self {
-            cells: values.into_iter().map(Cell::new).collect(),
+            cells,
             flagged: false,
             starred: false,
         }
@@ -68,6 +70,13 @@ impl Row {
 
     pub fn cells(&self) -> &[Cell] {
         &self.cells
+    }
+
+    /// In-place mutable access to the row's cell vector for `Grid`
+    /// column insert/remove/move operations, avoiding per-row
+    /// `to_vec()` clones while keeping width invariants crate-internal.
+    pub(crate) fn cells_vec_mut(&mut self) -> &mut Vec<Cell> {
+        &mut self.cells
     }
 
     /// Replaces the row's cells, preserving the flagged/starred state

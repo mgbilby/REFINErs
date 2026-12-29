@@ -62,6 +62,7 @@ use std::fmt;
 use refiners_core::Grid;
 
 use super::compare::PushdownError;
+#[cfg(target_arch = "wasm32")]
 use super::DuckDbError;
 
 /// Scatterplot point cap used by [`run_all_proofs`].
@@ -207,7 +208,9 @@ impl ProofReport {
             Ok(()) => self.set_flag(step, true),
             Err(err) => {
                 self.set_flag(step, false);
-                self.errors.push(format!("{step}: {err}"));
+                let mut msg = String::with_capacity(80);
+                let _ = fmt::Write::write_fmt(&mut msg, format_args!("{step}: {err}"));
+                self.errors.push(msg);
             }
         }
     }
@@ -253,28 +256,112 @@ impl ProofReport {
     }
 }
 
+/// Maps a write-back planning/parsing error into [`PushdownError`] using
+/// the same message prefix as `writeback::plan_err`.
+#[cfg(target_arch = "wasm32")]
+fn writeback_err(err: super::writeback::WritebackError) -> PushdownError {
+    let mut msg = String::with_capacity(64);
+    let _ = fmt::Write::write_fmt(&mut msg, format_args!("write-back planning failed: {err}"));
+    PushdownError::DuckDb(DuckDbError::Failed(msg))
+}
+
+/// Runs the apply → compare → undo → compare round-trip against a clone
+/// of `grid` without touching the loaded DuckDB table.
+#[cfg(target_arch = "wasm32")]
+fn verify_writeback_roundtrip(
+    grid: &Grid,
+    op: refiners_core::Operation,
+    expected: Grid,
+    applied_mismatch: &'static str,
+    undo_mismatch: &'static str,
+) -> Result<(), PushdownError> {
+    let mut clone = grid.clone();
+    let mut history = refiners_core::History::new();
+    history.execute(op, &mut clone)?;
+    if clone != expected {
+        return Err(PushdownError::ProofMismatch(applied_mismatch.to_string()));
+    }
+    if !history.undo(&mut clone) || clone != *grid {
+        return Err(PushdownError::ProofMismatch(undo_mismatch.to_string()));
+    }
+    Ok(())
+}
+
+/// Runs the mass-edit write-back proof against a table already loaded in
+/// this proof run (no redundant reload; `mass_edit_sql` is read-only).
+#[cfg(target_arch = "wasm32")]
+async fn prove_writeback_mass_edit_loaded(grid: &Grid, table: &str) -> Result<(), PushdownError> {
+    let Some(shape) = super::writeback::pick_mass_edit_proof_shape(grid) else {
+        return Ok(());
+    };
+    let (col, from, to) = match &shape {
+        super::writeback::WritebackShape::ReplaceLiteral { col, from, to } => {
+            (*col, from.as_deref(), to.as_str())
+        }
+        super::writeback::WritebackShape::TextTransform { .. } => {
+            return Err(PushdownError::ProofMismatch(
+                "unexpected transform shape in mass-edit proof".to_string(),
+            ));
+        }
+    };
+    let sql = super::writeback::mass_edit_sql(table, &shape).map_err(writeback_err)?;
+    let json = super::query(&sql).await?;
+    let op = super::writeback::plan_column_writeback(grid, col, &json).map_err(writeback_err)?;
+    let expected = super::writeback::expected_mass_edit_grid(grid, col, from, to)?;
+    verify_writeback_roundtrip(
+        grid,
+        op,
+        expected,
+        "mass-edit write-back: applied grid differs from the pure-Rust reference",
+        "mass-edit write-back: undo did not restore the original grid",
+    )
+}
+
+/// Runs the add-column write-back proof against a table already loaded in
+/// this proof run (no redundant reload; `add_column_sql` is read-only).
+#[cfg(target_arch = "wasm32")]
+async fn prove_writeback_add_column_loaded(grid: &Grid, table: &str) -> Result<(), PushdownError> {
+    let name = super::writeback::proof_add_column_name(grid);
+    let index = grid.column_model().len();
+    let sql = super::writeback::add_column_sql(table, &super::writeback::AddColumnShape::RowNumber)
+        .map_err(writeback_err)?;
+    let json = super::query(&sql).await?;
+    let op = super::writeback::plan_add_column_writeback(grid, index, &name, &json)
+        .map_err(writeback_err)?;
+    let expected = super::writeback::expected_add_column_grid(grid, index, &name)?;
+    verify_writeback_roundtrip(
+        grid,
+        op,
+        expected,
+        "add-column write-back: applied grid differs from the pure-Rust reference",
+        "add-column write-back: undo did not restore the original grid",
+    )
+}
+
 /// Runs the entire pushdown proof pipeline on `grid` and returns the
 /// per-step report. Failures never stop subsequent proofs.
 ///
 /// Works on all targets: on wasm32 every step runs against the real
-/// DuckDB engine; on host targets `load_grid` and the `prove_*`
-/// functions are the unavailable stubs (which still run the pure-Rust
-/// references), so the report comes back with all flags `false` and one
-/// "unavailable" error per step — plus a planning error first if the
-/// grid itself is unloadable.
+/// DuckDB engine using a single batched grid load; on host targets
+/// `load_grid_batched` and the `prove_*` functions are the unavailable
+/// stubs (which still run the pure-Rust references), so the report comes
+/// back with all flags `false` and one "unavailable" error per step —
+/// plus a planning error first if the grid itself is unloadable.
 pub async fn run_all_proofs(grid: &Grid, table: &str) -> ProofReport {
     let mut report = ProofReport::new(grid.len(), grid.column_model().len());
 
-    // Plan first so planning errors (e.g. NUL bytes) are attributed to
-    // the load step; load_grid re-plans internally (pure, idempotent).
-    let load_result: Result<(), PushdownError> = match super::plan_grid_load(grid, table) {
-        Err(err) => Err(PushdownError::DuckDb(DuckDbError::Load(err))),
-        Ok(_) => super::load_grid(grid, table)
-            .await
-            .map(|_| ())
-            .map_err(PushdownError::DuckDb),
-    };
+    // Load once using batched INSERT streaming (validates fail-fast on
+    // NUL bytes and empty table names without a redundant plan pass).
+    let load_result: Result<(), PushdownError> = super::load_grid_batched(grid, table)
+        .await
+        .map(|_| ())
+        .map_err(PushdownError::DuckDb);
     report.record(ProofStep::Load, load_result);
+    if !report.load_ok {
+        // Reserve for the remaining 14 steps only on the failure path so
+        // passing runs keep zero error-vec allocation.
+        report.errors.reserve(14);
+    }
 
     // Single-column proofs run on column 0; the scatterplot uses columns
     // 0 and 1 when available, else column 0 for both axes.
@@ -287,7 +374,7 @@ pub async fn run_all_proofs(grid: &Grid, table: &str) -> ProofReport {
     let bucket_count = refiners_core::facet::DEFAULT_BUCKET_COUNT;
 
     // Each proof is recorded independently: a failure never stops the
-    // remaining proofs.
+    // remaining proofs. All 12 read-only proofs reuse the single load.
     report.record(
         ProofStep::TextFacet,
         super::compare::prove_text_facet(grid, table, column).await,
@@ -343,17 +430,29 @@ pub async fn run_all_proofs(grid: &Grid, table: &str) -> ProofReport {
         ProofStep::NullCounts,
         super::extended_compare::prove_null_counts(grid, table).await,
     );
-    // Write-back round-trip proofs run last: they re-load the grid
-    // before querying and mutate only a clone, never the table or
-    // the caller's grid.
-    report.record(
-        ProofStep::WritebackMassEdit,
-        super::writeback::prove_writeback_mass_edit(grid, table).await,
-    );
-    report.record(
-        ProofStep::WritebackAddColumn,
-        super::writeback::prove_writeback_add_column(grid, table).await,
-    );
+    // Write-back round-trip proofs run last: their SQL queries are
+    // read-only SELECTs and only mutate a Rust clone of `grid`, so when
+    // the initial load succeeded we reuse the loaded table instead of
+    // reloading the grid twice more.
+    #[cfg(target_arch = "wasm32")]
+    let mass_edit_result = if report.load_ok {
+        prove_writeback_mass_edit_loaded(grid, table).await
+    } else {
+        super::writeback::prove_writeback_mass_edit(grid, table).await
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let mass_edit_result = super::writeback::prove_writeback_mass_edit(grid, table).await;
+    report.record(ProofStep::WritebackMassEdit, mass_edit_result);
+
+    #[cfg(target_arch = "wasm32")]
+    let add_column_result = if report.load_ok {
+        prove_writeback_add_column_loaded(grid, table).await
+    } else {
+        super::writeback::prove_writeback_add_column(grid, table).await
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let add_column_result = super::writeback::prove_writeback_add_column(grid, table).await;
+    report.record(ProofStep::WritebackAddColumn, add_column_result);
 
     report
 }
@@ -361,6 +460,7 @@ pub async fn run_all_proofs(grid: &Grid, table: &str) -> ProofReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::duckdb::DuckDbError;
     #[cfg(not(target_arch = "wasm32"))]
     use refiners_core::{CellValue, ColumnModel, Row};
 
@@ -410,8 +510,9 @@ mod tests {
         assert!(!report.all_ok());
     }
 
+    // record err clears the flag and appends a labeled message
     #[test]
-    fn record_err_clears_the_flag_and_appends_a_labeled_message() {
+    fn rec_err_clears_flag_appends_labeled_msg() {
         let mut report = ProofReport::new(1, 1);
         report.record(ProofStep::Load, Ok(()));
         report.record(ProofStep::TextFacet, err_result("boom"));
@@ -437,8 +538,9 @@ mod tests {
         assert!(!report.all_ok());
     }
 
+    // errors accumulate in run order across steps
     #[test]
-    fn errors_accumulate_in_run_order_across_steps() {
+    fn errs_accumulate_run_order_across_steps() {
         let mut report = ProofReport::new(1, 1);
         report.record(ProofStep::Load, err_result("load failed"));
         report.record(ProofStep::TextFacet, Ok(()));
@@ -508,8 +610,9 @@ mod tests {
     // ----- run_all_proofs on the host -----
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host run all proofs reports unavailable per step
     #[test]
-    fn host_run_all_proofs_reports_unavailable_per_step() {
+    fn host_run_proofs_reports_unavailable_per() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -557,8 +660,9 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host run all proofs surfaces planning errors first
     #[test]
-    fn host_run_all_proofs_surfaces_planning_errors_first() {
+    fn host_run_proofs_surfaces_planning_errs() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

@@ -79,32 +79,33 @@ pub struct DuplicateParams {
     pub key_columns: Vec<usize>,
 }
 
-/// A hashable key derived from a cell value for duplicate grouping.
+/// A hashable borrowed key derived from a cell value for duplicate
+/// grouping, avoiding per-cell string allocations while scanning rows.
 ///
 /// Unlike join keys, null IS a valid key component here — rows with
 /// nulls in the same key columns are grouped together.
-#[derive(Hash, PartialEq, Eq, Debug, Clone)]
-enum DedupKey {
+#[derive(Hash, PartialEq, Eq, Debug, Clone, Copy)]
+enum DedupKey<'a> {
     Null,
-    String(String),
+    String(&'a str),
     Number(u64),
     Boolean(bool),
-    Date(String),
-    Error(String),
+    Date(&'a str),
+    Error(&'a str),
 }
 
-impl DedupKey {
-    fn from_value(value: &CellValue) -> Self {
+impl<'a> DedupKey<'a> {
+    fn from_value(value: &'a CellValue) -> Self {
         match value {
             CellValue::Null => DedupKey::Null,
-            CellValue::String(s) => DedupKey::String(s.clone()),
+            CellValue::String(s) => DedupKey::String(s.as_str()),
             CellValue::Number(f) => {
                 let normalized = if *f == 0.0 { 0.0f64 } else { *f };
                 DedupKey::Number(normalized.to_bits())
             }
             CellValue::Boolean(b) => DedupKey::Boolean(*b),
-            CellValue::Date(s) => DedupKey::Date(s.clone()),
-            CellValue::Error(e) => DedupKey::Error(e.clone()),
+            CellValue::Date(s) => DedupKey::Date(s.as_str()),
+            CellValue::Error(e) => DedupKey::Error(e.as_str()),
         }
     }
 }
@@ -149,22 +150,18 @@ pub fn find_duplicates(
         });
     }
 
-    // Group rows by their combined key values.
-    let mut groups: HashMap<Vec<DedupKey>, Vec<usize>> = HashMap::new();
-    let mut key_values_map: HashMap<Vec<DedupKey>, Vec<CellValue>> = HashMap::new();
+    // Group rows by borrowed key slices; only materialize owned
+    // CellValues for actual duplicate groups (2+ rows).
+    let mut groups: HashMap<Vec<DedupKey<'_>>, Vec<usize>> =
+        HashMap::with_capacity(grid.len());
 
     for (row_idx, row) in grid.rows().iter().enumerate() {
-        let mut hash_key: Vec<DedupKey> = Vec::with_capacity(key_columns.len());
-        let mut original_values: Vec<CellValue> = Vec::with_capacity(key_columns.len());
-
+        let mut hash_key: Vec<DedupKey<'_>> = Vec::with_capacity(key_columns.len());
         for &col in &key_columns {
             let value = row.get(col).map(|c| c.value()).unwrap_or(&CellValue::Null);
             hash_key.push(DedupKey::from_value(value));
-            original_values.push(value.clone());
         }
-
-        groups.entry(hash_key.clone()).or_default().push(row_idx);
-        key_values_map.entry(hash_key).or_insert(original_values);
+        groups.entry(hash_key).or_default().push(row_idx);
     }
 
     // Filter to groups with 2+ rows and build the result.
@@ -172,15 +169,21 @@ pub fn find_duplicates(
     let mut total_duplicates = 0;
     let mut total_rows_in_groups = 0;
 
-    for (hash_key, mut row_indices) in groups {
+    for (_hash_key, mut row_indices) in groups {
         if row_indices.len() < 2 {
             continue;
         }
         row_indices.sort_unstable();
-        let key_values = key_values_map
-            .get(&hash_key)
-            .cloned()
-            .unwrap_or_default();
+        let first_row = &grid.rows()[row_indices[0]];
+        let key_values: Vec<CellValue> = key_columns
+            .iter()
+            .map(|&col| {
+                first_row
+                    .get(col)
+                    .map(|c| c.value().clone())
+                    .unwrap_or(CellValue::Null)
+            })
+            .collect();
         total_duplicates += row_indices.len() - 1;
         total_rows_in_groups += row_indices.len();
         result_groups.push(DuplicateGroup {
@@ -214,28 +217,24 @@ pub fn deduplicate(
 ) -> Result<Grid, RefineError> {
     let result = find_duplicates(grid, params)?;
 
-    // Collect indices of rows to remove (all duplicates, keeping originals).
-    let mut remove_indices: Vec<usize> = Vec::new();
-    for group in &result.groups {
-        remove_indices.extend_from_slice(group.duplicate_indices());
-    }
-    remove_indices.sort_unstable();
-
-    if remove_indices.is_empty() {
+    if result.total_duplicates == 0 {
         return Ok(grid.clone());
     }
 
-    // Build a set for O(1) lookup.
-    let remove_set: std::collections::HashSet<usize> =
-        remove_indices.iter().copied().collect();
+    // Build a pre-sized set of duplicate row indices for O(1) lookup.
+    let mut remove_set: std::collections::HashSet<usize> =
+        std::collections::HashSet::with_capacity(result.total_duplicates);
+    for group in &result.groups {
+        remove_set.extend(group.duplicate_indices().iter().copied());
+    }
 
-    let new_rows: Vec<crate::row::Row> = grid
-        .rows()
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| !remove_set.contains(idx))
-        .map(|(_, row)| row.clone())
-        .collect();
+    let mut new_rows: Vec<crate::row::Row> =
+        Vec::with_capacity(grid.len().saturating_sub(result.total_duplicates));
+    for (idx, row) in grid.rows().iter().enumerate() {
+        if !remove_set.contains(&idx) {
+            new_rows.push(row.clone());
+        }
+    }
 
     let mut deduped = Grid::with_rows(grid.column_model().clone(), new_rows)?;
     deduped.set_mode(grid.mode());

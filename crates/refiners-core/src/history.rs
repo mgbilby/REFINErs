@@ -481,12 +481,14 @@ impl Operation {
         if col >= width {
             return Err(RefineError::ColumnIndexOutOfBounds { index: col, len: width });
         }
+        let rows = grid.rows();
+        let len = rows.len();
         let mut changes = Vec::with_capacity(new_values.len());
         for (row, new) in new_values {
-            let cell = grid
-                .row(row)?
-                .get(col)
-                .ok_or(RefineError::ColumnIndexOutOfBounds { index: col, len: width })?;
+            if row >= len {
+                return Err(RefineError::RowIndexOutOfBounds { index: row, len });
+            }
+            let cell = &rows[row].cells()[col];
             if *cell.value() == new {
                 continue;
             }
@@ -497,6 +499,9 @@ impl Operation {
                 old_recon: cell.recon().cloned(),
                 old_ext_data: cell.ext_data().cloned(),
             });
+        }
+        if changes.capacity() > 16 && changes.capacity() > changes.len().saturating_mul(2) {
+            changes.shrink_to_fit();
         }
         Ok(Operation::MassEdit { col, changes })
     }
@@ -519,10 +524,17 @@ impl Operation {
         expr: &str,
         options: &TransformOptions,
     ) -> Result<Self, RefineError> {
-        let values = transform_column_with_options(grid, source_col, expr, options)?;
+        let width = grid.column_model().len();
+        if source_col >= width {
+            return Err(RefineError::ColumnIndexOutOfBounds {
+                index: source_col,
+                len: width,
+            });
+        }
         if grid.column_model().names().iter().any(|n| n == name) {
             return Err(RefineError::DuplicateColumnName(name.to_string()));
         }
+        let values = transform_column_with_options(grid, source_col, expr, options)?;
         Ok(Operation::AddColumn {
             index: source_col + 1,
             name: name.to_string(),
@@ -676,7 +688,7 @@ impl Operation {
                 "mass rename requires at least one column".to_string(),
             ));
         }
-        let mut seen: HashSet<usize> = HashSet::new();
+        let mut seen: HashSet<usize> = HashSet::with_capacity(renames.len());
         let mut changes: Vec<MassRenameChange> = Vec::with_capacity(renames.len());
         for (index, new_name) in renames {
             if *index >= names.len() {
@@ -697,14 +709,14 @@ impl Operation {
             });
         }
         // Pre-validate the resulting name set.
-        let mut final_names: Vec<String> = names.to_vec();
+        let mut final_names: Vec<&str> = names.iter().map(String::as_str).collect();
         for change in &changes {
-            final_names[change.index] = change.new_name.clone();
+            final_names[change.index] = change.new_name.as_str();
         }
         let mut seen_names: HashSet<&str> = HashSet::with_capacity(final_names.len());
-        for name in &final_names {
-            if !seen_names.insert(name.as_str()) {
-                return Err(RefineError::DuplicateColumnName(name.clone()));
+        for name in final_names {
+            if !seen_names.insert(name) {
+                return Err(RefineError::DuplicateColumnName(name.to_string()));
             }
         }
         Ok(Operation::MassRenameColumn { changes })
@@ -751,17 +763,26 @@ impl Operation {
         if col >= width {
             return Err(RefineError::ColumnIndexOutOfBounds { index: col, len: width });
         }
+        let rows = grid.rows();
+        let len = rows.len();
         let mut changes = Vec::with_capacity(new_states.len());
         for (row, new) in new_states {
-            let cell = grid
-                .row(row)?
+            let cell = rows
+                .get(row)
+                .ok_or(RefineError::RowIndexOutOfBounds { index: row, len })?
                 .get(col)
                 .ok_or(RefineError::ColumnIndexOutOfBounds { index: col, len: width })?;
-            let old = cell.recon().cloned();
-            if old == new {
+            if cell.recon() == new.as_ref() {
                 continue;
             }
-            changes.push(ReconChange { row, old, new });
+            changes.push(ReconChange {
+                row,
+                old: cell.recon().cloned(),
+                new,
+            });
+        }
+        if changes.capacity() > 16 && changes.capacity() > changes.len().saturating_mul(2) {
+            changes.shrink_to_fit();
         }
         Ok(Operation::MassSetRecon { col, changes })
     }
@@ -777,22 +798,33 @@ impl Operation {
         if col >= width {
             return Err(RefineError::ColumnIndexOutOfBounds { index: col, len: width });
         }
-        let mut new_states = Vec::new();
+        let mut changes = Vec::new();
         for (row, grid_row) in grid.rows().iter().enumerate() {
             let cell = grid_row.get(col).expect("row width invariant");
             let Some(recon) = cell.recon() else { continue };
             let Some(best) = recon.best_candidate() else {
                 continue;
             };
+            if recon.judgment == crate::recon::ReconJudgment::Matched
+                && recon.error.is_none()
+                && recon.matched.as_ref() == Some(best)
+            {
+                continue;
+            }
             let new = Recon {
                 judgment: crate::recon::ReconJudgment::Matched,
                 matched: Some(best.clone()),
+                candidates: recon.candidates.clone(),
+                service: recon.service.clone(),
                 error: None,
-                ..recon.clone()
             };
-            new_states.push((row, Some(new)));
+            changes.push(ReconChange {
+                row,
+                old: Some(recon.clone()),
+                new: Some(new),
+            });
         }
-        Self::mass_set_recon(grid, col, new_states)
+        Ok(Operation::MassSetRecon { col, changes })
     }
 
     /// Builds the bulk action that discards the judgments of column
@@ -805,17 +837,28 @@ impl Operation {
         if col >= width {
             return Err(RefineError::ColumnIndexOutOfBounds { index: col, len: width });
         }
-        let mut new_states = Vec::new();
+        let mut changes = Vec::new();
         for (row, grid_row) in grid.rows().iter().enumerate() {
             let cell = grid_row.get(col).expect("row width invariant");
             let Some(recon) = cell.recon() else { continue };
+            if recon.judgment == crate::recon::ReconJudgment::None
+                && recon.matched.is_none()
+                && recon.candidates.is_empty()
+                && recon.error.is_none()
+            {
+                continue;
+            }
             let new = Recon {
                 service: recon.service.clone(),
                 ..Recon::default()
             };
-            new_states.push((row, Some(new)));
+            changes.push(ReconChange {
+                row,
+                old: Some(recon.clone()),
+                new: Some(new),
+            });
         }
-        Self::mass_set_recon(grid, col, new_states)
+        Ok(Operation::MassSetRecon { col, changes })
     }
 
     /// Builds the bulk action that copies the recon data of column
@@ -836,17 +879,26 @@ impl Operation {
                 len: width,
             });
         }
-        let mut new_states = Vec::new();
+        let mut changes = Vec::new();
         for (row, grid_row) in grid.rows().iter().enumerate() {
-            let source = grid_row
+            let Some(source) = grid_row
                 .get(from_col)
                 .expect("row width invariant")
                 .recon()
-                .cloned();
-            let Some(source) = source else { continue };
-            new_states.push((row, Some(source)));
+            else {
+                continue;
+            };
+            let target = grid_row.get(to_col).expect("row width invariant").recon();
+            if target == Some(source) {
+                continue;
+            }
+            changes.push(ReconChange {
+                row,
+                old: target.cloned(),
+                new: Some(source.clone()),
+            });
         }
-        Self::mass_set_recon(grid, to_col, new_states)
+        Ok(Operation::MassSetRecon { col: to_col, changes })
     }
 
     /// Builds a batch of value/recon edits applied as one atomic
@@ -883,18 +935,35 @@ impl Operation {
         expr: &str,
         options: &TransformOptions,
     ) -> Result<Self, RefineError> {
-        let mut operations = Vec::new();
-        for col in 0..grid.column_model().len() {
+        let col_count = grid.column_model().len();
+        let rows = grid.rows();
+        let mut operations = Vec::with_capacity(col_count);
+        for col in 0..col_count {
             let values = transform_column_with_options(grid, col, expr, options)?;
-            let new_values: Vec<(usize, CellValue)> =
-                values.into_iter().enumerate().collect();
-            let op = Self::mass_edit(grid, col, new_values)?;
-            if let Operation::MassEdit { changes, .. } = &op {
-                if changes.is_empty() {
+            let mut changes = Vec::new();
+            for (row, new) in values.into_iter().enumerate() {
+                let cell = rows[row].get(col).expect("row width invariant");
+                if *cell.value() == new {
                     continue;
                 }
+                if changes.is_empty() {
+                    changes.reserve(rows.len() - row);
+                }
+                changes.push(CellChange {
+                    row,
+                    old: cell.value().clone(),
+                    new,
+                    old_recon: cell.recon().cloned(),
+                    old_ext_data: cell.ext_data().cloned(),
+                });
             }
-            operations.push(op);
+            if changes.is_empty() {
+                continue;
+            }
+            if changes.capacity() > 16 && changes.capacity() > changes.len().saturating_mul(2) {
+                changes.shrink_to_fit();
+            }
+            operations.push(Operation::MassEdit { col, changes });
         }
         if operations.is_empty() {
             return Err(RefineError::Expression(
@@ -1030,7 +1099,7 @@ impl Operation {
         star: bool,
     ) -> Result<Vec<RowFlagChange>, RefineError> {
         let len = grid.len();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(rows.len());
         let mut changes = Vec::new();
         for &row in rows {
             if row >= len {
@@ -1080,16 +1149,14 @@ impl Operation {
             // on value edits); the prior state is stored in the
             // operation for revert.
             Self::SetCell { row, col, new, .. } => {
-                write_cell(grid, *row, *col, new.clone(), None, None)
+                write_cell(grid, *row, *col, new, None, None)
             }
             Self::MassEdit { col, changes } => {
                 // Validate everything before writing so a failed apply
                 // leaves the grid untouched (History::execute's
-                // contract); write_cell re-checks per cell regardless.
+                // contract).
                 validate_mass_edit(grid, *col, changes)?;
-                for change in changes {
-                    write_cell(grid, change.row, *col, change.new.clone(), None, None)?;
-                }
+                apply_mass_edit_rows(grid, *col, changes);
                 Ok(())
             }
             Self::RenameColumn { index, new, .. } => {
@@ -1119,7 +1186,7 @@ impl Operation {
                 grid.column_model_mut().rename_many(&renames)
             }
             Self::AddColumn { index, name, values, .. } => {
-                grid.insert_column(*index, name, values.clone())
+                grid.insert_column_from_slice(*index, name, values)
             }
             Self::RemoveColumn { index, .. } => grid.remove_column(*index).map(|_| ()),
             Self::RemoveColumns { cols, removed, .. } => {
@@ -1178,13 +1245,11 @@ impl Operation {
                 Ok(())
             }
             Self::SetRecon { row, col, new, .. } => {
-                set_recon_cell(grid, *row, *col, new.clone())
+                set_recon_cell(grid, *row, *col, new.as_ref())
             }
             Self::MassSetRecon { col, changes } => {
                 validate_recon_changes(grid, *col, changes)?;
-                for change in changes {
-                    set_recon_cell(grid, change.row, *col, change.new.clone())?;
-                }
+                apply_mass_recon_rows(grid, *col, changes);
                 Ok(())
             }
             Self::Batch { operations } => {
@@ -1283,22 +1348,13 @@ impl Operation {
                 grid,
                 *row,
                 *col,
-                old.clone(),
-                old_recon.clone(),
-                old_ext_data.clone(),
+                old,
+                old_recon.as_ref(),
+                old_ext_data.as_ref(),
             ),
             Self::MassEdit { col, changes } => {
                 validate_mass_edit(grid, *col, changes)?;
-                for change in changes {
-                    write_cell(
-                        grid,
-                        change.row,
-                        *col,
-                        change.old.clone(),
-                        change.old_recon.clone(),
-                        change.old_ext_data.clone(),
-                    )?;
-                }
+                revert_mass_edit_rows(grid, *col, changes);
                 Ok(())
             }
             Self::RenameColumn { index, old, .. } => {
@@ -1364,13 +1420,11 @@ impl Operation {
                 grid.truncate_rows(*prior_row_count)
             }
             Self::SetRecon { row, col, old, .. } => {
-                set_recon_cell(grid, *row, *col, old.clone())
+                set_recon_cell(grid, *row, *col, old.as_ref())
             }
             Self::MassSetRecon { col, changes } => {
                 validate_recon_changes(grid, *col, changes)?;
-                for change in changes {
-                    set_recon_cell(grid, change.row, *col, change.old.clone())?;
-                }
+                revert_mass_recon_rows(grid, *col, changes);
                 Ok(())
             }
             Self::Batch { operations } => {
@@ -1460,13 +1514,19 @@ impl Operation {
 }
 
 /// Validates a mass edit's column and row bounds up front so apply and
-/// revert are all-or-nothing.
-fn validate_mass_edit(grid: &Grid, col: usize, changes: &[CellChange]) -> Result<(), RefineError> {
+/// revert are all-or-nothing. Returns the required minimum grid length
+/// (`max_row + 1`, or `0` when empty) for O(1) cached checks on undo/redo.
+fn validate_mass_edit_max(
+    grid: &Grid,
+    col: usize,
+    changes: &[CellChange],
+) -> Result<usize, RefineError> {
     let width = grid.column_model().len();
     if col >= width {
         return Err(RefineError::ColumnIndexOutOfBounds { index: col, len: width });
     }
     let len = grid.rows().len();
+    let mut min_len = 0usize;
     for change in changes {
         if change.row >= len {
             return Err(RefineError::RowIndexOutOfBounds {
@@ -1474,8 +1534,47 @@ fn validate_mass_edit(grid: &Grid, col: usize, changes: &[CellChange]) -> Result
                 len,
             });
         }
+        let req = change.row.saturating_add(1);
+        if req > min_len {
+            min_len = req;
+        }
     }
-    Ok(())
+    Ok(min_len)
+}
+
+/// Validates a mass edit's column and row bounds up front so apply and
+/// revert are all-or-nothing.
+fn validate_mass_edit(grid: &Grid, col: usize, changes: &[CellChange]) -> Result<(), RefineError> {
+    validate_mass_edit_max(grid, col, changes).map(|_| ())
+}
+
+/// Validates a mass recon change's column and row bounds up front so
+/// apply and revert are all-or-nothing. Returns the required minimum grid
+/// length (`max_row + 1`, or `0` when empty) for O(1) cached checks.
+fn validate_recon_max(
+    grid: &Grid,
+    col: usize,
+    changes: &[ReconChange],
+) -> Result<usize, RefineError> {
+    let width = grid.column_model().len();
+    if col >= width {
+        return Err(RefineError::ColumnIndexOutOfBounds { index: col, len: width });
+    }
+    let len = grid.rows().len();
+    let mut min_len = 0usize;
+    for change in changes {
+        if change.row >= len {
+            return Err(RefineError::RowIndexOutOfBounds {
+                index: change.row,
+                len,
+            });
+        }
+        let req = change.row.saturating_add(1);
+        if req > min_len {
+            min_len = req;
+        }
+    }
+    Ok(min_len)
 }
 
 /// Validates a mass recon change's column and row bounds up front so
@@ -1485,20 +1584,74 @@ fn validate_recon_changes(
     col: usize,
     changes: &[ReconChange],
 ) -> Result<(), RefineError> {
+    validate_recon_max(grid, col, changes).map(|_| ())
+}
+
+/// O(1) bounds check for a cached mass edit or mass recon operation.
+#[inline]
+fn check_mass_bounds(grid: &Grid, col: usize, min_len: usize) -> Result<(), RefineError> {
     let width = grid.column_model().len();
     if col >= width {
         return Err(RefineError::ColumnIndexOutOfBounds { index: col, len: width });
     }
-    let len = grid.rows().len();
-    for change in changes {
-        if change.row >= len {
-            return Err(RefineError::RowIndexOutOfBounds {
-                index: change.row,
-                len,
-            });
-        }
+    let len = grid.len();
+    if len < min_len {
+        return Err(RefineError::RowIndexOutOfBounds {
+            index: min_len - 1,
+            len,
+        });
     }
     Ok(())
+}
+
+/// Applies pre-validated mass-edit changes via `grid.rows_mut()` directly,
+/// reusing string heap buffers via `clone_from` without redundant compares.
+fn apply_mass_edit_rows(grid: &mut Grid, col: usize, changes: &[CellChange]) {
+    let rows = grid.rows_mut();
+    for change in changes {
+        let cell = &mut rows[change.row].cells_vec_mut()[col];
+        copy_cell_val(cell.value_mut(), &change.new);
+        if cell.recon().is_some() {
+            cell.set_recon(None);
+        }
+        if cell.ext_data().is_some() {
+            cell.set_ext_data(None);
+        }
+    }
+}
+
+/// Reverts pre-validated mass-edit changes via `grid.rows_mut()` directly,
+/// reusing string heap buffers via `clone_from` without redundant compares.
+fn revert_mass_edit_rows(grid: &mut Grid, col: usize, changes: &[CellChange]) {
+    let rows = grid.rows_mut();
+    for change in changes {
+        let cell = &mut rows[change.row].cells_vec_mut()[col];
+        copy_cell_val(cell.value_mut(), &change.old);
+        if change.old_recon.is_some() || cell.recon().is_some() {
+            restore_recon(cell, &change.old_recon);
+        }
+        if change.old_ext_data.is_some() || cell.ext_data().is_some() {
+            restore_ext_data(cell, &change.old_ext_data);
+        }
+    }
+}
+
+/// Applies pre-validated mass-recon changes via `grid.rows_mut()` directly.
+fn apply_mass_recon_rows(grid: &mut Grid, col: usize, changes: &[ReconChange]) {
+    let rows = grid.rows_mut();
+    for change in changes {
+        let cell = &mut rows[change.row].cells_vec_mut()[col];
+        restore_recon(cell, &change.new);
+    }
+}
+
+/// Reverts pre-validated mass-recon changes via `grid.rows_mut()` directly.
+fn revert_mass_recon_rows(grid: &mut Grid, col: usize, changes: &[ReconChange]) {
+    let rows = grid.rows_mut();
+    for change in changes {
+        let cell = &mut rows[change.row].cells_vec_mut()[col];
+        restore_recon(cell, &change.old);
+    }
 }
 
 /// Bounds-checks one (row, col) cell index against the grid.
@@ -1548,7 +1701,7 @@ fn apply_down_transform(
     } else {
         crate::transforms::fill_down(grid, idx)?
     };
-    install_column_cells(grid, idx, &transformed)
+    install_column_cells(grid, idx, transformed)
 }
 
 /// Stale check for the down transforms: the grid must still have the
@@ -1579,11 +1732,32 @@ fn validate_column_cells(grid: &Grid, col: usize, old_cells: &[Cell]) -> Result<
 /// Installs the target column's whole cells from `source` (a grid the
 /// transforms returned) into `grid` — whole-cell writes, so recon and
 /// extension data travel with the value exactly as master's
-/// `CellChange` installs the previous `Cell` object.
-fn install_column_cells(grid: &mut Grid, col: usize, source: &Grid) -> Result<(), RefineError> {
-    for (r, row) in source.rows().iter().enumerate() {
-        let new_cell = row.get(col).expect("row width invariant").clone();
-        *grid.row_mut(r)?.get_mut(col).expect("row width invariant") = new_cell;
+/// `CellChange` installs the previous `Cell` object. Swaps directly
+/// out of the owned `source` grid to avoid cloning every cell.
+fn install_column_cells(grid: &mut Grid, col: usize, mut source: Grid) -> Result<(), RefineError> {
+    let len = grid.len();
+    let src_len = source.len();
+    if src_len > len {
+        return Err(RefineError::RowIndexOutOfBounds { index: len, len });
+    }
+    let width = grid.column_model().len();
+    if col >= width {
+        return Err(RefineError::ColumnIndexOutOfBounds { index: col, len: width });
+    }
+    let src_width = source.column_model().len();
+    if col >= src_width {
+        return Err(RefineError::ColumnIndexOutOfBounds {
+            index: col,
+            len: src_width,
+        });
+    }
+    let dst_rows = grid.rows_mut();
+    let src_rows = source.rows_mut();
+    for (dst_row, src_row) in dst_rows.iter_mut().zip(src_rows.iter_mut()) {
+        std::mem::swap(
+            &mut dst_row.cells_vec_mut()[col],
+            &mut src_row.cells_vec_mut()[col],
+        );
     }
     Ok(())
 }
@@ -1613,16 +1787,35 @@ fn revert_down_transform(
     } else {
         crate::transforms::fill_down(grid, idx)?
     };
+    let cur_rows = grid.rows();
     for (r, row) in expected.rows().iter().enumerate() {
-        let current = grid.rows()[r].get(idx).expect("row width invariant");
+        let current = cur_rows[r].get(idx).expect("row width invariant");
         if current != row.get(idx).expect("row width invariant") {
             return Err(RefineError::Expression(format!(
                 "row {r} of the column changed since the operation was applied"
             )));
         }
     }
-    for (r, old) in old_cells.iter().enumerate() {
-        *grid.row_mut(r)?.get_mut(idx).expect("row width invariant") = old.clone();
+    let rows = grid.rows_mut();
+    for (row, old) in rows.iter_mut().zip(old_cells.iter()) {
+        let dst = &mut row.cells_vec_mut()[idx];
+        if dst != old {
+            assign_cell_value_in_place(dst.value_mut(), old.value());
+            if let Some(old_r) = old.recon() {
+                if dst.recon() != Some(old_r) {
+                    dst.set_recon(Some(old_r.clone()));
+                }
+            } else if dst.recon().is_some() {
+                dst.set_recon(None);
+            }
+            if let Some(old_e) = old.ext_data() {
+                if dst.ext_data() != Some(old_e) {
+                    dst.set_ext_data(Some(old_e.clone()));
+                }
+            } else if dst.ext_data().is_some() {
+                dst.set_ext_data(None);
+            }
+        }
     }
     Ok(())
 }
@@ -1638,15 +1831,18 @@ fn write_row_flag_changes(
     star: bool,
     revert: bool,
 ) -> Result<(), RefineError> {
-    let len = grid.len();
-    for change in changes {
-        if change.row >= len {
-            return Err(RefineError::RowIndexOutOfBounds {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    if let [change] = changes {
+        let len = grid.len();
+        let row = grid
+            .rows_mut()
+            .get_mut(change.row)
+            .ok_or(RefineError::RowIndexOutOfBounds {
                 index: change.row,
                 len,
-            });
-        }
-        let row = &grid.rows()[change.row];
+            })?;
         let current = if star { row.starred() } else { row.flagged() };
         let expected = if revert { change.new } else { change.old };
         if current != expected {
@@ -1656,17 +1852,189 @@ fn write_row_flag_changes(
                 if revert { "applied" } else { "built" }
             )));
         }
-    }
-    for change in changes {
-        let row = grid.row_mut(change.row)?;
         let value = if revert { change.old } else { change.new };
         if star {
             row.set_starred(value);
         } else {
             row.set_flagged(value);
         }
+        return Ok(());
+    }
+    let rows = grid.rows();
+    let len = rows.len();
+    let phase = if revert { "applied" } else { "built" };
+    match (star, revert) {
+        (false, false) => {
+            for change in changes {
+                let row = rows
+                    .get(change.row)
+                    .ok_or(RefineError::RowIndexOutOfBounds {
+                        index: change.row,
+                        len,
+                    })?;
+                if row.flagged() != change.old {
+                    return Err(RefineError::Expression(format!(
+                        "row {} flag changed since the operation was {phase} (the grid changed)",
+                        change.row
+                    )));
+                }
+            }
+            let rows = grid.rows_mut();
+            for change in changes {
+                rows[change.row].set_flagged(change.new);
+            }
+        }
+        (false, true) => {
+            for change in changes {
+                let row = rows
+                    .get(change.row)
+                    .ok_or(RefineError::RowIndexOutOfBounds {
+                        index: change.row,
+                        len,
+                    })?;
+                if row.flagged() != change.new {
+                    return Err(RefineError::Expression(format!(
+                        "row {} flag changed since the operation was {phase} (the grid changed)",
+                        change.row
+                    )));
+                }
+            }
+            let rows = grid.rows_mut();
+            for change in changes {
+                rows[change.row].set_flagged(change.old);
+            }
+        }
+        (true, false) => {
+            for change in changes {
+                let row = rows
+                    .get(change.row)
+                    .ok_or(RefineError::RowIndexOutOfBounds {
+                        index: change.row,
+                        len,
+                    })?;
+                if row.starred() != change.old {
+                    return Err(RefineError::Expression(format!(
+                        "row {} flag changed since the operation was {phase} (the grid changed)",
+                        change.row
+                    )));
+                }
+            }
+            let rows = grid.rows_mut();
+            for change in changes {
+                rows[change.row].set_starred(change.new);
+            }
+        }
+        (true, true) => {
+            for change in changes {
+                let row = rows
+                    .get(change.row)
+                    .ok_or(RefineError::RowIndexOutOfBounds {
+                        index: change.row,
+                        len,
+                    })?;
+                if row.starred() != change.new {
+                    return Err(RefineError::Expression(format!(
+                        "row {} flag changed since the operation was {phase} (the grid changed)",
+                        change.row
+                    )));
+                }
+            }
+            let rows = grid.rows_mut();
+            for change in changes {
+                rows[change.row].set_starred(change.old);
+            }
+        }
     }
     Ok(())
+}
+
+/// Writes `src` into `dst`, reusing heap allocations for matching
+/// string-backed variants (`String`, `Date`, `Error`) without a
+/// redundant equality scan (used where values are known to differ).
+#[inline]
+fn copy_cell_val(dst: &mut CellValue, src: &CellValue) {
+    match (dst, src) {
+        (CellValue::String(d), CellValue::String(s))
+        | (CellValue::Date(d), CellValue::Date(s))
+        | (CellValue::Error(d), CellValue::Error(s)) => d.clone_from(s),
+        (CellValue::Number(d), CellValue::Number(s)) => *d = *s,
+        (CellValue::Boolean(d), CellValue::Boolean(s)) => *d = *s,
+        (CellValue::Null, CellValue::Null) => {}
+        (d, s) => *d = s.clone(),
+    }
+}
+
+/// Writes `new` into `dst` and returns `(old, new_stored)` for history.
+/// When `dst` already holds a string-backed buffer large enough for `new`,
+/// keeps `dst`'s capacity in the grid so subsequent undo/redo avoid
+/// reallocations; otherwise moves `new` into `dst` directly.
+#[inline]
+fn swap_keep_cap(dst: &mut CellValue, new: CellValue) -> (CellValue, CellValue) {
+    let keep_old_buf = match (&*dst, &new) {
+        (CellValue::String(d), CellValue::String(s))
+        | (CellValue::Date(d), CellValue::Date(s))
+        | (CellValue::Error(d), CellValue::Error(s)) => d.capacity() >= s.len(),
+        _ => false,
+    };
+    if keep_old_buf {
+        let old = dst.clone();
+        copy_cell_val(dst, &new);
+        (old, new)
+    } else {
+        let new_stored = new.clone();
+        let old = std::mem::replace(dst, new);
+        (old, new_stored)
+    }
+}
+
+#[inline]
+fn restore_recon(cell: &mut Cell, old: &Option<Recon>) {
+    if let Some(old_r) = old {
+        if cell.recon() != Some(old_r) {
+            cell.set_recon(Some(old_r.clone()));
+        }
+    } else if cell.recon().is_some() {
+        cell.set_recon(None);
+    }
+}
+
+#[inline]
+fn restore_ext_data(cell: &mut Cell, old: &Option<CellExtData>) {
+    if let Some(old_e) = old {
+        if cell.ext_data() != Some(old_e) {
+            cell.set_ext_data(Some(old_e.clone()));
+        }
+    } else if cell.ext_data().is_some() {
+        cell.set_ext_data(None);
+    }
+}
+
+/// Writes `src` into `dst` while avoiding redundant work for equal
+/// values and reusing heap allocations for matching string-backed
+/// variants (`String`, `Date`, `Error`).
+#[inline]
+fn assign_cell_value_in_place(dst: &mut CellValue, src: &CellValue) {
+    match (dst, src) {
+        (CellValue::String(d), CellValue::String(s))
+        | (CellValue::Date(d), CellValue::Date(s))
+        | (CellValue::Error(d), CellValue::Error(s)) => {
+            if d != s {
+                d.clone_from(s);
+            }
+        }
+        (CellValue::Number(d), CellValue::Number(s)) => {
+            if *d != *s {
+                *d = *s;
+            }
+        }
+        (CellValue::Boolean(d), CellValue::Boolean(s)) => {
+            if *d != *s {
+                *d = *s;
+            }
+        }
+        (CellValue::Null, CellValue::Null) => {}
+        (d, s) => *d = s.clone(),
+    }
 }
 
 /// Writes one cell's value and recon data, bounds-checked. `recon` is
@@ -1677,9 +2045,9 @@ fn write_cell(
     grid: &mut Grid,
     row: usize,
     col: usize,
-    value: CellValue,
-    recon: Option<Recon>,
-    ext_data: Option<CellExtData>,
+    value: &CellValue,
+    recon: Option<&Recon>,
+    ext_data: Option<&CellExtData>,
 ) -> Result<(), RefineError> {
     let width = grid.column_model().len();
     if col >= width {
@@ -1689,9 +2057,13 @@ fn write_cell(
     let cell = row_ref
         .get_mut(col)
         .ok_or(RefineError::ColumnIndexOutOfBounds { index: col, len: width })?;
-    cell.set_value(value);
-    cell.set_recon(recon);
-    cell.set_ext_data(ext_data);
+    assign_cell_value_in_place(cell.value_mut(), value);
+    if (cell.recon().is_some() || recon.is_some()) && cell.recon() != recon {
+        cell.set_recon(recon.cloned());
+    }
+    if (cell.ext_data().is_some() || ext_data.is_some()) && cell.ext_data() != ext_data {
+        cell.set_ext_data(ext_data.cloned());
+    }
     Ok(())
 }
 
@@ -1700,7 +2072,7 @@ fn set_recon_cell(
     grid: &mut Grid,
     row: usize,
     col: usize,
-    recon: Option<Recon>,
+    recon: Option<&Recon>,
 ) -> Result<(), RefineError> {
     let width = grid.column_model().len();
     if col >= width {
@@ -1710,7 +2082,9 @@ fn set_recon_cell(
     let cell = row_ref
         .get_mut(col)
         .ok_or(RefineError::ColumnIndexOutOfBounds { index: col, len: width })?;
-    cell.set_recon(recon);
+    if cell.recon() != recon {
+        cell.set_recon(recon.cloned());
+    }
     Ok(())
 }
 
@@ -1770,7 +2144,7 @@ fn revert_removed_column(
             len: width + 1,
         });
     }
-    grid.insert_column(index, name, values.to_vec())?;
+    grid.insert_column_from_slice(index, name, values)?;
     grid.column_model_mut().set_key_column_index(old_key)
 }
 
@@ -1842,7 +2216,7 @@ fn revert_removed_columns(
     }
     // Cannot fail now: every condition was validated above.
     for col in removed {
-        grid.insert_column_cells(col.index, &col.name, col.cells.clone())?;
+        grid.insert_column_cells_from_slice(col.index, &col.name, &col.cells)?;
     }
     grid.column_model_mut().set_key_column_index(old_key)
 }
@@ -1869,8 +2243,49 @@ fn revert_moved_column(
             len: width,
         });
     }
-    grid.move_column(to, from)?;
+    if from != to {
+        grid.move_column(to, from)?;
+    }
     grid.column_model_mut().set_key_column_index(old_key)
+}
+
+/// Lightweight replayable recipe recorded alongside an [`Operation`] in
+/// [`History`] for fast UI history extraction without serializing every
+/// per-row [`CellChange`] into the browser textarea.
+///
+/// Kept out of [`Operation`] so project archive (`history.json`) and
+/// server persistence formats remain byte-identical.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperationRecipe {
+    /// Whole-column GREL text transform (`Operation::MassEdit`).
+    TextTransform {
+        /// Column name at the time the transform ran.
+        col_name: String,
+        /// GREL expression evaluated per row.
+        expr: String,
+        /// Error-handling policy used for evaluation.
+        on_error: crate::grel::OnError,
+    },
+    /// Derived column added from another column (`Operation::AddColumn`).
+    AddColumn {
+        /// Name of the source column at the time the operation ran.
+        source_col_name: String,
+        /// Name of the newly created column.
+        name: String,
+        /// GREL expression evaluated per row against `source_col_name`.
+        expr: String,
+        /// Error-handling policy used for evaluation.
+        on_error: crate::grel::OnError,
+    },
+}
+
+/// Opaque O(1) snapshot of [`History`]'s redo branch for cheap atomic
+/// rollback when replaying multi-step recipes.
+#[derive(Clone, Debug, Default)]
+pub struct HistoryFuture {
+    future: Vec<Operation>,
+    future_min_lens: Vec<usize>,
+    future_recipes: Vec<Option<OperationRecipe>>,
 }
 
 /// The undo/redo history of a project.
@@ -1878,10 +2293,23 @@ fn revert_moved_column(
 /// `past` holds the applied operations in order; `future` holds the
 /// undone operations as a stack (the most recently undone operation is
 /// on top, so it is redone first).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct History {
     past: Vec<Operation>,
     future: Vec<Operation>,
+    /// Required minimum grid length (`max_row + 1`, or `0` when empty) for
+    /// `MassEdit`/`MassSetRecon`, or `usize::MAX` for uncached/other ops.
+    past_min_lens: Vec<usize>,
+    future_min_lens: Vec<usize>,
+    /// Optional lightweight replay recipes parallel to `past` / `future`.
+    past_recipes: Vec<Option<OperationRecipe>>,
+    future_recipes: Vec<Option<OperationRecipe>>,
+}
+
+impl PartialEq for History {
+    fn eq(&self, other: &Self) -> bool {
+        self.past == other.past && self.future == other.future
+    }
 }
 
 impl History {
@@ -1893,10 +2321,141 @@ impl History {
     /// redo branch. If applying fails, the grid and the history are
     /// left unchanged and the error is returned.
     pub fn execute(&mut self, op: Operation, grid: &mut Grid) -> Result<(), RefineError> {
-        op.apply(grid)?;
+        self.execute_inner(op, grid, None)
+    }
+
+    /// Like [`History::execute`], but attaches a lightweight replayable
+    /// [`OperationRecipe`] for fast UI history extraction.
+    pub fn execute_with_recipe(
+        &mut self,
+        op: Operation,
+        grid: &mut Grid,
+        recipe: OperationRecipe,
+    ) -> Result<(), RefineError> {
+        self.execute_inner(op, grid, Some(recipe))
+    }
+
+    fn execute_inner(
+        &mut self,
+        op: Operation,
+        grid: &mut Grid,
+        recipe: Option<OperationRecipe>,
+    ) -> Result<(), RefineError> {
+        let min_len = match &op {
+            Operation::MassEdit { col, changes } => {
+                let req = validate_mass_edit_max(grid, *col, changes)?;
+                apply_mass_edit_rows(grid, *col, changes);
+                req
+            }
+            Operation::MassSetRecon { col, changes } => {
+                let req = validate_recon_max(grid, *col, changes)?;
+                apply_mass_recon_rows(grid, *col, changes);
+                req
+            }
+            _ => {
+                op.apply(grid)?;
+                usize::MAX
+            }
+        };
         self.past.push(op);
+        self.past_min_lens.push(min_len);
+        self.past_recipes.push(recipe);
         self.future.clear();
+        self.future_min_lens.clear();
+        self.future_recipes.clear();
         Ok(())
+    }
+
+    /// Validates `col` and every row index up front, applies `new_vals` in
+    /// one pass over `grid.rows_mut()` while preserving existing string
+    /// capacities when sufficient (avoiding reallocs on subsequent undo),
+    /// and records one [`Operation::MassEdit`] with cached row bounds.
+    ///
+    /// Entries whose value already equals the current cell value are
+    /// skipped; when nothing changes, no history entry is recorded and
+    /// `Ok(0)` is returned.
+    pub fn exec_mass_edit(
+        &mut self,
+        grid: &mut Grid,
+        col: usize,
+        new_vals: Vec<(usize, CellValue)>,
+    ) -> Result<usize, RefineError> {
+        self.exec_mass_edit_inner(grid, col, new_vals, None)
+    }
+
+    /// Like [`History::exec_mass_edit`], but attaches a lightweight
+    /// replayable [`OperationRecipe`] when at least one cell changes.
+    pub fn exec_mass_edit_with_recipe(
+        &mut self,
+        grid: &mut Grid,
+        col: usize,
+        new_vals: Vec<(usize, CellValue)>,
+        recipe: OperationRecipe,
+    ) -> Result<usize, RefineError> {
+        self.exec_mass_edit_inner(grid, col, new_vals, Some(recipe))
+    }
+
+    fn exec_mass_edit_inner(
+        &mut self,
+        grid: &mut Grid,
+        col: usize,
+        new_vals: Vec<(usize, CellValue)>,
+        recipe: Option<OperationRecipe>,
+    ) -> Result<usize, RefineError> {
+        if new_vals.is_empty() {
+            return Ok(0);
+        }
+        let width = grid.column_model().len();
+        if col >= width {
+            return Err(RefineError::ColumnIndexOutOfBounds { index: col, len: width });
+        }
+        let len = grid.len();
+        for &(row, _) in &new_vals {
+            if row >= len {
+                return Err(RefineError::RowIndexOutOfBounds { index: row, len });
+            }
+        }
+        let total = new_vals.len();
+        let rows = grid.rows_mut();
+        let mut changes = Vec::new();
+        let mut max_row = 0usize;
+        for (idx, (row, new)) in new_vals.into_iter().enumerate() {
+            let cell = &mut rows[row].cells_vec_mut()[col];
+            if *cell.value() == new {
+                continue;
+            }
+            if changes.is_empty() {
+                changes.reserve(total - idx);
+            }
+            let (old, new_stored) = swap_keep_cap(cell.value_mut(), new);
+            let old_recon = cell.take_recon();
+            let old_ext_data = cell.take_ext_data();
+            if row > max_row {
+                max_row = row;
+            }
+            changes.push(CellChange {
+                row,
+                old,
+                new: new_stored,
+                old_recon,
+                old_ext_data,
+            });
+        }
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        if changes.capacity() > 16 && changes.capacity() > changes.len().saturating_mul(2) {
+            changes.shrink_to_fit();
+        }
+        let applied = changes.len();
+        let min_len = max_row.saturating_add(1);
+        self.past.push(Operation::MassEdit { col, changes });
+        self.past_min_lens.push(min_len);
+        self.past_recipes.push(recipe);
+        self.future.clear();
+        self.future_min_lens.clear();
+        self.future_recipes.clear();
+        Ok(applied)
     }
 
     /// Undoes the most recent operation. Returns `false` when there is
@@ -1906,13 +2465,32 @@ impl History {
         let Some(op) = self.past.pop() else {
             return false;
         };
-        match op.revert(grid) {
+        let min_len = self.past_min_lens.pop().unwrap_or(usize::MAX);
+        let recipe = self.past_recipes.pop().flatten();
+        let res = match (&op, min_len) {
+            (Operation::MassEdit { col, changes }, req) if req != usize::MAX => {
+                check_mass_bounds(grid, *col, req).map(|()| {
+                    revert_mass_edit_rows(grid, *col, changes);
+                })
+            }
+            (Operation::MassSetRecon { col, changes }, req) if req != usize::MAX => {
+                check_mass_bounds(grid, *col, req).map(|()| {
+                    revert_mass_recon_rows(grid, *col, changes);
+                })
+            }
+            _ => op.revert(grid),
+        };
+        match res {
             Ok(()) => {
                 self.future.push(op);
+                self.future_min_lens.push(min_len);
+                self.future_recipes.push(recipe);
                 true
             }
             Err(_) => {
                 self.past.push(op);
+                self.past_min_lens.push(min_len);
+                self.past_recipes.push(recipe);
                 false
             }
         }
@@ -1925,21 +2503,61 @@ impl History {
         let Some(op) = self.future.pop() else {
             return false;
         };
-        match op.apply(grid) {
+        let min_len = self.future_min_lens.pop().unwrap_or(usize::MAX);
+        let recipe = self.future_recipes.pop().flatten();
+        let res = match (&op, min_len) {
+            (Operation::MassEdit { col, changes }, req) if req != usize::MAX => {
+                check_mass_bounds(grid, *col, req).map(|()| {
+                    apply_mass_edit_rows(grid, *col, changes);
+                })
+            }
+            (Operation::MassSetRecon { col, changes }, req) if req != usize::MAX => {
+                check_mass_bounds(grid, *col, req).map(|()| {
+                    apply_mass_recon_rows(grid, *col, changes);
+                })
+            }
+            _ => op.apply(grid),
+        };
+        match res {
             Ok(()) => {
                 self.past.push(op);
+                self.past_min_lens.push(min_len);
+                self.past_recipes.push(recipe);
                 true
             }
             Err(_) => {
                 self.future.push(op);
+                self.future_min_lens.push(min_len);
+                self.future_recipes.push(recipe);
                 false
             }
         }
     }
 
+    /// Detaches and returns the redo branch in O(1) without cloning.
+    pub fn take_future(&mut self) -> HistoryFuture {
+        HistoryFuture {
+            future: std::mem::take(&mut self.future),
+            future_min_lens: std::mem::take(&mut self.future_min_lens),
+            future_recipes: std::mem::take(&mut self.future_recipes),
+        }
+    }
+
+    /// Replaces the redo branch with a snapshot taken by
+    /// [`History::take_future`].
+    pub fn restore_future(&mut self, saved: HistoryFuture) {
+        self.future = saved.future;
+        self.future_min_lens = saved.future_min_lens;
+        self.future_recipes = saved.future_recipes;
+    }
+
     pub fn clear(&mut self) {
         self.past.clear();
         self.future.clear();
+        self.past_min_lens.clear();
+        self.future_min_lens.clear();
+        self.past_recipes.clear();
+        self.future_recipes.clear();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -1968,6 +2586,16 @@ impl History {
     /// The undone operations, most recently undone first.
     pub fn future(&self) -> &[Operation] {
         &self.future
+    }
+
+    /// Optional lightweight replay recipe for `past()[index]`.
+    pub fn past_recipe(&self, index: usize) -> Option<&OperationRecipe> {
+        self.past_recipes.get(index).and_then(Option::as_ref)
+    }
+
+    /// Optional lightweight replay recipe for `future()[index]`.
+    pub fn future_recipe(&self, index: usize) -> Option<&OperationRecipe> {
+        self.future_recipes.get(index).and_then(Option::as_ref)
     }
 }
 
@@ -2015,8 +2643,9 @@ mod tests {
         assert_eq!(g, original);
     }
 
+    // clear discards both history branches without changing the grid
     #[test]
-    fn clear_discards_both_history_branches_without_changing_the_grid() {
+    fn clear_discards_both_hist_branches_wo() {
         let mut grid = sample_grid();
         let expected = grid.clone();
         let mut history = History::new();
@@ -2035,8 +2664,9 @@ mod tests {
         assert_eq!(grid, expected);
     }
 
+    // execute undo redo round trip restores exact grid state
     #[test]
-    fn execute_undo_redo_round_trip_restores_exact_grid_state() {
+    fn execute_undo_redo_rt_restores_exact_grid() {
         let mut g = sample_grid();
         let original = g.clone();
         let mut h = History::new();
@@ -2076,8 +2706,9 @@ mod tests {
         assert!(!h.redo(&mut g)); // nothing left to redo
     }
 
+    // new operation after undo clears the redo branch
     #[test]
-    fn new_operation_after_undo_clears_the_redo_branch() {
+    fn new_op_post_undo_clears_the_redo_branch() {
         let mut g = sample_grid();
         let mut h = History::new();
         h.execute(set_cell_op(0, 0, CellValue::string("Alice"), CellValue::string("Alicia")), &mut g)
@@ -2097,8 +2728,9 @@ mod tests {
         assert!(!h.redo(&mut g));
     }
 
+    // undo at start and redo at end return false
     #[test]
-    fn undo_at_start_and_redo_at_end_return_false() {
+    fn undo_at_start_redo_at_end_return_false() {
         let mut g = sample_grid();
         let mut h = History::new();
         assert!(!h.can_undo());
@@ -2112,8 +2744,9 @@ mod tests {
         assert!(!h.redo(&mut g));
     }
 
+    // reverting rename column restores the name
     #[test]
-    fn reverting_rename_column_restores_the_name() {
+    fn reverting_rename_col_restores_the_name() {
         let mut g = sample_grid();
         let op = Operation::RenameColumn {
             index: 0,
@@ -2126,8 +2759,9 @@ mod tests {
         assert_eq!(g.column_model().name(0).unwrap(), "name");
     }
 
+    // rename column respects uniqueness on apply and revert
     #[test]
-    fn rename_column_respects_uniqueness_on_apply_and_revert() {
+    fn rename_col_respects_uniqueness_apply() {
         let mut g = sample_grid();
         // Renaming "name" to the existing "age" is rejected.
         let op = Operation::RenameColumn {
@@ -2142,8 +2776,9 @@ mod tests {
         assert_eq!(g.column_model().name(0).unwrap(), "name");
     }
 
+    // failed execute leaves grid and history unchanged
     #[test]
-    fn failed_execute_leaves_grid_and_history_unchanged() {
+    fn failed_execute_leaves_grid_hist() {
         let mut g = sample_grid();
         let original = g.clone();
         let mut h = History::new();
@@ -2174,8 +2809,9 @@ mod tests {
         assert!(!h.can_redo());
     }
 
+    // undo of set cell restores the old value exactly
     #[test]
-    fn undo_of_set_cell_restores_the_old_value_exactly() {
+    fn undo_set_cell_restores_old_val_exactly() {
         let mut g = sample_grid();
         let mut h = History::new();
         // Null -> value -> undo restores null (not empty string).
@@ -2217,8 +2853,9 @@ mod tests {
         Grid::with_rows(cm, rows).unwrap()
     }
 
+    // merge cluster apply and revert round trip
     #[test]
-    fn merge_cluster_apply_and_revert_round_trip() {
+    fn merge_cluster_apply_and_revert_rt() {
         use crate::cluster::{cluster_column, Keyer};
         let mut g = names_grid(&["Tom Cruise", "Cruise, Tom", "Brad Pitt"]);
         let original = g.clone();
@@ -2255,8 +2892,9 @@ mod tests {
         assert_eq!(g, original);
     }
 
+    // merge cluster execute undo redo restores exact state
     #[test]
-    fn merge_cluster_execute_undo_redo_restores_exact_state() {
+    fn merge_clust_execute_undo_redo_restores() {
         use crate::cluster::{cluster_column, Keyer};
         let mut g = names_grid(&["Tom Cruise", "Cruise, Tom", "Tom Cruise"]);
         let original = g.clone();
@@ -2280,8 +2918,9 @@ mod tests {
         assert_eq!(g, merged);
     }
 
+    // merge cluster captures prior values with their types
     #[test]
-    fn merge_cluster_captures_prior_values_with_their_types() {
+    fn merge_clust_captures_prior_vals_types() {
         use crate::cluster::{cluster_column, Keyer};
         // "1." and Number(1.0) share the fingerprint key "1"; the
         // representative is "1." (earliest row on the count tie), so
@@ -2328,8 +2967,9 @@ mod tests {
         );
     }
 
+    // merge cluster noop when nothing needs editing
     #[test]
-    fn merge_cluster_noop_when_nothing_needs_editing() {
+    fn merge_clust_noop_nothing_needs_editing() {
         use crate::cluster::{cluster_column, Keyer};
         let mut g = names_grid(&["Tom Cruise", "Tom Cruise"]);
         let original = g.clone();
@@ -2352,8 +2992,9 @@ mod tests {
         assert_eq!(g, original);
     }
 
+    // mass edit failed apply leaves grid and history unchanged
     #[test]
-    fn mass_edit_failed_apply_leaves_grid_and_history_unchanged() {
+    fn mass_edit_failed_apply_leaves_grid_hist() {
         let mut g = sample_grid();
         let before = g.clone();
         let mut h = History::new();
@@ -2518,8 +3159,9 @@ mod tests {
         assert_row_width_invariant(&g);
     }
 
+    // add column rejects bad expression column and name
     #[test]
-    fn add_column_rejects_bad_expression_column_and_name() {
+    fn add_col_rej_bad_expr_col_and_name() {
         let g = sample_grid();
         let original = g.clone();
         // Failing expression (fail-fast policy).
@@ -2542,8 +3184,9 @@ mod tests {
         assert_eq!(g, original);
     }
 
+    // add column failed apply leaves grid unchanged
     #[test]
-    fn add_column_failed_apply_leaves_grid_unchanged() {
+    fn add_col_failed_apply_leaves_grid() {
         let mut g = sample_grid();
         let op = Operation::add_column(&g, 0, "upper", "value.toUppercase()", &TransformOptions::default())
             .unwrap();
@@ -2572,8 +3215,9 @@ mod tests {
         assert_row_width_invariant(&g2);
     }
 
+    // remove column execute undo redo round trip
     #[test]
-    fn remove_column_execute_undo_redo_round_trip() {
+    fn remove_column_execute_undo_redo_rt() {
         let mut g = three_col_grid();
         let original = g.clone();
         let op = Operation::remove_column(&g, 1).unwrap();
@@ -2610,8 +3254,9 @@ mod tests {
         assert_row_width_invariant(&g);
     }
 
+    // remove column revert restores the key column index
     #[test]
-    fn remove_column_revert_restores_the_key_column_index() {
+    fn remove_col_revert_restores_key_col_idx() {
         let mut g = three_col_grid();
         g.column_model_mut().set_key_column_index(2).unwrap(); // key = "city"
         let original = g.clone();
@@ -2643,8 +3288,9 @@ mod tests {
         assert_eq!(g, original);
     }
 
+    // remove column rejects bad index and last column
     #[test]
-    fn remove_column_rejects_bad_index_and_last_column() {
+    fn remove_col_rej_bad_idx_and_last_col() {
         let g = three_col_grid();
         assert!(matches!(
             Operation::remove_column(&g, 99).unwrap_err(),
@@ -2657,8 +3303,9 @@ mod tests {
         );
     }
 
+    // remove column revert validates atomically
     #[test]
-    fn remove_column_revert_validates_atomically() {
+    fn remove_col_revert_vld_atomically() {
         let mut g = three_col_grid();
         let op = Operation::remove_column(&g, 0).unwrap();
         op.apply(&mut g).unwrap();
@@ -2675,8 +3322,9 @@ mod tests {
         assert_row_width_invariant(&g);
     }
 
+    // remove columns execute undo redo round trip
     #[test]
-    fn remove_columns_execute_undo_redo_round_trip() {
+    fn remove_columns_execute_undo_redo_rt() {
         let mut g = three_col_grid();
         let original = g.clone();
         // Unsorted input with the sort/dedup proven: [2, 0] removes
@@ -2726,8 +3374,9 @@ mod tests {
         assert_row_width_invariant(&g);
     }
 
+    // remove columns undo preserves recon and ext data
     #[test]
-    fn remove_columns_undo_preserves_recon_and_ext_data() {
+    fn remove_cols_undo_keep_recon_and_ext_data() {
         // Pins the documented decision: unlike the single
         // RemoveColumn (whose revert rebuilds cells from bare
         // values), RemoveColumns captures whole cells, so undo
@@ -2796,8 +3445,9 @@ mod tests {
         }
     }
 
+    // remove columns revert restores the key column index
     #[test]
-    fn remove_columns_revert_restores_the_key_column_index() {
+    fn remove_cols_revert_restores_key_col_idx() {
         let mut g = three_col_grid();
         g.column_model_mut().set_key_column_index(2).unwrap(); // key = "city"
         let original = g.clone();
@@ -2830,8 +3480,9 @@ mod tests {
         assert_eq!(g.column_model().key_column_index(), 2);
     }
 
+    // remove columns apply stale check fails loudly
     #[test]
-    fn remove_columns_apply_stale_check_fails_loudly() {
+    fn remove_cols_apply_stale_check_fails() {
         let mut g = three_col_grid();
         let op = Operation::remove_columns(&g, &[1]).unwrap();
         // The grid changed since the op was built: the column at the
@@ -2853,8 +3504,9 @@ mod tests {
         assert_row_width_invariant(&g);
     }
 
+    // remove columns revert validates atomically
     #[test]
-    fn remove_columns_revert_validates_atomically() {
+    fn remove_cols_revert_vld_atomically() {
         let mut g = three_col_grid();
         let op = Operation::remove_columns(&g, &[0]).unwrap();
         op.apply(&mut g).unwrap();
@@ -2968,8 +3620,9 @@ mod tests {
         ));
     }
 
+    // column operations compose through history
     #[test]
-    fn column_operations_compose_through_history() {
+    fn col_ops_compose_through_hist() {
         let mut g = three_col_grid();
         let original = g.clone();
         let mut h = History::new();
@@ -3050,8 +3703,9 @@ mod tests {
         assert_eq!(g, judged);
     }
 
+    // set recon captures and restores prior state
     #[test]
-    fn set_recon_captures_and_restores_prior_state() {
+    fn set_recon_captures_restores_prior_state() {
         let mut g = sample_grid();
         // A cell that already carries recon data.
         g.row_mut(1)
@@ -3142,8 +3796,9 @@ mod tests {
         }
     }
 
+    // set cell clears recon on apply and restores it on revert
     #[test]
-    fn set_cell_clears_recon_on_apply_and_restores_it_on_revert() {
+    fn set_cell_clears_recon_apply_restores() {
         let mut g = sample_grid();
         g.row_mut(0)
             .unwrap()
@@ -3187,8 +3842,9 @@ mod tests {
         assert_eq!(g.row(0).unwrap().get(0).unwrap().recon(), None);
     }
 
+    // mass edit clears recon and undo restores value and recon
     #[test]
-    fn mass_edit_clears_recon_and_undo_restores_value_and_recon() {
+    fn mass_edit_clears_recon_undo_restores_val() {
         let mut g = sample_grid();
         g.row_mut(0)
             .unwrap()
@@ -3253,8 +3909,9 @@ mod tests {
         assert_eq!(g, edited);
     }
 
+    // value edits clear ext data and undo restores it
     #[test]
-    fn value_edits_clear_ext_data_and_undo_restores_it() {
+    fn val_edits_clear_ext_data_undo_restores() {
         use crate::data_extend::CellExtData;
 
         fn ext() -> CellExtData {
@@ -3303,8 +3960,9 @@ mod tests {
         assert_eq!(g.row(0).unwrap().get(0).unwrap().ext_data(), None);
     }
 
+    // mass edit clears ext data and undo restores it
     #[test]
-    fn mass_edit_clears_ext_data_and_undo_restores_it() {
+    fn mass_edit_clears_ext_data_undo_restores() {
         use crate::data_extend::CellExtData;
 
         let mut ext = CellExtData::new();
@@ -3344,8 +4002,9 @@ mod tests {
         );
     }
 
+    // mass edit constructor skips unchanged values
     #[test]
-    fn mass_edit_constructor_skips_unchanged_values() {
+    fn mass_edit_constructor_skips_unchanged() {
         let g = sample_grid();
         let op = Operation::mass_edit(
             &g,
@@ -3373,8 +4032,9 @@ mod tests {
 
     // ----- bulk judgment operations -----------------------------------------
 
+    // mass set recon execute undo redo round trip
     #[test]
-    fn mass_set_recon_execute_undo_redo_round_trip() {
+    fn mass_set_recon_execute_undo_redo_rt() {
         let mut g = sample_grid();
         let original = g.clone();
         let op = Operation::mass_set_recon(
@@ -3424,8 +4084,9 @@ mod tests {
         assert_eq!(g, judged);
     }
 
+    // mass set recon skips noops and rejects bad indices
     #[test]
-    fn mass_set_recon_skips_noops_and_rejects_bad_indices() {
+    fn mass_set_recon_skips_noops_rej_bad_idxs() {
         let mut g = sample_grid();
         g.row_mut(0)
             .unwrap()
@@ -3480,8 +4141,9 @@ mod tests {
         assert_eq!(g, before);
     }
 
+    // match to best candidate matches cells with candidates
     #[test]
-    fn match_to_best_candidate_matches_cells_with_candidates() {
+    fn match_best_candidate_match_cells() {
         let mut g = sample_grid();
         // Row 0: reconciled with candidates, unjudged.
         g.row_mut(0)
@@ -3534,8 +4196,9 @@ mod tests {
         assert_eq!(g, original);
     }
 
+    // discard judgments clears state and keeps service
     #[test]
-    fn discard_judgments_clears_state_and_keeps_service() {
+    fn discard_judgments_clears_state_keeps_svc() {
         let mut g = sample_grid();
         g.row_mut(0)
             .unwrap()
@@ -3573,8 +4236,9 @@ mod tests {
         assert_eq!(g, original);
     }
 
+    // copy recon copies between columns and is undoable
     #[test]
-    fn copy_recon_copies_between_columns_and_is_undoable() {
+    fn copy_recon_copies_btw_cols_undoable() {
         let mut g = sample_grid();
         // Column 0 holds the recon data; column 1 is the target.
         g.row_mut(0)
@@ -3617,8 +4281,9 @@ mod tests {
         ));
     }
 
+    // mass rename columns captures old names and applies
     #[test]
-    fn mass_rename_columns_captures_old_names_and_applies() {
+    fn mass_rename_cols_captures_old_names() {
         let g = sample_grid();
         let op = Operation::mass_rename_columns(
             &g,
@@ -3656,8 +4321,9 @@ mod tests {
         );
     }
 
+    // mass rename columns execute undo redo round trip
     #[test]
-    fn mass_rename_columns_execute_undo_redo_round_trip() {
+    fn mass_rename_columns_execute_undo_redo_rt() {
         let mut g = sample_grid();
         let original = g.clone();
         let mut h = History::new();
@@ -3702,8 +4368,9 @@ mod tests {
         );
     }
 
+    // mass rename columns rejects invalid input
     #[test]
-    fn mass_rename_columns_rejects_invalid_input() {
+    fn mass_rename_cols_rej_inv_input() {
         let g = sample_grid();
         // Empty rename list.
         assert!(matches!(
@@ -3734,8 +4401,9 @@ mod tests {
         );
     }
 
+    // mass rename columns revalidates a stale grid
     #[test]
-    fn mass_rename_columns_revalidates_a_stale_grid() {
+    fn mass_rename_cols_revalidates_stale_grid() {
         let mut g = sample_grid();
         let op = Operation::mass_rename_columns(&g, &[(0, "n".to_string())]).unwrap();
         // The grid changed since the operation was built.
@@ -3762,8 +4430,9 @@ mod tests {
 
     // ----- append rows (#715) ------------------------------------------------
 
+    // append rows captures prior count and applies
     #[test]
-    fn append_rows_captures_prior_count_and_applies() {
+    fn append_rows_captures_prior_cnt_applies() {
         let g = sample_grid();
         let op = Operation::append_rows(
             &g,
@@ -3824,8 +4493,9 @@ mod tests {
         assert_row_width_invariant(&g);
     }
 
+    // append rows preserves whole cells incl recon
     #[test]
-    fn append_rows_preserves_whole_cells_incl_recon() {
+    fn append_rows_keep_whole_cells_incl_recon() {
         // The stored rows are complete cells: recon data rides along
         // through apply, undo and redo.
         let mut g = sample_grid();
@@ -3840,8 +4510,9 @@ mod tests {
         assert!(g.row(2).unwrap().get(0).unwrap().recon().is_some());
     }
 
+    // append rows rejects empty and wrong width rows
     #[test]
-    fn append_rows_rejects_empty_and_wrong_width_rows() {
+    fn append_rows_rej_emp_and_wrong_width_rows() {
         let g = sample_grid();
         assert!(matches!(
             Operation::append_rows(&g, vec![]).unwrap_err(),
@@ -3915,8 +4586,9 @@ mod tests {
 
     // ----- batch operations --------------------------------------------------
 
+    // batch applies forward and reverts in reverse
     #[test]
-    fn batch_applies_forward_and_reverts_in_reverse() {
+    fn batch_applies_forward_reverts_reverse() {
         let g = sample_grid();
         let original = g.clone();
         // op1: age 30 -> 31 (built on the original grid).
@@ -3946,8 +4618,9 @@ mod tests {
         assert_eq!(g, original);
     }
 
+    // batch supports mass edit and recon inner ops
     #[test]
-    fn batch_supports_mass_edit_and_recon_inner_ops() {
+    fn batch_supp_mass_edit_and_recon_inner_ops() {
         let mut g = sample_grid();
         let original = g.clone();
         let mass = Operation::mass_edit(
@@ -3975,8 +4648,9 @@ mod tests {
         assert_eq!(g, original);
     }
 
+    // batch prevalidation failure leaves grid untouched
     #[test]
-    fn batch_prevalidation_failure_leaves_grid_untouched() {
+    fn batch_prevalidation_failure_leaves_grid() {
         let g = sample_grid();
         let before = g.clone();
         // The constructor validates inner ops itself (an inner op
@@ -4024,8 +4698,9 @@ mod tests {
         assert_eq!(g, applied);
     }
 
+    // batch rejects empty nested and non value ops
     #[test]
-    fn batch_rejects_empty_nested_and_non_value_ops() {
+    fn batch_rej_emp_nested_and_non_val_ops() {
         let g = sample_grid();
         // Empty batch.
         assert!(matches!(
@@ -4055,8 +4730,9 @@ mod tests {
         assert!(Operation::batch(&g, vec![append]).is_err());
     }
 
+    // transform all columns wraps per column edits in one batch
     #[test]
-    fn transform_all_columns_wraps_per_column_edits_in_one_batch() {
+    fn xform_cols_wraps_per_col_edits_one_batch() {
         // #1724 (REFINErs extension).
         let cm = ColumnModel::new(vec!["a".to_string(), "b".to_string()]).unwrap();
         let rows = vec![
@@ -4100,8 +4776,9 @@ mod tests {
         );
     }
 
+    // transform all columns rejects no op and propagates errors
     #[test]
-    fn transform_all_columns_rejects_no_op_and_propagates_errors() {
+    fn xform_cols_rej_no_op_propagates_errs() {
         let g = sample_grid();
         // Identity expression: no column changes, and a batch may not
         // be empty.
@@ -4139,8 +4816,9 @@ mod tests {
         .unwrap()
     }
 
+    // transpose columns into rows execute undo redo round trip
     #[test]
-    fn transpose_columns_into_rows_execute_undo_redo_round_trip() {
+    fn xpose_cols_rows_execute_undo_redo_rt() {
         let mut g = sample_grid();
         let original = g.clone();
         let mut h = History::new();
@@ -4164,8 +4842,9 @@ mod tests {
         assert_eq!(g, transposed);
     }
 
+    // transpose rows into columns execute undo redo round trip
     #[test]
-    fn transpose_rows_into_columns_execute_undo_redo_round_trip() {
+    fn xpose_rows_cols_execute_undo_redo_rt() {
         let mut g = sample_grid();
         let original = g.clone();
         let mut h = History::new();
@@ -4225,8 +4904,9 @@ mod tests {
         assert_eq!(g2, before2);
     }
 
+    // transpose constructors validate before capturing state
     #[test]
-    fn transpose_constructors_validate_before_capturing_state() {
+    fn xpose_constructors_vld_pre_capturing() {
         let g = sample_grid();
         let before = g.clone();
         assert!(Operation::transpose_columns_into_rows(
@@ -4266,8 +4946,9 @@ mod tests {
         .unwrap();
     }
 
+    // transpose combined execute undo redo round trip
     #[test]
-    fn transpose_combined_execute_undo_redo_round_trip() {
+    fn transpose_combined_execute_undo_redo_rt() {
         let mut g = sample_grid();
         let original = g.clone();
         let mut h = History::new();
@@ -4305,8 +4986,9 @@ mod tests {
         assert_eq!(g, transposed);
     }
 
+    // split multi valued cells execute undo redo round trip
     #[test]
-    fn split_multi_valued_cells_execute_undo_redo_round_trip() {
+    fn split_mv_cells_execute_undo_redo_rt() {
         let cm = ColumnModel::new(vec!["key".to_string(), "val".to_string()]).unwrap();
         let mut g = Grid::with_rows(
             cm,
@@ -4349,8 +5031,9 @@ mod tests {
         assert_eq!(g, split);
     }
 
+    // append rows preserves row flags through undo redo
     #[test]
-    fn append_rows_preserves_row_flags_through_undo_redo() {
+    fn append_rows_keep_row_flags_through_undo() {
         let mut g = sample_grid();
         let mut row = Row::from_values(vec![
             CellValue::string("Carol"),
@@ -4416,8 +5099,9 @@ mod tests {
         assert_eq!(g, applied);
     }
 
+    // blank down drops recon on blanked cells and restores on undo
     #[test]
-    fn blank_down_drops_recon_on_blanked_cells_and_restores_on_undo() {
+    fn blank_down_drops_recon_blanked_cells() {
         let mut g = down_grid();
         let recon = Recon {
             service: "svc".to_string(),
@@ -4437,8 +5121,9 @@ mod tests {
         assert_eq!(g, original);
     }
 
+    // fill down installs whole cells and round trips
     #[test]
-    fn fill_down_installs_whole_cells_and_round_trips() {
+    fn fill_down_installs_whole_cells_round() {
         let mut g = down_grid();
         // Row 2's name cell carries recon + ext data: the fill must
         // copy the whole cell, not just the value (master installs
@@ -4476,8 +5161,9 @@ mod tests {
         assert_eq!(g, applied);
     }
 
+    // down transforms reject stale state without mutating
     #[test]
-    fn down_transforms_reject_stale_state_without_mutating() {
+    fn down_xforms_rej_stale_state_wo_mutating() {
         // Column edited between build and apply.
         let mut g = down_grid();
         let op = Operation::blank_down(&g, "name").unwrap();
@@ -4510,8 +5196,9 @@ mod tests {
 
     // ----- flag / star row operations ---------------------------------
 
+    // flag rows skips matching rows dedupes and round trips
     #[test]
-    fn flag_rows_skips_matching_rows_dedupes_and_round_trips() {
+    fn flag_rows_skips_match_rows_dedupes_round() {
         let mut g = sample_grid();
         // Row 0 is already flagged: the constructor skips it
         // (master's visitor rule) and dedupes the duplicate index.
@@ -4599,8 +5286,9 @@ mod tests {
         Grid::with_rows(cm, rows).unwrap()
     }
 
+    // join multi valued cells round trip with row count change
     #[test]
-    fn join_multi_valued_cells_round_trip_with_row_count_change() {
+    fn join_mv_cells_rt_with_row_count_change() {
         let mut g = join_grid();
         // Flag a row that survives the join: flags ride along inside
         // the captured old_grid and the transform's row clones.
@@ -4642,8 +5330,9 @@ mod tests {
         assert_eq!(g, applied);
     }
 
+    // join multi valued cells rejects stale state and bad params
     #[test]
-    fn join_multi_valued_cells_rejects_stale_state_and_bad_params() {
+    fn join_mv_cells_rej_stale_state_bad_params() {
         let mut g = join_grid();
         let params = JoinMultiValuedParams {
             column: 1,

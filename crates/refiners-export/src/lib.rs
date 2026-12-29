@@ -2,11 +2,11 @@
 //!
 //! Exporters for REFINErs grids: CSV/TSV, HTML table, Markdown (`.md`),
 //! Quarto (`.qmd`), SQL, JSON, a minijinja-based templating exporter,
-//! Excel `.xlsx`, OpenDocument `.ods`, MARC (ISO 2709, UNIMARC, Aleph
-//! sequential) and the project archive (`.tar.gz`). Every exporter takes
-//! a [`refiners_core::Grid`] and renders it to a `String` or, for the
-//! binary formats (`.xlsx`, `.ods`, `.tar.gz`, MARC ISO 2709 and
-//! UNIMARC), a `Vec<u8>`.
+//! Excel `.xls` (BIFF8) and `.xlsx`, OpenDocument `.ods`, MARC (ISO 2709,
+//! UNIMARC, Aleph sequential) and the project archive (`.tar.gz`). Every
+//! exporter takes a [`refiners_core::Grid`] and renders it to a `String`
+//! or, for the binary formats (`.xls`, `.xlsx`, `.ods`, `.tar.gz`, MARC
+//! ISO 2709 and UNIMARC), a `Vec<u8>`.
 //!
 //! All exporters accept an optional subset of row indices, so that
 //! facet/filtered export (export matching rows only, as OpenRefine's
@@ -18,8 +18,8 @@
 //! such as an unsupported date-format pattern letter, are reported as
 //! [`ExportError::Options`].
 //!
-//! Deferred exporters (not in this crate): legacy Excel `.xls`,
-//! Google Sheets, Wikibase/QuickStatements and the scatterplot PNG.
+//! Deferred exporters (not in this crate): Google Sheets,
+//! Wikibase/QuickStatements and the scatterplot PNG.
 //!
 //! ODS writer note (audit of `spreadsheet-ods` 1.0.4,
 //! github.com/thscharler/spreadsheet-ods): the crate itself is
@@ -49,6 +49,7 @@ pub mod markdown_exporter;
 pub mod ods_exporter;
 pub mod sql_exporter;
 pub mod template_exporter;
+pub mod xls_exporter;
 pub mod xlsx_exporter;
 
 pub use archive_exporter::export_project_archive;
@@ -60,7 +61,8 @@ pub use csv_exporter::{
 pub use error::ExportError;
 pub use facet_exporter::{
     export_facets_csv, export_facets_csv_with_labels, export_facets_json,
-    export_facets_json_with_labels,
+    export_facets_json_with_labels, export_scatterplot_svg, ScatterplotSvgOptions,
+    MAX_SCATTERPLOT_POINTS,
 };
 pub use html_exporter::{export_html, export_html_to_writer, try_export_html};
 pub use json_exporter::{export_json, export_json_to_writer};
@@ -70,7 +72,11 @@ pub use marc_exporter::{
 pub use markdown_exporter::{export_markdown, export_quarto, QuartoExportOptions};
 pub use ods_exporter::{export_ods, OdsExportOptions};
 pub use sql_exporter::{export_sql, export_sql_to_writer, SqlExportOptions};
-pub use template_exporter::{export_template, validate_template, TemplateExportOptions};
+pub use template_exporter::{
+    export_template, export_template_with_cap, validate_template, TemplateExportOptions,
+    NATIVE_MAX_OUTPUT_BYTES,
+};
+pub use xls_exporter::{export_xls, export_xls_capped, XlsExportOptions};
 pub use xlsx_exporter::{export_xlsx, XlsxExportOptions};
 
 use refiners_core::{Grid, Row};

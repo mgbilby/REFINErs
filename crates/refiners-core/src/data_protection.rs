@@ -583,8 +583,9 @@ mod tests {
         .unwrap()
     }
 
+    // redaction masking and date generalization are undoable
     #[test]
-    fn redaction_masking_and_date_generalization_are_undoable() {
+    fn redaction_masking_date_generalization() {
         let original = grid();
         let mut policy = ProtectionPolicy::default();
         policy.actions.insert(
@@ -623,8 +624,9 @@ mod tests {
         assert_eq!(restored, original);
     }
 
+    // small group suppression only changes rare groups
     #[test]
-    fn small_group_suppression_only_changes_rare_groups() {
+    fn small_group_suppression_changes_rare() {
         let original = grid();
         let policy = ProtectionPolicy {
             actions: BTreeMap::new(),
@@ -646,8 +648,9 @@ mod tests {
         assert_eq!(result.report.changed_cells, 1);
     }
 
+    // small group suppression counts every suppressed row
     #[test]
-    fn small_group_suppression_counts_every_suppressed_row() {
+    fn small_group_suppression_cnts_every() {
         let original = grid();
         let policy = ProtectionPolicy {
             actions: BTreeMap::new(),
@@ -666,8 +669,9 @@ mod tests {
             .all(|row| row.get(1).unwrap().value() == &CellValue::Null));
     }
 
+    // pseudonyms are consistent and mapping is separate
     #[test]
-    fn pseudonyms_are_consistent_and_mapping_is_separate() {
+    fn pseudonyms_consistent_mapping_separate() {
         let original = grid();
         let mut policy = ProtectionPolicy::default();
         policy.actions.insert(0, ProtectionAction::Pseudonymize);
@@ -694,8 +698,9 @@ mod tests {
         assert_eq!(existing, carol);
     }
 
+    // pseudonym mapping can be reused without serialization
     #[test]
-    fn pseudonym_mapping_can_be_reused_without_serialization() {
+    fn pseudonym_mapping_can_be_reused_wo_ser() {
         let original = grid();
         let mut policy = ProtectionPolicy::default();
         policy.actions.insert(0, ProtectionAction::Pseudonymize);
@@ -709,8 +714,9 @@ mod tests {
         assert_eq!(second.report.pseudonymized_values, 0);
     }
 
+    // pseudonymization is idempotent on an already protected grid
     #[test]
-    fn pseudonymization_is_idempotent_on_an_already_protected_grid() {
+    fn pseudonymization_idempotent_already() {
         let original = grid();
         let mut policy = ProtectionPolicy::default();
         policy.actions.insert(0, ProtectionAction::Pseudonymize);
@@ -723,8 +729,9 @@ mod tests {
         assert!(second.operation.is_none());
     }
 
+    // sensitive mapping json round trips without debug exposure
     #[test]
-    fn sensitive_mapping_json_round_trips_without_debug_exposure() {
+    fn cs_mapping_json_round_trips_wo_debug() {
         let mut mapping = ProtectionMapping::default();
         let (pseudonym, _) = mapping.pseudonymize(2, "Alice").unwrap();
         let encoded = mapping.to_sensitive_json();
@@ -743,8 +750,9 @@ mod tests {
         .is_err());
     }
 
+    // randomization and shuffle preserve their contracts
     #[test]
-    fn randomization_and_shuffle_preserve_their_contracts() {
+    fn randomization_shuffle_keep_contracts() {
         let original = grid();
         let mut policy = ProtectionPolicy::default();
         policy

@@ -649,8 +649,9 @@ mod tests {
         .unwrap()
     }
 
+    // parses spec manifest and authentication examples
     #[test]
-    fn parses_spec_manifest_and_authentication_examples() {
+    fn parse_spec_manifest_authentication() {
         let minimal = json!({
             "versions": ["1.0-draft"],
             "name": "VIAF",
@@ -721,8 +722,9 @@ mod tests {
         );
     }
 
+    // parses spec minimal and full result batches
     #[test]
-    fn parses_spec_minimal_and_full_result_batches() {
+    fn parse_spec_minimal_full_result_batches() {
         let minimal = json!({
             "results": [
                 { "candidates": [{ "id": "120333937", "name": "Urbaniak, Regina" }] },
@@ -752,8 +754,9 @@ mod tests {
         assert_eq!(parsed[0].judgment, crate::recon::ReconJudgment::None);
     }
 
+    // rejects malformed result shapes and candidate fields
     #[test]
-    fn rejects_malformed_result_shapes_and_candidate_fields() {
+    fn rej_malformed_result_shapes_candidate() {
         for value in [
             json!([]),
             json!({}),
@@ -769,8 +772,9 @@ mod tests {
         }
     }
 
+    // automatic detection accepts v02 and v1 manifests
     #[test]
-    fn automatic_detection_accepts_v02_and_v1_manifests() {
+    fn automatic_detection_accepts_v02_v1() {
         let v02 = MockTransport {
             manifest: json!({
                 "name": "VIAF",
@@ -858,8 +862,9 @@ mod tests {
         }
     }
 
+    // negotiates and reconciles with json and custom headers
     #[test]
-    fn negotiates_and_reconciles_with_json_and_custom_headers() {
+    fn negotiates_reconciles_json_custom_hdrs() {
         let mock = MockTransport {
             manifest: json!({
                 "versions": ["1.0-draft"],
@@ -918,8 +923,9 @@ mod tests {
         }
     }
 
+    // rejects response count mismatch and managed header overrides
     #[test]
-    fn rejects_response_count_mismatch_and_managed_header_overrides() {
+    fn rej_resp_cnt_mismatch_managed_hdr_ovr() {
         let mock = MockTransport {
             manifest: String::new(),
             response: json!({ "results": [] }).to_string(),

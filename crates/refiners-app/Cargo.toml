@@ -1,6 +1,6 @@
 [package]
 name = "refiners-app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = true
 license.workspace = true
@@ -15,12 +15,12 @@ name = "refiners-app"
 path = "src/main.rs"
 
 [dependencies]
-refiners-core = { version = "0.1.0", path = "../refiners-core" }
+refiners-core = { version = "0.2.0", path = "../refiners-core" }
 # Target-agnostic exporters (CSV/TSV, HTML, SQL, JSON, minijinja
 # template, xlsx, project archive) used by the Export panel.
 # Host-compatible, so workspace host builds and
 # `cargo test --workspace` stay green.
-refiners-export = { version = "0.1.0", path = "../refiners-export" }
+refiners-export = { version = "0.2.0", path = "../refiners-export" }
 # Reused as a library for its pub DTO/JSON round-trip fns (grid_json,
 # parse_grid, roundtrip_check) and its pub wasm32 OPFS wrappers
 # (opfs_available / save_project_opfs / load_project_opfs), so the app
@@ -29,7 +29,7 @@ refiners-export = { version = "0.1.0", path = "../refiners-export" }
 # 0.7 requires ^0.2.100, so the workspace unifies on wasm-bindgen 0.2.130.
 # trunk invokes the wasm-bindgen CLI found on PATH, which must therefore
 # be version 0.2.130 (cargo install wasm-bindgen-cli --version 0.2.130).
-refiners-web = { version = "0.1.0", path = "../refiners-web" }
+refiners-web = { version = "0.2.0", path = "../refiners-web" }
 # Used by duckdb/compare.rs for serde_json-based facet comparison
 # (host-testable proof orchestration). Already in the workspace
 # lockfile via refiners-core/refiners-export. preserve_order keeps JSON

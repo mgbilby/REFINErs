@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run_bench_smoke.sh — quick smoke pass over every criterion target.
+# bench_core.sh — quick smoke pass over every criterion target.
 #
 # Runs each [[bench]] target from crates/bench/Cargo.toml with
 # `cargo bench --bench <target> -- --quick`, fast targets first, parses
@@ -9,16 +9,18 @@
 # destination with BENCH_SMOKE_OUT).
 #
 # Usage:
-#   bash scripts/run_bench_smoke.sh [--sha <commit-sha>] [--only <t1,t2,...>]
+#   bash scripts/bench_core.sh [--sha <commit-sha>] [--only <t1,t2,...>] [--only-failed]
 #
 #   --sha <arg>   Stamp the output table with the commit SHA the results
 #                 were measured at. RESULTS ARE ONLY CITABLE WITH THE
 #                 COMMIT SHA RECORDED ALONGSIDE (the contract in
-#                 docs/BENCHMARKING.md); without --sha the output is
+#                 bench/BENCHMARKING.md); without --sha the output is
 #                 marked NOT citable.
 #   --only <list> Comma-separated subset of target names to run (e.g.
 #                 `--only marc_bench` to check fixture acceptance
 #                 quickly). Unknown names are rejected.
+#   --only-failed Re-run only targets marked FAILED in existing OUT_MD,
+#                 preserving passing rows from that report.
 #
 # Graceful degradation: a target that fails to build, panics (e.g. a
 # rejected fixture), or yields no parseable results is recorded as a
@@ -47,10 +49,12 @@ mkdir -p "$(dirname "$OUT_MD")"
 
 SHA=""
 ONLY=""
+ONLY_FAILED=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --sha)  SHA="${2:-}"; shift 2 ;;
-    --only) ONLY="${2:-}"; shift 2 ;;
+    --sha)         SHA="${2:-}"; shift 2 ;;
+    --only)        ONLY="${2:-}"; shift 2 ;;
+    --only-failed) ONLY_FAILED=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -61,6 +65,47 @@ mapfile -t ALL_TARGETS < <(grep -A1 '^\[\[bench\]\]' "$MANIFEST" | grep -o 'name
 if [[ ${#ALL_TARGETS[@]} -eq 0 ]]; then
   echo "no [[bench]] targets found in $MANIFEST" >&2
   exit 2
+fi
+
+if [[ "$ONLY_FAILED" -eq 1 ]]; then
+  if [[ ! -f "$OUT_MD" ]]; then
+    echo "--only-failed requires an existing report at $OUT_MD" >&2
+    exit 2
+  fi
+  failed_csv=$(awk -F'|' '
+    NF >= 4 {
+      t = $2; c = $3
+      gsub(/^[ \t]+|[ \t]+$/, "", t)
+      gsub(/^[ \t]+|[ \t]+$/, "", c)
+      if (t != "" && t != "Target" && t !~ /^-+$/ && c == "FAILED" && !(t in seen)) {
+        seen[t] = 1
+        out = (out == "" ? t : out "," t)
+      }
+    }
+    END { print out }
+  ' "$OUT_MD")
+  if [[ -z "$failed_csv" ]]; then
+    echo "No FAILED targets found in $OUT_MD; nothing to re-run." >&2
+    exit 0
+  fi
+  if [[ -n "$ONLY" ]]; then
+    ONLY=$(awk -v a="$ONLY" -v b="$failed_csv" 'BEGIN {
+      na = split(a, aa, ","); nb = split(b, bb, ",")
+      for (i = 1; i <= nb; i++) fail[bb[i]] = 1
+      for (i = 1; i <= na; i++) if (aa[i] in fail && !(aa[i] in seen)) {
+        seen[aa[i]] = 1
+        out = (out == "" ? aa[i] : out "," aa[i])
+      }
+      print out
+    }')
+    if [[ -z "$ONLY" ]]; then
+      echo "None of the requested --only targets are FAILED in $OUT_MD; nothing to re-run." >&2
+      exit 0
+    fi
+  else
+    ONLY="$failed_csv"
+  fi
+  echo "=== --only-failed selected: $ONLY ===" >&2
 fi
 
 # Fast-first priority order; targets not listed here (added after this
@@ -123,6 +168,19 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 ROWS="$TMP/rows.md"
 : > "$ROWS"
+if [[ "$ONLY_FAILED" -eq 1 && -f "$OUT_MD" ]]; then
+  # Preserve existing non-FAILED rows for targets we are not re-running.
+  awk -F'|' -v only="$ONLY" '
+    BEGIN { n = split(only, arr, ","); for (i = 1; i <= n; i++) retry[arr[i]] = 1 }
+    /^\|/ && NF >= 5 {
+      t = $2; c = $3
+      gsub(/^[ \t]+|[ \t]+$/, "", t)
+      gsub(/^[ \t]+|[ \t]+$/, "", c)
+      if (t == "Target" || t == "Field" || t ~ /^-+$/ || t == "Generated" || t == "Commit SHA" || t == "Mode") next
+      if (!(t in retry) && c != "FAILED") print $0
+    }
+  ' "$OUT_MD" >> "$ROWS"
+fi
 FAILED=0
 
 # parse_log <target> <logfile> — emit markdown rows to stdout.
@@ -192,7 +250,7 @@ done
   if [[ -n "$SHA" ]]; then
     echo "| Commit SHA | $SHA |"
   else
-    echo "| Commit SHA | NOT PROVIDED — results NOT citable per docs/BENCHMARKING.md |"
+    echo "| Commit SHA | NOT PROVIDED — results NOT citable per bench/BENCHMARKING.md |"
   fi
   echo "| Mode | criterion --quick smoke pass (not milestone numbers) |"
   echo

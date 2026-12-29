@@ -127,27 +127,249 @@ pub fn compare_cell_values(a: &CellValue, b: &CellValue) -> Ordering {
     type_rank(a).cmp(&type_rank(b))
 }
 
-/// Compares two rows by a list of sort keys. Returns the ordering
-/// determined by the first key that differs.
-fn compare_rows(a: &crate::row::Row, b: &crate::row::Row, keys: &[SortKey]) -> Ordering {
-    for key in keys {
-        let a_cell = a.get(key.column);
-        let b_cell = b.get(key.column);
-        let ordering = match (a_cell, b_cell) {
-            (Some(ca), Some(cb)) => compare_cell_values(ca.value(), cb.value()),
-            (Some(_), None) => Ordering::Greater,
-            (None, Some(_)) => Ordering::Less,
-            (None, None) => Ordering::Equal,
-        };
-        let directed = match key.direction {
-            SortDirection::Ascending => ordering,
-            SortDirection::Descending => ordering.reverse(),
-        };
-        if directed != Ordering::Equal {
-            return directed;
+/// Pre-extracted, borrowed sort key value for decorate-sort-undecorate.
+/// Preserves the exact ordering of [`compare_cell_values`] (including
+/// `type_rank`, `NaN` last among numbers, `-0.0 == 0.0`, and `Missing`
+/// before every present cell).
+#[derive(Clone, Copy)]
+enum ExtractedKey<'a> {
+    Missing,
+    Boolean(bool),
+    Date(&'a str),
+    Error(&'a str),
+    /// Non-NaN number with `-0.0` normalized to `0.0`.
+    Number(f64),
+    /// `f64::NAN`, ordered after all non-NaN numbers and before strings.
+    Nan,
+    String(&'a str),
+    Null,
+}
+
+impl<'a> ExtractedKey<'a> {
+    #[inline]
+    fn from_row(row: &'a crate::row::Row, column: usize) -> Self {
+        match row.get(column) {
+            None => Self::Missing,
+            Some(cell) => Self::from_value(cell.value()),
         }
     }
-    Ordering::Equal
+
+    #[inline]
+    fn from_value(value: &'a CellValue) -> Self {
+        match value {
+            CellValue::Boolean(b) => Self::Boolean(*b),
+            CellValue::Date(s) => Self::Date(s.as_str()),
+            CellValue::Error(s) => Self::Error(s.as_str()),
+            CellValue::Number(n) => {
+                if n.is_nan() {
+                    Self::Nan
+                } else if *n == 0.0 {
+                    Self::Number(0.0)
+                } else {
+                    Self::Number(*n)
+                }
+            }
+            CellValue::String(s) => Self::String(s.as_str()),
+            CellValue::Null => Self::Null,
+        }
+    }
+
+    #[inline]
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Missing => 0,
+            Self::Boolean(_) => 1,
+            Self::Date(_) => 2,
+            Self::Error(_) => 3,
+            Self::Number(_) => 4,
+            Self::Nan => 5,
+            Self::String(_) => 6,
+            Self::Null => 7,
+        }
+    }
+
+    #[inline]
+    fn cmp_key(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::String(a), Self::String(b)) => a.cmp(b),
+            (Self::Number(a), Self::Number(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+            (Self::Missing, Self::Missing)
+            | (Self::Nan, Self::Nan)
+            | (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Boolean(a), Self::Boolean(b)) => a.cmp(b),
+            (Self::Date(a), Self::Date(b)) | (Self::Error(a), Self::Error(b)) => a.cmp(b),
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+
+/// Borrowed string sort key with an inline 8-byte big-endian prefix so
+/// most comparisons resolve in a single integer compare without
+/// dereferencing the heap string buffer.
+#[derive(Clone, Copy)]
+struct StrKey<'a> {
+    prefix: u64,
+    txt: &'a str,
+}
+
+impl<'a> StrKey<'a> {
+    #[inline(always)]
+    fn new(txt: &'a str) -> Self {
+        let bytes = txt.as_bytes();
+        let mut buf = [0u8; 8];
+        let n = bytes.len().min(8);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Self {
+            prefix: u64::from_be_bytes(buf),
+            txt,
+        }
+    }
+
+    #[inline(always)]
+    fn cmp_fast(&self, other: &Self) -> Ordering {
+        match self.prefix.cmp(&other.prefix) {
+            Ordering::Equal => {
+                let ab = self.txt.as_bytes();
+                let bb = other.txt.as_bytes();
+                if ab.len() <= 8 && bb.len() <= 8 {
+                    ab.len().cmp(&bb.len())
+                } else {
+                    let ta = ab.get(8..).unwrap_or(&[]);
+                    let tb = bb.get(8..).unwrap_or(&[]);
+                    ta.cmp(tb)
+                }
+            }
+            ord => ord,
+        }
+    }
+}
+
+#[inline(always)]
+fn row_str(row: &crate::row::Row, col: usize) -> Option<&str> {
+    match row.get(col)?.value() {
+        CellValue::String(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn cmp_str_dir(a: &StrKey<'_>, b: &StrKey<'_>, dir: SortDirection) -> Ordering {
+    match dir {
+        SortDirection::Ascending => a.cmp_fast(b),
+        SortDirection::Descending => b.cmp_fast(a),
+    }
+}
+
+#[inline(always)]
+fn cmp_ext_dir(a: &ExtractedKey<'_>, b: &ExtractedKey<'_>, dir: SortDirection) -> Ordering {
+    match dir {
+        SortDirection::Ascending => a.cmp_key(b),
+        SortDirection::Descending => b.cmp_key(a),
+    }
+}
+
+/// Returns item positions `0..count` in stable sorted order by
+/// pre-extracting borrowed keys once (O(N * K)) and running in-place
+/// `sort_unstable_by` with an explicit `pos` tie-breaker (zero merge
+/// buffer allocation, exact stability). Pure string 1-key and 2-key
+/// columns use inline [`StrKey`] tuples with no enum tags or indirection.
+fn sorted_positions(
+    rows: &[crate::row::Row],
+    count: usize,
+    row_index_of: impl Fn(usize) -> usize,
+    keys: &[SortKey],
+) -> Vec<usize> {
+    if count <= 1 {
+        return (0..count).collect();
+    }
+
+    if keys.len() == 1 {
+        let key = keys[0];
+        let mut str_keys: Vec<(StrKey<'_>, usize)> = Vec::with_capacity(count);
+        for pos in 0..count {
+            let row = &rows[row_index_of(pos)];
+            if let Some(txt) = row_str(row, key.column) {
+                str_keys.push((StrKey::new(txt), pos));
+            } else {
+                let mut mixed: Vec<(ExtractedKey<'_>, usize)> = Vec::with_capacity(count);
+                for (sk, p) in str_keys {
+                    mixed.push((ExtractedKey::String(sk.txt), p));
+                }
+                mixed.push((ExtractedKey::from_row(row, key.column), pos));
+                for rest_pos in (pos + 1)..count {
+                    let r = &rows[row_index_of(rest_pos)];
+                    mixed.push((ExtractedKey::from_row(r, key.column), rest_pos));
+                }
+                mixed.sort_unstable_by(|a, b| {
+                    cmp_ext_dir(&a.0, &b.0, key.direction).then_with(|| a.1.cmp(&b.1))
+                });
+                return mixed.into_iter().map(|(_, p)| p).collect();
+            }
+        }
+        str_keys.sort_unstable_by(|a, b| {
+            cmp_str_dir(&a.0, &b.0, key.direction).then_with(|| a.1.cmp(&b.1))
+        });
+        return str_keys.into_iter().map(|(_, p)| p).collect();
+    }
+
+    if keys.len() == 2 {
+        let k0 = keys[0];
+        let k1 = keys[1];
+        let mut str_keys: Vec<(StrKey<'_>, StrKey<'_>, usize)> = Vec::with_capacity(count);
+        for pos in 0..count {
+            let row = &rows[row_index_of(pos)];
+            if let (Some(t0), Some(t1)) = (row_str(row, k0.column), row_str(row, k1.column)) {
+                str_keys.push((StrKey::new(t0), StrKey::new(t1), pos));
+            } else {
+                let mut flat_keys: Vec<ExtractedKey<'_>> = Vec::with_capacity(count * 2);
+                for (s0, s1, _) in str_keys {
+                    flat_keys.push(ExtractedKey::String(s0.txt));
+                    flat_keys.push(ExtractedKey::String(s1.txt));
+                }
+                flat_keys.push(ExtractedKey::from_row(row, k0.column));
+                flat_keys.push(ExtractedKey::from_row(row, k1.column));
+                for rest_pos in (pos + 1)..count {
+                    let r = &rows[row_index_of(rest_pos)];
+                    flat_keys.push(ExtractedKey::from_row(r, k0.column));
+                    flat_keys.push(ExtractedKey::from_row(r, k1.column));
+                }
+                return sort_flat_keys(&flat_keys, count, keys);
+            }
+        }
+        str_keys.sort_unstable_by(|a, b| {
+            cmp_str_dir(&a.0, &b.0, k0.direction)
+                .then_with(|| cmp_str_dir(&a.1, &b.1, k1.direction))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        return str_keys.into_iter().map(|(_, _, p)| p).collect();
+    }
+
+    let num_keys = keys.len();
+    let mut flat_keys: Vec<ExtractedKey<'_>> = Vec::with_capacity(count * num_keys);
+    for pos in 0..count {
+        let row = &rows[row_index_of(pos)];
+        for key in keys {
+            flat_keys.push(ExtractedKey::from_row(row, key.column));
+        }
+    }
+    sort_flat_keys(&flat_keys, count, keys)
+}
+
+fn sort_flat_keys(flat_keys: &[ExtractedKey<'_>], count: usize, keys: &[SortKey]) -> Vec<usize> {
+    let num_keys = keys.len();
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let ka = &flat_keys[a * num_keys..(a + 1) * num_keys];
+        let kb = &flat_keys[b * num_keys..(b + 1) * num_keys];
+        for (k_idx, key) in keys.iter().enumerate() {
+            let ord = cmp_ext_dir(&ka[k_idx], &kb[k_idx], key.direction);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        a.cmp(&b)
+    });
+    order
 }
 
 fn validate_sort_keys(grid: &Grid, keys: &[SortKey]) -> Result<(), RefineError> {
@@ -176,15 +398,13 @@ fn with_rows_preserving_mode(grid: &Grid, rows: Vec<crate::row::Row>) -> Result<
 
 fn sorted_records(grid: &Grid, keys: &[SortKey]) -> Result<Vec<Record>, RefineError> {
     validate_sort_keys(grid, keys)?;
-    let mut records = grid.records();
-    records.sort_by(|a, b| {
-        compare_rows(
-            &grid.rows()[a.from_row_index],
-            &grid.rows()[b.from_row_index],
-            keys,
-        )
-    });
-    Ok(records)
+    let records = grid.records();
+    if records.len() <= 1 {
+        return Ok(records);
+    }
+    let rows = grid.rows();
+    let order = sorted_positions(rows, records.len(), |i| records[i].from_row_index, keys);
+    Ok(order.into_iter().map(|i| records[i]).collect())
 }
 
 /// Returns a new [`Grid`] with rows sorted independently by the given keys.
@@ -198,10 +418,10 @@ fn sorted_records(grid: &Grid, keys: &[SortKey]) -> Result<Vec<Record>, RefineEr
 /// Returns an error if any sort key references a column index that
 /// doesn't exist, or if `keys` is empty.
 pub fn sort_rows(grid: &Grid, keys: &[SortKey]) -> Result<Grid, RefineError> {
-    validate_sort_keys(grid, keys)?;
-    let mut rows: Vec<crate::row::Row> = grid.rows().to_vec();
-    rows.sort_by(|a, b| compare_rows(a, b, keys));
-    with_rows_preserving_mode(grid, rows)
+    let indices = sorted_row_indices(grid, keys)?;
+    let rows = grid.rows();
+    let sorted: Vec<crate::row::Row> = indices.into_iter().map(|i| rows[i].clone()).collect();
+    with_rows_preserving_mode(grid, sorted)
 }
 
 /// Returns a new [`Grid`] sorted according to its mode.
@@ -232,10 +452,11 @@ pub fn sort_grid(grid: &Grid, keys: &[SortKey]) -> Result<Grid, RefineError> {
 /// [`sorted_grid_row_indices`].
 pub fn sorted_row_indices(grid: &Grid, keys: &[SortKey]) -> Result<Vec<usize>, RefineError> {
     validate_sort_keys(grid, keys)?;
-    let mut indexed: Vec<(usize, &crate::row::Row)> =
-        grid.rows().iter().enumerate().collect();
-    indexed.sort_by(|(_, a), (_, b)| compare_rows(a, b, keys));
-    Ok(indexed.into_iter().map(|(i, _)| i).collect())
+    let rows = grid.rows();
+    if rows.len() <= 1 {
+        return Ok((0..rows.len()).collect());
+    }
+    Ok(sorted_positions(rows, rows.len(), |i| i, keys))
 }
 
 /// Returns original row indices in mode-aware sorted order.
@@ -304,8 +525,9 @@ mod tests {
         );
     }
 
+    // compare negative zero equals positive zero
     #[test]
-    fn compare_negative_zero_equals_positive_zero() {
+    fn compare_negative_zero_equals_positive() {
         assert_eq!(
             compare_cell_values(&CellValue::number(-0.0), &CellValue::number(0.0)),
             Ordering::Equal
@@ -572,8 +794,9 @@ mod tests {
         assert_eq!(values[4], CellValue::string("world"));
     }
 
+    // sort grid records moves whole records and preserves mode
     #[test]
-    fn sort_grid_records_moves_whole_records_and_preserves_mode() {
+    fn sort_grid_recs_moves_whole_recs_keep() {
         let grid = make_records(vec![
             ("B", "head-b"),
             ("", "continuation-b"),
@@ -626,8 +849,9 @@ mod tests {
         assert_eq!(sort_rows(&grid, &keys).unwrap().mode(), GridMode::Records);
     }
 
+    // sort grid records is stable and supports multiple keys
     #[test]
-    fn sort_grid_records_is_stable_and_supports_multiple_keys() {
+    fn sort_grid_recs_stable_supp_multi_keys() {
         let grid = make_records(vec![
             ("X", "2"),
             ("", "continuation-x2"),
@@ -681,6 +905,111 @@ mod tests {
         assert_eq!(
             SortDirection::Descending.reversed(),
             SortDirection::Ascending
+        );
+    }
+
+    // StrKey prefix comparison matches str::cmp across boundary cases
+    #[test]
+    fn str_key_cmp_matches_str_cmp() {
+        let samples = [
+            "",
+            "\0",
+            "\0\0",
+            "a",
+            "a\0",
+            "a\0x",
+            "a\0\0\0\0\0\0\0",
+            "a\0\0\0\0\0\0\0\0",
+            "a\0\0\0\0\0\0\0x",
+            "ab",
+            "abcdefgh",
+            "abcdefghi",
+            "abcdefghj",
+            "alice",
+            "bob",
+            "café",
+            "straße",
+            "東京",
+        ];
+        for a in samples {
+            for b in samples {
+                let ka = StrKey::new(a);
+                let kb = StrKey::new(b);
+                assert_eq!(ka.cmp_fast(&kb), a.cmp(b), "mismatch for {a:?} vs {b:?}");
+            }
+        }
+    }
+
+    // Pure string and mixed 1/2/3-key sorts stay stable in both directions
+    #[test]
+    fn sort_str_multi_key_stability() {
+        let str_grid = make_grid(vec![
+            vec![
+                CellValue::string("abcdefgh2"),
+                CellValue::string("b"),
+                CellValue::string("r0"),
+            ],
+            vec![
+                CellValue::string("abcdefgh1"),
+                CellValue::string("b"),
+                CellValue::string("r1"),
+            ],
+            vec![
+                CellValue::string("abcdefgh1"),
+                CellValue::string("a"),
+                CellValue::string("r2"),
+            ],
+            vec![
+                CellValue::string("abcdefgh1"),
+                CellValue::string("a"),
+                CellValue::string("r3"),
+            ],
+            vec![
+                CellValue::string("alpha"),
+                CellValue::string("z"),
+                CellValue::string("r4"),
+            ],
+        ]);
+        assert_eq!(
+            sorted_row_indices(&str_grid, &[SortKey::asc(0)]).unwrap(),
+            vec![1, 2, 3, 0, 4]
+        );
+        assert_eq!(
+            sorted_row_indices(&str_grid, &[SortKey::desc(0)]).unwrap(),
+            vec![4, 0, 1, 2, 3]
+        );
+        assert_eq!(
+            sorted_row_indices(&str_grid, &[SortKey::asc(0), SortKey::asc(1)]).unwrap(),
+            vec![2, 3, 1, 0, 4]
+        );
+        assert_eq!(
+            sorted_row_indices(&str_grid, &[SortKey::asc(0), SortKey::desc(1)]).unwrap(),
+            vec![1, 2, 3, 0, 4]
+        );
+        assert_eq!(
+            sorted_row_indices(
+                &str_grid,
+                &[SortKey::asc(0), SortKey::asc(1), SortKey::desc(2)]
+            )
+            .unwrap(),
+            vec![3, 2, 1, 0, 4]
+        );
+
+        // Mixed fallback after initial string prefix preserves stability.
+        let mixed = make_grid(vec![
+            vec![CellValue::string("b"), CellValue::string("x")],
+            vec![CellValue::string("a"), CellValue::string("y")],
+            vec![CellValue::string("a"), CellValue::number(1.0)],
+            vec![CellValue::Null, CellValue::string("y")],
+            vec![CellValue::string("a"), CellValue::number(1.0)],
+        ]);
+        assert_eq!(
+            sorted_row_indices(&mixed, &[SortKey::asc(0)]).unwrap(),
+            vec![1, 2, 4, 0, 3]
+        );
+        assert_eq!(
+            sorted_row_indices(&mixed, &[SortKey::asc(0), SortKey::asc(1)]).unwrap(),
+            vec![2, 4, 1, 0, 3]
         );
     }
 }

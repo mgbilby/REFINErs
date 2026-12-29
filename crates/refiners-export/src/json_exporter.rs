@@ -23,6 +23,7 @@
 //! favor of this cell-level rule, which keeps recon-free cells
 //! byte-identical even in mixed grids.
 
+use std::fmt::Write as _;
 use std::io;
 
 use refiners_core::{Cell, CellValue, Grid};
@@ -72,6 +73,83 @@ pub fn cell_to_json(cell: &Cell) -> serde_json::Value {
     }
 }
 
+/// Appends a JSON-escaped double-quoted string directly to `out` in a
+/// single pass (matching `serde_json`'s escaping for quotes, backslashes,
+/// and ASCII control characters `0x00..=0x1f`).
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escaped: Option<&str> = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            c if c < 0x20 => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                let _ = write!(out, "\\u{c:04x}");
+                start = i + 1;
+                None
+            }
+            _ => None,
+        };
+        if let Some(esc) = escaped {
+            if start < i {
+                out.push_str(&s[start..i]);
+            }
+            out.push_str(esc);
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
+}
+
+/// Appends a cell value formatted identically to
+/// `serde_json::to_string_pretty` at 4-space inner indentation without
+/// building an intermediate `serde_json::Value` DOM.
+fn push_json_value(out: &mut String, value: &CellValue, num_buf: &mut String) {
+    match value {
+        CellValue::Null => out.push_str("null"),
+        CellValue::String(s) | CellValue::Date(s) => push_json_str(out, s),
+        CellValue::Number(n) => {
+            if let Some(num) = serde_json::Number::from_f64(*n) {
+                num_buf.clear();
+                let _ = write!(num_buf, "{num}");
+                out.push_str(num_buf);
+            } else {
+                out.push_str("null");
+            }
+        }
+        CellValue::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        CellValue::Error(msg) => {
+            out.push_str("{\n      \"error\": ");
+            push_json_str(out, msg);
+            out.push_str("\n    }");
+        }
+    }
+}
+
+/// Appends a string indented by `prefix` after every embedded newline
+/// (used only for rare reconciled cells carrying `Recon` payloads).
+fn push_indented(out: &mut String, formatted: &str, prefix: &str) {
+    for (line_idx, line) in formatted.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+            out.push_str(prefix);
+        }
+        out.push_str(line);
+    }
+}
+
 /// Streams the grid (or the given row subset) as pretty-printed JSON
 /// directly to `out`, avoiding a full in-memory DOM allocation.
 pub fn export_json_to_writer(
@@ -87,14 +165,56 @@ pub fn export_json_to_writer(
         return Ok(());
     }
 
+    // Pre-escape `"<col>": ` prefixes once across all rows.
+    let key_prefixes: Vec<String> = names
+        .iter()
+        .map(|name| {
+            let mut prefix = String::with_capacity(name.len() + 8);
+            prefix.push_str("    ");
+            push_json_str(&mut prefix, name);
+            prefix.push_str(": ");
+            prefix
+        })
+        .collect();
+
+    let mut row_buf = String::with_capacity(
+        names
+            .len()
+            .saturating_mul(32)
+            .saturating_add(32),
+    );
+    let mut num_buf = String::with_capacity(32);
+
     out.write_all(b"[\n")?;
     for (row_idx, row) in selected.iter().enumerate() {
         if row_idx > 0 {
             out.write_all(b",\n")?;
         }
-        let mut obj = serde_json::Map::new();
-        for (name, cell) in names.iter().zip(row.cells()) {
-            let _ = obj.insert(name.clone(), cell_to_json(cell));
+        row_buf.clear();
+        let has_fields = !names.is_empty() || row.flagged() || row.starred();
+        if !has_fields {
+            row_buf.push_str("  {}");
+            out.write_all(row_buf.as_bytes())?;
+            continue;
+        }
+        row_buf.push_str("  {\n");
+        let mut field_count = 0usize;
+        for (key_prefix, cell) in key_prefixes.iter().zip(row.cells()) {
+            if field_count > 0 {
+                row_buf.push_str(",\n");
+            }
+            row_buf.push_str(key_prefix);
+            match cell.recon() {
+                None => push_json_value(&mut row_buf, cell.value(), &mut num_buf),
+                Some(recon) => {
+                    let mut obj = serde_json::Map::new();
+                    let _ = obj.insert("v".to_string(), value_to_json(cell.value()));
+                    let _ = obj.insert("r".to_string(), recon.to_json());
+                    let formatted = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
+                    push_indented(&mut row_buf, &formatted, "    ");
+                }
+            }
+            field_count += 1;
         }
         // Row flag/star state (#row-flagged serialization): emitted as
         // extra row-object keys ONLY when true, so unflagged archives
@@ -103,19 +223,20 @@ pub fn export_json_to_writer(
         // "flagged"/"starred" does not round-trip in this shape
         // (documented; parse side reserves them, core parser follow-up).
         if row.flagged() {
-            let _ = obj.insert("flagged".to_string(), serde_json::Value::Bool(true));
+            if field_count > 0 {
+                row_buf.push_str(",\n");
+            }
+            row_buf.push_str("    \"flagged\": true");
+            field_count += 1;
         }
         if row.starred() {
-            let _ = obj.insert("starred".to_string(), serde_json::Value::Bool(true));
-        }
-        let formatted = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
-        for (line_idx, line) in formatted.split('\n').enumerate() {
-            if line_idx > 0 {
-                out.write_all(b"\n")?;
+            if field_count > 0 {
+                row_buf.push_str(",\n");
             }
-            out.write_all(b"  ")?;
-            out.write_all(line.as_bytes())?;
+            row_buf.push_str("    \"starred\": true");
         }
+        row_buf.push_str("\n  }");
+        out.write_all(row_buf.as_bytes())?;
     }
     out.write_all(b"\n]")?;
     Ok(())
@@ -156,8 +277,9 @@ mod tests {
         );
     }
 
+    // dates are iso strings and errors are objects
     #[test]
-    fn dates_are_iso_strings_and_errors_are_objects() {
+    fn dates_are_iso_txts_and_errs_are_objects() {
         let g = grid(
             &["d", "e"],
             vec![vec![
@@ -287,8 +409,9 @@ mod tests {
         );
     }
 
+    // cell to json helper matches export output
     #[test]
-    fn cell_to_json_helper_matches_export_output() {
+    fn cell_to_json_helper_match_expt_output() {
         // The pub cell-level helper agrees with what export_json emits.
         let g = recon_grid();
         let cell = g.row(0).unwrap().get(0).unwrap();

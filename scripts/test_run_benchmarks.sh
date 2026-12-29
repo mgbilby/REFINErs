@@ -66,15 +66,15 @@ echo "stub cargo: criterion benches ran (fresh stub line)"
 STUB
 chmod +x "$SANDBOX/bin/cargo"
 
-cat > "$SANDBOX/scripts/openrefine_driver.sh" <<'STUB'
+cat > "$SANDBOX/scripts/bench_or.sh" <<'STUB'
 #!/usr/bin/env bash
 if [ "${DRIVER_FAIL:-0}" = "1" ]; then
     echo "stub driver: simulated failure" >&2
     exit 1
 fi
-echo "RESULT|customers_10k|create_project|1.5"
+echo "RESULT|customers_10k|create_project|1500.0 ms"
 STUB
-chmod +x "$SANDBOX/scripts/openrefine_driver.sh"
+chmod +x "$SANDBOX/scripts/bench_or.sh"
 
 # stub-interception guard: real cargo must never be reachable
 RESOLVED="$(PATH="$SANDBOX/bin:$PATH" command -v cargo)"
@@ -111,7 +111,7 @@ grep -qF "criterion benches ran in this run" "$RESULTS_MD" \
 grep -qF "driver ran in this run" "$RESULTS_MD" \
     || fail "s1: driver ran marker missing"
 grep -qF "customers_10k" "$RESULTS_MD" || fail "s1: stub dataset row missing"
-grep -qF "1.5" "$RESULTS_MD" || fail "s1: stub RESULT value missing"
+grep -qF "1500.0 ms" "$RESULTS_MD" || fail "s1: stub RESULT value missing"
 pass "s1 both sides run (stubs), exit 0, results.md complete"
 
 # --- scenario 2: --skip-refiners with a stale criterion log ------------------
@@ -133,7 +133,7 @@ pass "s2 --skip-refiners: skipped marker present, stale log unused, exit 0"
 # --- scenario 3: --skip-openrefine with stale RESULT lines -------------------
 clean_results
 mkdir -p "$SANDBOX/scripts/results"
-echo "RESULT|customers_10k|create_project|999.0" \
+echo "RESULT|customers_10k|create_project|999000.0 ms" \
     > "$SANDBOX/scripts/results/openrefine_results.txt"
 EXTRA_ENV=(); ARGS=(--skip-openrefine)
 run_script
@@ -142,7 +142,7 @@ grep -qF 'OpenRefine side: **skipped**' "$RESULTS_MD" \
     || fail "s3: OpenRefine skipped marker missing"
 grep -qF "criterion benches ran in this run" "$RESULTS_MD" \
     || fail "s3: REFINErs side should still have run"
-if grep -qF "999.0" "$RESULTS_MD"; then
+if grep -qF "999000.0 ms" "$RESULTS_MD"; then
     fail "s3: stale RESULT seconds value was reused in results.md"
 fi
 grep -qF "OpenRefine driver was skipped in this run (--skip-openrefine)" "$RESULTS_MD" \

@@ -1,6 +1,8 @@
 pub mod demo;
 pub mod duckdb;
 pub mod memory;
+pub mod replace_view;
+pub mod srv_client;
 pub mod state;
 pub mod terminal;
 

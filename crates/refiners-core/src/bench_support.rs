@@ -427,8 +427,9 @@ mod tests {
         assert_ne!(bench_grid(5, 3), bench_grid(6, 3));
     }
 
+    // bench grid has the documented shape and values
     #[test]
-    fn bench_grid_has_the_documented_shape_and_values() {
+    fn bench_grid_has_documented_shape_vals() {
         let g = bench_grid(3, 2);
         assert_eq!(g.len(), 3);
         assert_eq!(
@@ -466,8 +467,9 @@ mod tests {
         assert_eq!(bench_grid(0, 2).len(), 0);
     }
 
+    // bench recon grid is deterministic and carries recon
     #[test]
-    fn bench_recon_grid_is_deterministic_and_carries_recon() {
+    fn bench_recon_grid_deterministic_carries() {
         assert_eq!(bench_recon_grid(6), bench_recon_grid(6));
         let g = bench_recon_grid(6);
         assert_eq!(g.len(), 6);
@@ -495,8 +497,9 @@ mod tests {
         assert_eq!(bench_history(10).len(), 10);
     }
 
+    // bench history ops reconstruct and undo cleanly
     #[test]
-    fn bench_history_ops_reconstruct_and_undo_cleanly() {
+    fn bench_hist_ops_reconstruct_undo_cleanly() {
         let h = bench_history(10);
         let original = bench_grid(BENCH_HISTORY_ROWS, BENCH_HISTORY_COLS);
         // Reconstruct the post-state grid by re-applying the ops.
@@ -524,8 +527,9 @@ mod tests {
         );
     }
 
+    // bench grid with recon is deterministic and spreads matches
     #[test]
-    fn bench_grid_with_recon_is_deterministic_and_spreads_matches() {
+    fn bench_grid_recon_deterministic_spreads() {
         assert_eq!(
             bench_grid_with_recon(10, 0.5),
             bench_grid_with_recon(10, 0.5)
@@ -562,8 +566,9 @@ mod tests {
         assert_eq!(bench_grid_with_recon(0, 0.5).len(), 0);
     }
 
+    // bench history mixed is deterministic and varied
     #[test]
-    fn bench_history_mixed_is_deterministic_and_varied() {
+    fn bench_hist_mixed_deterministic_varied() {
         assert_eq!(bench_history_mixed(16), bench_history_mixed(16));
         assert_ne!(bench_history_mixed(16), bench_history_mixed(17));
         assert_eq!(bench_history_mixed(0).len(), 0);
@@ -577,8 +582,9 @@ mod tests {
         assert_eq!(kinds.len(), 8);
     }
 
+    // bench history mixed reconstructs and undoes cleanly
     #[test]
-    fn bench_history_mixed_reconstructs_and_undoes_cleanly() {
+    fn bench_hist_mixed_reconstructs_undoes() {
         let h = bench_history_mixed(24);
         let original = bench_grid(BENCH_HISTORY_ROWS, BENCH_HISTORY_COLS);
         // Reconstruct the post-state grid by re-applying the ops.
@@ -601,8 +607,9 @@ mod tests {
         assert_eq!(g, expected);
     }
 
+    // bench large grid is deterministic with the documented shape
     #[test]
-    fn bench_large_grid_is_deterministic_with_the_documented_shape() {
+    fn bench_large_grid_deterministic() {
         assert_eq!(bench_large_grid(5, 3), bench_large_grid(5, 3));
         assert_ne!(bench_large_grid(5, 3), bench_large_grid(5, 4));
         let g = bench_large_grid(3, 2);

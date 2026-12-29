@@ -14,11 +14,11 @@
 //! `-` or `@` as a *formula* when a CSV file is opened, so an exported
 //! grid can become a code-execution vector (CSV injection). By default
 //! ([`CsvExportOptions::sanitize_formulas`]) textual values — column
-//! headers, string cells and error messages — whose first
-//! non-whitespace, non-control character is one of those four
-//! characters are prefixed with a single quote (the spreadsheet
-//! "treat as text" marker, which spreadsheets do not display) and
-//! force-quoted. Genuine numeric cells are never altered, so negative
+//! headers, string cells and error messages — that start with `\t` or
+//! `\r`, or whose first non-whitespace, non-control character is one of
+//! those four characters, are prefixed with a single quote (the
+//! spreadsheet "treat as text" marker, which spreadsheets do not
+//! display) and force-quoted. Genuine numeric cells are never altered, so negative
 //! numbers still export as bare numbers. Callers whose consumer is not
 //! a spreadsheet can opt out with `sanitize_formulas: false` to get
 //! the exact original bytes.
@@ -35,10 +35,11 @@
 //! has. With `columns: None` and `date_format: None` it produces
 //! byte-identical output to [`export_csv`] with the same base options.
 
+use std::fmt::Write as _;
+
 use refiners_core::{CellValue, Grid, RefineError};
 
 use crate::error::ExportError;
-use crate::selected_rows;
 
 /// Options for [`export_csv`].
 #[derive(Clone, Debug)]
@@ -131,101 +132,261 @@ impl<'a> Default for CustomTabularExportOptions<'a> {
 }
 
 /// Returns true when spreadsheet applications would interpret `text` as
-/// a formula: the first character that is neither whitespace nor a
+/// a formula or control-prefixed cell: the value starts with `\t` or
+/// `\r`, or the first character that is neither whitespace nor a
 /// control character is one of `=`, `+`, `-`, `@`. Leading whitespace
-/// and control characters (including tab and carriage return) are
-/// skipped, because spreadsheets trim them before evaluating.
+/// and control characters are skipped before checking those four
+/// characters, because spreadsheets trim them before evaluating.
+#[cold]
+fn is_formula_like_slow(text: &str, bytes: &[u8]) -> bool {
+    for (i, &b) in bytes.iter().enumerate() {
+        // Printable non-whitespace ASCII bytes are neither whitespace nor control.
+        if (0x21..=0x7E).contains(&b) {
+            return matches!(b, b'=' | b'+' | b'-' | b'@');
+        }
+        if b >= 0x80 {
+            return text[i..]
+                .chars()
+                .find(|c| !c.is_whitespace() && !c.is_control())
+                .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'));
+        }
+        // Bytes in 0x00..=0x20 and 0x7F are all ASCII whitespace or control chars.
+    }
+    false
+}
+
+#[inline]
 fn is_formula_like(text: &str) -> bool {
-    text.chars()
-        .find(|c| !c.is_whitespace() && !c.is_control())
-        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'))
+    let bytes = text.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if (0x21..=0x7E).contains(&first) {
+        return matches!(first, b'=' | b'+' | b'-' | b'@');
+    }
+    if matches!(first, b'\t' | b'\r') {
+        return true;
+    }
+    is_formula_like_slow(text, bytes)
 }
 
-/// Renders a textual value (header, string cell, error message) as a
-/// CSV field. Returns the field text and whether the field must be
-/// force-quoted: formula-like values get a single-quote prefix (the
-/// spreadsheet "treat as text" marker) and forced quoting.
-///
-/// `pub(crate)` so the facet exporter reuses the same formula
-/// neutralization for text facet values instead of hand-rolling its
-/// own.
-pub(crate) fn textual_field(text: &str, sanitize: bool) -> (String, bool) {
-    if sanitize && is_formula_like(text) {
-        (format!("'{text}"), true)
+const DIGIT_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+const REPEAT_01: u64 = 0x0101_0101_0101_0101;
+const REPEAT_80: u64 = 0x8080_8080_8080_8080;
+
+#[inline]
+fn has_zero_byte(x: u64) -> u64 {
+    x.wrapping_sub(REPEAT_01) & !x & REPEAT_80
+}
+
+/// Returns the byte offset of the first byte matching `delimiter`, `"`, `\r`, or `\n`
+/// for an ASCII `delimiter`, scanning 8 bytes at a time with safe SWAR for strings
+/// of 8+ bytes and skipping splat setup for short strings.
+#[inline]
+fn first_special_byte_ascii(bytes: &[u8], delimiter: u8) -> Option<usize> {
+    if bytes.len() < 8 {
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == delimiter || b == b'"' || b == b'\r' || b == b'\n' {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    let splat_d = REPEAT_01 * u64::from(delimiter);
+    let splat_q = REPEAT_01 * u64::from(b'"');
+    let splat_r = REPEAT_01 * u64::from(b'\r');
+    let splat_n = REPEAT_01 * u64::from(b'\n');
+    let mut offset = 0usize;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_le_bytes(chunk);
+        let mask = has_zero_byte(w ^ splat_d)
+            | has_zero_byte(w ^ splat_q)
+            | has_zero_byte(w ^ splat_r)
+            | has_zero_byte(w ^ splat_n);
+        if mask != 0 {
+            return Some(offset + ((mask.trailing_zeros() as usize) >> 3));
+        }
+        offset += 8;
+    }
+    for (i, &b) in remainder.iter().enumerate() {
+        if b == delimiter || b == b'"' || b == b'\r' || b == b'\n' {
+            return Some(offset + i);
+        }
+    }
+    None
+}
+
+/// Returns the byte offset of the first `"` byte using safe 8-byte SWAR.
+#[inline]
+fn first_quote_byte(bytes: &[u8]) -> Option<usize> {
+    let splat_q = REPEAT_01 * u64::from(b'"');
+    let mut offset = 0usize;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_le_bytes(chunk);
+        let mask = has_zero_byte(w ^ splat_q);
+        if mask != 0 {
+            return Some(offset + ((mask.trailing_zeros() as usize) >> 3));
+        }
+        offset += 8;
+    }
+    for (i, &b) in remainder.iter().enumerate() {
+        if b == b'"' {
+            return Some(offset + i);
+        }
+    }
+    None
+}
+
+/// Returns the byte offset of the first byte requiring RFC-4180 quoting for
+/// `delimiter`, or `None` when `text` can be written verbatim.
+#[inline]
+fn first_special_byte(text: &str, delimiter: u8) -> Option<usize> {
+    if delimiter.is_ascii() {
+        first_special_byte_ascii(text.as_bytes(), delimiter)
     } else {
-        (text.to_string(), false)
+        text.find([delimiter as char, '"', '\r', '\n'])
     }
 }
 
-/// Renders one cell as a CSV field. Only textual values (strings,
-/// error messages and custom-formatted dates) are formula-neutralized;
-/// nulls, numbers, booleans and unformatted dates render exactly as
-/// their `Display` implementation, so genuine numeric negatives keep
-/// their minus sign.
-fn cell_field(
-    value: &CellValue,
-    sanitize: bool,
-    date_segments: Option<&[DateSegment]>,
-) -> Result<(String, bool), ExportError> {
-    match value {
-        CellValue::String(s) => Ok(textual_field(s, sanitize)),
-        CellValue::Error(msg) => Ok(textual_field(msg, sanitize)),
-        CellValue::Date(iso) => match date_segments {
-            // No custom format: keep the exact ISO-8601 output.
-            None => Ok((iso.to_string(), false)),
-            Some(segments) => {
-                let parts = parse_iso_parts(iso)?;
-                // A formatted date is textual output, so formula
-                // neutralization applies to it like to any string.
-                Ok(textual_field(&format_date_parts(&parts, segments), sanitize))
-            }
-        },
-        other => Ok((other.to_string(), false)),
+/// Appends `bytes` to `out`, doubling every `"` byte using slice copies.
+#[inline]
+fn write_quoted_escaped(out: &mut Vec<u8>, mut rest: &[u8]) {
+    while let Some(pos) = first_quote_byte(rest) {
+        out.extend_from_slice(&rest[..=pos]);
+        out.push(b'"');
+        rest = &rest[pos + 1..];
     }
+    out.extend_from_slice(rest);
 }
 
-/// Writes one record to `out`.
-///
-/// Hand-rolled rather than using the `csv` crate's `Writer` for one
-/// specific reason: the crate applies a single `QuoteStyle` to the
-/// whole writer, while formula neutralization must force quoting on
-/// *individual* fields. The rules implemented here mirror the `csv`
-/// crate defaults exactly (verified against csv 1.4 / csv-core 0.1.13
-/// sources): a field is quoted when it contains the delimiter, a double
-/// quote, `\r` or `\n`, when it is the single empty field of a record,
-/// or when `force_quote[i]` is set; inner double quotes are doubled;
-/// fields are joined with the delimiter and the record is terminated
-/// with `\n`.
-///
-/// `pub(crate)` so the facet exporter writes its records with the exact
-/// same quoting rules.
-pub(crate) fn write_record(out: &mut String, fields: &[String], force_quote: &[bool], delimiter: u8) {
-    let delimiter = delimiter as char;
-    let single_empty_field = fields.len() == 1 && fields[0].is_empty();
-    for (i, field) in fields.iter().enumerate() {
-        if i > 0 {
-            out.push(delimiter);
+/// Writes one field directly into `out` without allocating an intermediate
+/// `String`. When `prefix_quote` is true, a leading `'` is emitted inside
+/// double quotes for spreadsheet formula neutralization. When minimal quoting
+/// is active, a single scan finds the first special byte and copies the clean
+/// prefix verbatim without rescanning it for quotes.
+#[inline]
+fn write_field_direct(
+    out: &mut Vec<u8>,
+    text: &str,
+    prefix_quote: bool,
+    force_quote: bool,
+    delimiter: u8,
+) {
+    let bytes = text.as_bytes();
+    if force_quote || prefix_quote {
+        out.push(b'"');
+        if prefix_quote {
+            out.push(b'\'');
         }
-        let quoted = force_quote[i]
-            || single_empty_field
-            || field.contains(delimiter)
-            || field.contains('"')
-            || field.contains('\r')
-            || field.contains('\n');
-        if quoted {
-            out.push('"');
-            for c in field.chars() {
-                if c == '"' {
-                    out.push('"');
+        write_quoted_escaped(out, bytes);
+        out.push(b'"');
+    } else if let Some(hit) = first_special_byte(text, delimiter) {
+        out.push(b'"');
+        out.extend_from_slice(&bytes[..hit]);
+        write_quoted_escaped(out, &bytes[hit..]);
+        out.push(b'"');
+    } else {
+        out.extend_from_slice(bytes);
+    }
+}
+
+#[inline]
+fn fmt_u64_into(mut n: u64, buf: &mut [u8; 20]) -> usize {
+    let mut pos = buf.len();
+    while n >= 100 {
+        let rem = (n % 100) as usize * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[rem];
+        buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+    }
+    if n >= 10 {
+        let rem = (n as usize) * 2;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[rem];
+        buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (n as u8);
+    }
+    pos
+}
+
+/// Formats `n` identically to Rust's `f64::Display` using a stack buffer for
+/// exact integers and exact 2-decimal floats, falling back to `num_buf` for
+/// everything else.
+#[inline]
+fn push_csv_f64(out: &mut Vec<u8>, n: f64, num_buf: &mut String) {
+    if n.is_finite() {
+        if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 {
+            let mut buf = [0u8; 20];
+            if n.is_sign_negative() {
+                out.push(b'-');
+                let pos = fmt_u64_into((-n) as u64, &mut buf);
+                out.extend_from_slice(&buf[pos..]);
+            } else {
+                let pos = fmt_u64_into(n as u64, &mut buf);
+                out.extend_from_slice(&buf[pos..]);
+            }
+            return;
+        }
+        if n.abs() <= 10_000_000_000.0 {
+            let scaled = (n * 100.0).round();
+            if (scaled / 100.0).to_bits() == n.to_bits() {
+                let neg = n.is_sign_negative();
+                let abs_scaled = (if neg { -scaled } else { scaled }) as u64;
+                let int_part = abs_scaled / 100;
+                let frac_part = (abs_scaled % 100) as usize;
+                let mut stack = [0u8; 32];
+                let mut end = stack.len();
+                let pair = &DIGIT_PAIRS[frac_part * 2..frac_part * 2 + 2];
+                if pair[1] == b'0' {
+                    end -= 1;
+                    stack[end] = pair[0];
+                } else {
+                    end -= 2;
+                    stack[end] = pair[0];
+                    stack[end + 1] = pair[1];
                 }
-                out.push(c);
+                end -= 1;
+                stack[end] = b'.';
+                let mut int_n = int_part;
+                while int_n >= 100 {
+                    let rem = (int_n % 100) as usize * 2;
+                    int_n /= 100;
+                    end -= 2;
+                    stack[end] = DIGIT_PAIRS[rem];
+                    stack[end + 1] = DIGIT_PAIRS[rem + 1];
+                }
+                if int_n >= 10 {
+                    let rem = (int_n as usize) * 2;
+                    end -= 2;
+                    stack[end] = DIGIT_PAIRS[rem];
+                    stack[end + 1] = DIGIT_PAIRS[rem + 1];
+                } else {
+                    end -= 1;
+                    stack[end] = b'0' + (int_n as u8);
+                }
+                if neg {
+                    end -= 1;
+                    stack[end] = b'-';
+                }
+                out.extend_from_slice(&stack[end..]);
+                return;
             }
-            out.push('"');
-        } else {
-            out.push_str(field);
         }
     }
-    out.push('\n');
+    num_buf.clear();
+    let _ = write!(num_buf, "{n}");
+    out.extend_from_slice(num_buf.as_bytes());
 }
 
 /// A compiled segment of a date-format pattern (see
@@ -395,57 +556,72 @@ fn parse_iso_parts(iso: &str) -> Result<DateParts, ExportError> {
 /// Appends `value` to `out`, zero-padded to two digits when the
 /// pattern letter was repeated (`count` >= 2) and unpadded otherwise
 /// (the Java `SimpleDateFormat` numeric padding rule).
-fn push_padded(out: &mut String, value: u32, count: usize) {
-    if count >= 2 {
-        out.push_str(&format!("{value:02}"));
+#[inline]
+fn push_padded(out: &mut Vec<u8>, value: u32, count: usize) {
+    if count >= 2 && value < 100 {
+        let idx = (value as usize) * 2;
+        out.extend_from_slice(&DIGIT_PAIRS[idx..idx + 2]);
     } else {
-        out.push_str(&value.to_string());
+        let mut buf = [0u8; 20];
+        let pos = fmt_u64_into(u64::from(value), &mut buf);
+        out.extend_from_slice(&buf[pos..]);
     }
 }
 
-/// Formats parsed date parts according to compiled pattern segments.
-fn format_date_parts(parts: &DateParts, segments: &[DateSegment]) -> String {
-    let mut out = String::new();
+/// Formats parsed date parts directly into `out` according to compiled pattern segments.
+fn format_date_parts_into(out: &mut Vec<u8>, parts: &DateParts, segments: &[DateSegment]) {
     for segment in segments {
         match segment {
-            DateSegment::Literal(text) => out.push_str(text),
+            DateSegment::Literal(text) => out.extend_from_slice(text.as_bytes()),
             DateSegment::Year(count) => {
                 if *count == 2 {
-                    out.push_str(&format!("{:02}", parts.year % 100));
+                    let y = (parts.year % 100) as usize * 2;
+                    out.extend_from_slice(&DIGIT_PAIRS[y..y + 2]);
+                } else if parts.year < 10_000 {
+                    let hi = (parts.year / 100) as usize * 2;
+                    let lo = (parts.year % 100) as usize * 2;
+                    out.extend_from_slice(&DIGIT_PAIRS[hi..hi + 2]);
+                    out.extend_from_slice(&DIGIT_PAIRS[lo..lo + 2]);
                 } else {
-                    out.push_str(&format!("{:04}", parts.year));
+                    let mut buf = [0u8; 20];
+                    let pos = fmt_u64_into(u64::from(parts.year), &mut buf);
+                    out.extend_from_slice(&buf[pos..]);
                 }
             }
-            DateSegment::Month(count) => push_padded(&mut out, parts.month, *count),
-            DateSegment::Day(count) => push_padded(&mut out, parts.day, *count),
-            DateSegment::Hour(count) => push_padded(&mut out, parts.hour, *count),
-            DateSegment::Minute(count) => push_padded(&mut out, parts.minute, *count),
-            DateSegment::Second(count) => push_padded(&mut out, parts.second, *count),
+            DateSegment::Month(count) => push_padded(out, parts.month, *count),
+            DateSegment::Day(count) => push_padded(out, parts.day, *count),
+            DateSegment::Hour(count) => push_padded(out, parts.hour, *count),
+            DateSegment::Minute(count) => push_padded(out, parts.minute, *count),
+            DateSegment::Second(count) => push_padded(out, parts.second, *count),
         }
     }
-    out
 }
 
-/// Resolves the optional column-index subset against the grid's column
-/// model. `None` selects every column in grid order; `Some(indices)`
-/// selects those columns in the given order; an index outside the
-/// column model is an error ([`RefineError::ColumnIndexOutOfBounds`]).
-fn resolve_columns(grid: &Grid, columns: Option<&[usize]>) -> Result<Vec<usize>, ExportError> {
-    let len = grid.column_model().len();
-    match columns {
-        None => Ok((0..len).collect()),
-        Some(indices) => {
-            for &index in indices {
-                if index >= len {
-                    return Err(ExportError::Core(RefineError::ColumnIndexOutOfBounds {
-                        index,
-                        len,
-                    }));
-                }
+/// Validates optional column indices against the grid's column model without
+/// allocating when `columns` is `None`.
+fn validate_columns(grid: &Grid, columns: Option<&[usize]>) -> Result<(), ExportError> {
+    if let Some(indices) = columns {
+        let len = grid.column_model().len();
+        for &index in indices {
+            if index >= len {
+                return Err(ExportError::Core(RefineError::ColumnIndexOutOfBounds {
+                    index,
+                    len,
+                }));
             }
-            Ok(indices.to_vec())
         }
     }
+    Ok(())
+}
+
+/// Validates optional row indices against the grid without allocating.
+fn validate_rows(grid: &Grid, rows: Option<&[usize]>) -> Result<(), ExportError> {
+    if let Some(indices) = rows {
+        for &index in indices {
+            let _ = grid.row(index)?;
+        }
+    }
+    Ok(())
 }
 
 struct TabularSelection<'a> {
@@ -454,8 +630,282 @@ struct TabularSelection<'a> {
     date_segments: Option<&'a [DateSegment]>,
 }
 
-/// The shared writer behind [`export_csv`], [`export_csv_to_writer`],
-/// [`export_custom_tabular`], and [`export_custom_tabular_to_writer`].
+const WRITER_FLUSH_BYTES: usize = 64 * 1024;
+const MAX_INITIAL_CSV_CAPACITY: usize = 64 * 1024 * 1024;
+const SAMPLE_ROW_COUNT: usize = 64;
+
+#[inline]
+fn estimate_cell_csv_bytes(value: &CellValue) -> usize {
+    match value {
+        CellValue::Null => 0,
+        CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => s.len(),
+        CellValue::Number(_) => 8,
+        CellValue::Boolean(b) => if *b { 4 } else { 5 },
+    }
+}
+
+fn estimate_csv_capacity(
+    grid: &Grid,
+    rows: Option<&[usize]>,
+    cols: Option<&[usize]>,
+    include_header: bool,
+) -> usize {
+    let grid_rows = grid.rows();
+    let row_count = rows.map_or(grid_rows.len(), <[usize]>::len);
+    let col_count = cols.map_or(grid.column_model().len(), <[usize]>::len);
+    let sample_n = row_count.min(SAMPLE_ROW_COUNT);
+    let est_row = if sample_n == 0 {
+        col_count.saturating_mul(12).saturating_add(1)
+    } else {
+        let mut total = 0usize;
+        for i in 0..sample_n {
+            let row = match rows {
+                None => &grid_rows[i],
+                Some(indices) => &grid_rows[indices[i]],
+            };
+            match cols {
+                None => {
+                    for cell in row.cells().iter().take(col_count) {
+                        total = total.saturating_add(estimate_cell_csv_bytes(cell.value()));
+                    }
+                }
+                Some(indices) => {
+                    for &c in indices {
+                        if let Some(cell) = row.get(c) {
+                            total = total.saturating_add(estimate_cell_csv_bytes(cell.value()));
+                        }
+                    }
+                }
+            }
+            total = total.saturating_add(col_count.saturating_add(1));
+        }
+        let avg = total / sample_n;
+        // Add 12.5% headroom for quoting/length variance to avoid reallocs.
+        avg.saturating_add(avg >> 3).max(col_count.saturating_add(1))
+    };
+    row_count
+        .saturating_add(usize::from(include_header))
+        .saturating_mul(est_row)
+        .min(crate::MAX_EXPORT_OUTPUT_BYTES)
+        .min(MAX_INITIAL_CSV_CAPACITY)
+}
+
+#[inline]
+fn encode_delim(delimiter: u8, buf: &mut [u8; 4]) -> &[u8] {
+    if delimiter.is_ascii() {
+        buf[0] = delimiter;
+        &buf[..1]
+    } else {
+        (delimiter as char).encode_utf8(buf).as_bytes()
+    }
+}
+
+#[inline]
+fn push_delim(out: &mut Vec<u8>, delimiter: u8, delim_bytes: &[u8]) {
+    if delim_bytes.len() == 1 {
+        out.push(delimiter);
+    } else {
+        out.extend_from_slice(delim_bytes);
+    }
+}
+
+fn write_header_row(
+    out: &mut Vec<u8>,
+    names: &[String],
+    cols: Option<&[usize]>,
+    delimiter: u8,
+    delim_bytes: &[u8],
+    sanitize: bool,
+    quote_all: bool,
+) {
+    let col_count = cols.map_or(names.len(), <[usize]>::len);
+    let single_col = col_count == 1;
+    for i in 0..col_count {
+        if i > 0 {
+            push_delim(out, delimiter, delim_bytes);
+        }
+        let c = match cols {
+            None => i,
+            Some(indices) => indices[i],
+        };
+        let name = &names[c];
+        let prefix_quote = sanitize && is_formula_like(name);
+        let force = quote_all || (single_col && name.is_empty());
+        write_field_direct(out, name, prefix_quote, force, delimiter);
+    }
+    out.push(b'\n');
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_cell_value(
+    out: &mut Vec<u8>,
+    value: &CellValue,
+    single_col: bool,
+    delimiter: u8,
+    fast_delim: bool,
+    sanitize: bool,
+    date_segments: Option<&[DateSegment]>,
+    quote_all: bool,
+    num_buf: &mut String,
+    date_buf: &mut Vec<u8>,
+) -> Result<(), ExportError> {
+    match value {
+        CellValue::Null => {
+            if quote_all || single_col {
+                out.extend_from_slice(b"\"\"");
+            }
+        }
+        CellValue::String(s) | CellValue::Error(s) => {
+            let prefix_quote = sanitize && is_formula_like(s);
+            let force = quote_all || (single_col && s.is_empty());
+            write_field_direct(out, s, prefix_quote, force, delimiter);
+        }
+        CellValue::Number(n) => {
+            if fast_delim {
+                if quote_all {
+                    out.push(b'"');
+                    push_csv_f64(out, *n, num_buf);
+                    out.push(b'"');
+                } else {
+                    push_csv_f64(out, *n, num_buf);
+                }
+            } else {
+                num_buf.clear();
+                let _ = write!(num_buf, "{n}");
+                write_field_direct(out, num_buf, false, quote_all, delimiter);
+            }
+        }
+        CellValue::Boolean(b) => {
+            if fast_delim {
+                out.extend_from_slice(match (*b, quote_all) {
+                    (true, false) => b"true",
+                    (false, false) => b"false",
+                    (true, true) => b"\"true\"",
+                    (false, true) => b"\"false\"",
+                });
+            } else {
+                let s = if *b { "true" } else { "false" };
+                write_field_direct(out, s, false, quote_all, delimiter);
+            }
+        }
+        CellValue::Date(iso) => match date_segments {
+            // No custom format: keep the exact ISO-8601 output.
+            None => {
+                let force = quote_all || (single_col && iso.is_empty());
+                write_field_direct(out, iso, false, force, delimiter);
+            }
+            Some(segments) => {
+                let parts = parse_iso_parts(iso)?;
+                date_buf.clear();
+                format_date_parts_into(date_buf, &parts, segments);
+                // Pattern literals came from valid UTF-8 and digits are ASCII.
+                let date_str = std::str::from_utf8(date_buf).map_err(|_| {
+                    ExportError::Options("formatted date is not valid UTF-8".to_string())
+                })?;
+                // A formatted date is textual output, so formula
+                // neutralization applies to it like to any string.
+                let prefix_quote = sanitize && is_formula_like(date_str);
+                let force = quote_all || (single_col && date_str.is_empty());
+                write_field_direct(out, date_str, prefix_quote, force, delimiter);
+            }
+        },
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_data_row(
+    out: &mut Vec<u8>,
+    row: &refiners_core::Row,
+    col_count: usize,
+    cols: Option<&[usize]>,
+    delimiter: u8,
+    delim_bytes: &[u8],
+    fast_delim: bool,
+    sanitize: bool,
+    date_segments: Option<&[DateSegment]>,
+    quote_all: bool,
+    num_buf: &mut String,
+    date_buf: &mut Vec<u8>,
+) -> Result<(), ExportError> {
+    let single_col = col_count == 1;
+    match cols {
+        None => {
+            let cells = row.cells();
+            if cells.len() >= col_count {
+                for (i, cell) in cells[..col_count].iter().enumerate() {
+                    if i > 0 {
+                        push_delim(out, delimiter, delim_bytes);
+                    }
+                    write_cell_value(
+                        out,
+                        cell.value(),
+                        single_col,
+                        delimiter,
+                        fast_delim,
+                        sanitize,
+                        date_segments,
+                        quote_all,
+                        num_buf,
+                        date_buf,
+                    )?;
+                }
+            } else {
+                // Row narrower than the column model: render missing cells as null.
+                for i in 0..col_count {
+                    if i > 0 {
+                        push_delim(out, delimiter, delim_bytes);
+                    }
+                    let value = match cells.get(i) {
+                        Some(cell) => cell.value(),
+                        None => &CellValue::Null,
+                    };
+                    write_cell_value(
+                        out,
+                        value,
+                        single_col,
+                        delimiter,
+                        fast_delim,
+                        sanitize,
+                        date_segments,
+                        quote_all,
+                        num_buf,
+                        date_buf,
+                    )?;
+                }
+            }
+        }
+        Some(indices) => {
+            for (i, &c) in indices.iter().enumerate() {
+                if i > 0 {
+                    push_delim(out, delimiter, delim_bytes);
+                }
+                let value = match row.get(c) {
+                    Some(cell) => cell.value(),
+                    None => &CellValue::Null,
+                };
+                write_cell_value(
+                    out,
+                    value,
+                    single_col,
+                    delimiter,
+                    fast_delim,
+                    sanitize,
+                    date_segments,
+                    quote_all,
+                    num_buf,
+                    date_buf,
+                )?;
+            }
+        }
+    }
+    out.push(b'\n');
+    Ok(())
+}
+
+/// The shared streaming writer behind [`export_csv_to_writer`] and
+/// [`export_custom_tabular_to_writer`].
 fn export_tabular_to_writer(
     grid: &Grid,
     delimiter: u8,
@@ -465,44 +915,353 @@ fn export_tabular_to_writer(
     quote_all: bool,
     out: &mut (impl std::io::Write + ?Sized),
 ) -> Result<(), ExportError> {
-    let rows = selected_rows(grid, selection.rows)?;
-    let cols = resolve_columns(grid, selection.columns)?;
+    validate_rows(grid, selection.rows)?;
+    validate_columns(grid, selection.columns)?;
     let names = grid.column_model().names();
-    let mut line = String::new();
+    let col_count = selection.columns.map_or(names.len(), <[usize]>::len);
+    let mut delim_utf8 = [0u8; 4];
+    let delim_bytes = encode_delim(delimiter, &mut delim_utf8);
+    // Standard CSV/TSV/semicolon/pipe delimiters can never appear in Rust's
+    // f64 Display output (`[0-9.eE+-]`, `NaN`, `inf`, `-inf`) or booleans.
+    let fast_delim = matches!(delimiter, b',' | b'\t' | b';' | b'|');
+    let mut buf = Vec::with_capacity(
+        estimate_csv_capacity(grid, selection.rows, selection.columns, include_header)
+            .min(WRITER_FLUSH_BYTES),
+    );
+    let mut num_buf = String::with_capacity(32);
+    let mut date_buf = Vec::new();
 
     if include_header {
-        let (fields, force_quote): (Vec<String>, Vec<bool>) = cols
-            .iter()
-            .map(|&c| {
-                let (field, quote) = textual_field(&names[c], sanitize);
-                (field, quote || quote_all)
-            })
-            .unzip();
-        line.clear();
-        write_record(&mut line, &fields, &force_quote, delimiter);
-        out.write_all(line.as_bytes())?;
+        write_header_row(
+            &mut buf,
+            names,
+            selection.columns,
+            delimiter,
+            delim_bytes,
+            sanitize,
+            quote_all,
+        );
     }
 
-    // A row narrower than the column model can only arise from misuse
-    // of `Grid::column_model_mut` (the row-width invariant is enforced
-    // on every other mutation path); render a missing cell as null
-    // rather than panicking.
-    let null = CellValue::Null;
-    for row in rows {
-        let mut fields = Vec::with_capacity(cols.len());
-        let mut force_quote = Vec::with_capacity(cols.len());
-        for &c in &cols {
-            let value = row.get(c).map(|cell| cell.value()).unwrap_or(&null);
-            let (field, quote) = cell_field(value, sanitize, selection.date_segments)?;
-            fields.push(field);
-            force_quote.push(quote || quote_all);
+    let grid_rows = grid.rows();
+    match selection.rows {
+        None => {
+            for row in grid_rows {
+                write_data_row(
+                    &mut buf,
+                    row,
+                    col_count,
+                    selection.columns,
+                    delimiter,
+                    delim_bytes,
+                    fast_delim,
+                    sanitize,
+                    selection.date_segments,
+                    quote_all,
+                    &mut num_buf,
+                    &mut date_buf,
+                )?;
+                if buf.len() >= WRITER_FLUSH_BYTES {
+                    out.write_all(&buf)?;
+                    buf.clear();
+                }
+            }
         }
-        line.clear();
-        write_record(&mut line, &fields, &force_quote, delimiter);
-        out.write_all(line.as_bytes())?;
+        Some(indices) => {
+            for &idx in indices {
+                write_data_row(
+                    &mut buf,
+                    &grid_rows[idx],
+                    col_count,
+                    selection.columns,
+                    delimiter,
+                    delim_bytes,
+                    fast_delim,
+                    sanitize,
+                    selection.date_segments,
+                    quote_all,
+                    &mut num_buf,
+                    &mut date_buf,
+                )?;
+                if buf.len() >= WRITER_FLUSH_BYTES {
+                    out.write_all(&buf)?;
+                    buf.clear();
+                }
+            }
+        }
+    }
+    if !buf.is_empty() {
+        out.write_all(&buf)?;
     }
 
     Ok(())
+}
+
+#[inline]
+fn csv_special_lut_export(delimiter: u8) -> [bool; 256] {
+    let mut lut = [false; 256];
+    lut[delimiter as usize] = true;
+    lut[b'"' as usize] = true;
+    lut[b'\r' as usize] = true;
+    lut[b'\n' as usize] = true;
+    lut
+}
+
+#[inline]
+fn first_special_byte_fast(bytes: &[u8], delimiter: u8, lut: &[bool; 256]) -> Option<usize> {
+    if bytes.len() < 8 {
+        for (i, &b) in bytes.iter().enumerate() {
+            if lut[b as usize] {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    first_special_byte_ascii(bytes, delimiter)
+}
+
+#[inline]
+fn write_field_fast<const SANITIZE: bool>(
+    out: &mut Vec<u8>,
+    text: &str,
+    delimiter: u8,
+    lut: &[bool; 256],
+) {
+    let prefix_quote = SANITIZE && is_formula_like(text);
+    let bytes = text.as_bytes();
+    if prefix_quote {
+        out.push(b'"');
+        out.push(b'\'');
+        write_quoted_escaped(out, bytes);
+        out.push(b'"');
+    } else if let Some(hit) = first_special_byte_fast(bytes, delimiter, lut) {
+        out.push(b'"');
+        out.extend_from_slice(&bytes[..hit]);
+        write_quoted_escaped(out, &bytes[hit..]);
+        out.push(b'"');
+    } else {
+        out.extend_from_slice(bytes);
+    }
+}
+
+/// Branch-minimal fast loop for the common CSV/TSV case: all columns, no
+/// custom date format, standard ASCII delimiter, `quote_all == false`, and
+/// more than one column. Preserves all CSV formula-injection neutralization
+/// guards identically when `SANITIZE == true`.
+fn write_rows_fast<const SANITIZE: bool>(
+    out: &mut Vec<u8>,
+    grid_rows: &[refiners_core::Row],
+    rows: Option<&[usize]>,
+    col_count: usize,
+    delimiter: u8,
+    limit: usize,
+    num_buf: &mut String,
+) -> Result<(), ExportError> {
+    let lut = csv_special_lut_export(delimiter);
+    let write_one_row = |out: &mut Vec<u8>, row: &refiners_core::Row, num_buf: &mut String| {
+        let cells = row.cells();
+        if cells.len() >= col_count {
+            for (i, cell) in cells[..col_count].iter().enumerate() {
+                if i > 0 {
+                    out.push(delimiter);
+                }
+                match cell.value() {
+                    CellValue::Null => {}
+                    CellValue::String(s) | CellValue::Error(s) => {
+                        write_field_fast::<SANITIZE>(out, s, delimiter, &lut);
+                    }
+                    CellValue::Number(n) => push_csv_f64(out, *n, num_buf),
+                    CellValue::Boolean(b) => {
+                        out.extend_from_slice(if *b { b"true" } else { b"false" });
+                    }
+                    CellValue::Date(iso) => {
+                        // ISO-8601 UTC dates never start with formula characters.
+                        if let Some(hit) = first_special_byte_fast(iso.as_bytes(), delimiter, &lut)
+                        {
+                            out.push(b'"');
+                            out.extend_from_slice(&iso.as_bytes()[..hit]);
+                            write_quoted_escaped(out, &iso.as_bytes()[hit..]);
+                            out.push(b'"');
+                        } else {
+                            out.extend_from_slice(iso.as_bytes());
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0..col_count {
+                if i > 0 {
+                    out.push(delimiter);
+                }
+                if let Some(cell) = cells.get(i) {
+                    match cell.value() {
+                        CellValue::Null => {}
+                        CellValue::String(s) | CellValue::Error(s) => {
+                            write_field_fast::<SANITIZE>(out, s, delimiter, &lut);
+                        }
+                        CellValue::Number(n) => push_csv_f64(out, *n, num_buf),
+                        CellValue::Boolean(b) => {
+                            out.extend_from_slice(if *b { b"true" } else { b"false" });
+                        }
+                        CellValue::Date(iso) => {
+                            if let Some(hit) =
+                                first_special_byte_fast(iso.as_bytes(), delimiter, &lut)
+                            {
+                                out.push(b'"');
+                                out.extend_from_slice(&iso.as_bytes()[..hit]);
+                                write_quoted_escaped(out, &iso.as_bytes()[hit..]);
+                                out.push(b'"');
+                            } else {
+                                out.extend_from_slice(iso.as_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(b'\n');
+    };
+
+    match rows {
+        None => {
+            for row in grid_rows {
+                write_one_row(out, row, num_buf);
+                if out.len() > limit {
+                    return Err(ExportError::OutputLimit { limit });
+                }
+            }
+        }
+        Some(indices) => {
+            for &idx in indices {
+                write_one_row(out, &grid_rows[idx], num_buf);
+                if out.len() > limit {
+                    return Err(ExportError::OutputLimit { limit });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The shared collecting writer behind [`export_csv`] and
+/// [`export_custom_tabular`]: pre-sizes the output buffer from sampled row
+/// widths, writes each row directly without a per-row copy buffer, and
+/// enforces `limit` after the header and each row to match
+/// [`ExportError::OutputLimit`] semantics.
+fn export_tabular_to_string(
+    grid: &Grid,
+    delimiter: u8,
+    include_header: bool,
+    sanitize: bool,
+    selection: TabularSelection<'_>,
+    quote_all: bool,
+    limit: usize,
+) -> Result<String, ExportError> {
+    validate_rows(grid, selection.rows)?;
+    validate_columns(grid, selection.columns)?;
+    let names = grid.column_model().names();
+    let col_count = selection.columns.map_or(names.len(), <[usize]>::len);
+    let mut delim_utf8 = [0u8; 4];
+    let delim_bytes = encode_delim(delimiter, &mut delim_utf8);
+    let fast_delim = matches!(delimiter, b',' | b'\t' | b';' | b'|');
+    let mut out = Vec::with_capacity(
+        estimate_csv_capacity(grid, selection.rows, selection.columns, include_header).min(limit),
+    );
+    let mut num_buf = String::with_capacity(32);
+    let mut date_buf = Vec::new();
+
+    if include_header {
+        write_header_row(
+            &mut out,
+            names,
+            selection.columns,
+            delimiter,
+            delim_bytes,
+            sanitize,
+            quote_all,
+        );
+        if out.len() > limit {
+            return Err(ExportError::OutputLimit { limit });
+        }
+    }
+
+    let grid_rows = grid.rows();
+    if selection.columns.is_none()
+        && selection.date_segments.is_none()
+        && fast_delim
+        && !quote_all
+        && col_count > 1
+    {
+        if sanitize {
+            write_rows_fast::<true>(
+                &mut out,
+                grid_rows,
+                selection.rows,
+                col_count,
+                delimiter,
+                limit,
+                &mut num_buf,
+            )?;
+        } else {
+            write_rows_fast::<false>(
+                &mut out,
+                grid_rows,
+                selection.rows,
+                col_count,
+                delimiter,
+                limit,
+                &mut num_buf,
+            )?;
+        }
+        return Ok(String::from_utf8(out)?);
+    }
+
+    match selection.rows {
+        None => {
+            for row in grid_rows {
+                write_data_row(
+                    &mut out,
+                    row,
+                    col_count,
+                    selection.columns,
+                    delimiter,
+                    delim_bytes,
+                    fast_delim,
+                    sanitize,
+                    selection.date_segments,
+                    quote_all,
+                    &mut num_buf,
+                    &mut date_buf,
+                )?;
+                if out.len() > limit {
+                    return Err(ExportError::OutputLimit { limit });
+                }
+            }
+        }
+        Some(indices) => {
+            for &idx in indices {
+                write_data_row(
+                    &mut out,
+                    &grid_rows[idx],
+                    col_count,
+                    selection.columns,
+                    delimiter,
+                    delim_bytes,
+                    fast_delim,
+                    sanitize,
+                    selection.date_segments,
+                    quote_all,
+                    &mut num_buf,
+                    &mut date_buf,
+                )?;
+                if out.len() > limit {
+                    return Err(ExportError::OutputLimit { limit });
+                }
+            }
+        }
+    }
+
+    Ok(String::from_utf8(out)?)
 }
 
 /// Streams the grid (or the given row subset) as CSV text to `out`.
@@ -529,8 +1288,19 @@ pub fn export_csv_to_writer(
 /// Exports the grid (or the given row subset) as CSV text, bounded by
 /// [`crate::MAX_EXPORT_OUTPUT_BYTES`].
 pub fn export_csv(grid: &Grid, opts: &CsvExportOptions) -> Result<String, ExportError> {
-    let bytes = crate::capped::collect_capped(|w| export_csv_to_writer(grid, opts, w))?;
-    Ok(String::from_utf8(bytes)?)
+    export_tabular_to_string(
+        grid,
+        opts.delimiter,
+        opts.include_header,
+        opts.sanitize_formulas,
+        TabularSelection {
+            rows: opts.rows,
+            columns: None,
+            date_segments: None,
+        },
+        false,
+        crate::MAX_EXPORT_OUTPUT_BYTES,
+    )
 }
 
 /// Streams the grid as custom tabular text (CSV/TSV) to `out`.
@@ -570,8 +1340,23 @@ pub fn export_custom_tabular(
     grid: &Grid,
     opts: &CustomTabularExportOptions,
 ) -> Result<String, ExportError> {
-    let bytes = crate::capped::collect_capped(|w| export_custom_tabular_to_writer(grid, opts, w))?;
-    Ok(String::from_utf8(bytes)?)
+    let date_segments = match opts.date_format {
+        Some(pattern) => Some(compile_date_format(pattern)?),
+        None => None,
+    };
+    export_tabular_to_string(
+        grid,
+        opts.delimiter,
+        opts.include_header,
+        opts.sanitize_formulas,
+        TabularSelection {
+            rows: opts.rows,
+            columns: opts.columns,
+            date_segments: date_segments.as_deref(),
+        },
+        opts.quote_all,
+        crate::MAX_EXPORT_OUTPUT_BYTES,
+    )
 }
 
 #[cfg(test)]
@@ -621,8 +1406,9 @@ mod tests {
         assert_eq!(export_csv(&g, &opts).unwrap(), "x\n");
     }
 
+    // row subset exports only given indices in order
     #[test]
-    fn row_subset_exports_only_given_indices_in_order() {
+    fn row_subset_expts_given_idxs_order() {
         let g = grid(
             &["a"],
             vec![
@@ -690,8 +1476,9 @@ mod tests {
 
     // ---- formula neutralization (CSV injection) ----
 
+    // formula like text is neutralized by default
     #[test]
-    fn formula_like_text_is_neutralized_by_default() {
+    fn formula_like_text_is_neutralized_by_dfl() {
         let g = grid(
             &["cmd"],
             vec![
@@ -718,6 +1505,29 @@ mod tests {
         assert_eq!(out, expected);
     }
 
+    // standalone leading tab and cr are neutralized only when sanitizing
+    #[test]
+    fn leading_tab_cr_neutralized() {
+        let g = grid(
+            &["cmd"],
+            vec![
+                vec![CellValue::string("\tfoo")],
+                vec![CellValue::string("\rbar")],
+                vec![CellValue::string("\t")],
+                vec![CellValue::string("\r")],
+            ],
+        );
+        let safe = export_csv(&g, &CsvExportOptions::default()).unwrap();
+        assert_eq!(safe, "cmd\n\"'\tfoo\"\n\"'\rbar\"\n\"'\t\"\n\"'\r\"\n");
+
+        let raw_opts = CsvExportOptions {
+            sanitize_formulas: false,
+            ..Default::default()
+        };
+        let raw = export_csv(&g, &raw_opts).unwrap();
+        assert_eq!(raw, "cmd\n\tfoo\n\"\rbar\"\n\t\n\"\r\"\n");
+    }
+
     #[test]
     fn formula_like_headers_are_neutralized() {
         let g = grid(&["=H2O"], vec![]);
@@ -727,8 +1537,9 @@ mod tests {
         );
     }
 
+    // formula like error messages are neutralized
     #[test]
-    fn formula_like_error_messages_are_neutralized() {
+    fn formula_like_err_msgs_are_neutralized() {
         let g = grid(&["a"], vec![vec![CellValue::error("=cmd")]]);
         assert_eq!(
             export_csv(&g, &CsvExportOptions::default()).unwrap(),
@@ -736,8 +1547,9 @@ mod tests {
         );
     }
 
+    // genuine numeric negatives are not neutralized
     #[test]
-    fn genuine_numeric_negatives_are_not_neutralized() {
+    fn genuine_num_negatives_not_neutralized() {
         let g = grid(
             &["n"],
             vec![
@@ -751,8 +1563,9 @@ mod tests {
         );
     }
 
+    // text that looks like a number is still neutralized
     #[test]
-    fn text_that_looks_like_a_number_is_still_neutralized() {
+    fn text_looks_like_num_still_neutralized() {
         // A *string* cell "-5" is textual, so the safe default
         // neutralizes it; only genuine Number cells keep their sign.
         let g = grid(&["a"], vec![vec![CellValue::string("-5")]]);
@@ -793,8 +1606,9 @@ mod tests {
         assert_eq!(export_csv(&g, &opts).unwrap(), "cmd\n=1+1\n");
     }
 
+    // sanitized fields are force quoted even without special chars
     #[test]
-    fn sanitized_fields_are_force_quoted_even_without_special_chars() {
+    fn sanitized_fields_force_quoted_even_wo() {
         // "=x" contains no delimiter, quote or line break, so the
         // csv-crate default quoting would leave it bare; neutralization
         // must still quote it.
@@ -805,8 +1619,9 @@ mod tests {
 
     // ---- custom tabular export: column selection ----
 
+    // column subset exports only given columns in order
     #[test]
-    fn column_subset_exports_only_given_columns_in_order() {
+    fn col_subset_expts_given_cols_order() {
         let g = grid(
             &["a", "b", "c"],
             vec![
@@ -832,8 +1647,9 @@ mod tests {
         );
     }
 
+    // repeated column index exports the column twice
     #[test]
-    fn repeated_column_index_exports_the_column_twice() {
+    fn repeated_col_idx_expts_the_col_twice() {
         let g = grid(
             &["a", "b"],
             vec![vec![CellValue::string("x"), CellValue::string("y")]],
@@ -860,8 +1676,9 @@ mod tests {
         ));
     }
 
+    // column selection combines with header toggle and row subset
     #[test]
-    fn column_selection_combines_with_header_toggle_and_row_subset() {
+    fn col_sel_combines_hdr_toggle_row_subset() {
         let g = grid(
             &["a", "b", "c"],
             vec![
@@ -900,8 +1717,9 @@ mod tests {
 
     // ---- custom tabular export: date formatting ----
 
+    // date format pattern reformats date cells only
     #[test]
-    fn date_format_pattern_reformats_date_cells_only() {
+    fn date_fmt_pattern_reformats_date_cells() {
         let g = grid(
             &["when", "label"],
             vec![vec![
@@ -919,8 +1737,9 @@ mod tests {
         );
     }
 
+    // date format supports literals quotes and unpadded letters
     #[test]
-    fn date_format_supports_literals_quotes_and_unpadded_letters() {
+    fn date_fmt_supp_literals_quotes_unpadded() {
         let g = grid(
             &["when"],
             vec![vec![CellValue::date("2024-03-05T14:30:07Z").unwrap()]],
@@ -947,8 +1766,9 @@ mod tests {
         );
     }
 
+    // date format leaves null and non date cells untouched
     #[test]
-    fn date_format_leaves_null_and_non_date_cells_untouched() {
+    fn date_fmt_leaves_null_non_date_cells() {
         // #3368: with a format set, only Date cells are reformatted —
         // nulls still render empty and other values keep their plain
         // Display output.
@@ -1001,8 +1821,9 @@ mod tests {
         assert_eq!(plain, "name,count\nAlice,3.5\n,plain\n");
     }
 
+    // quote all combines with formula neutralization
     #[test]
-    fn quote_all_combines_with_formula_neutralization() {
+    fn quote_combines_formula_neutralization() {
         // A formula-like value keeps its single-quote prefix and is
         // quoted like every other field under quote_all.
         let g = grid(&["cmd"], vec![vec![CellValue::string("=1+1")]]);
@@ -1016,8 +1837,9 @@ mod tests {
         );
     }
 
+    // formatted dates are formula neutralized like other text
     #[test]
-    fn formatted_dates_are_formula_neutralized_like_other_text() {
+    fn fmt_dates_formula_neutralized_like_other() {
         let g = grid(
             &["when"],
             vec![vec![CellValue::date("2024-03-05T14:30:07Z").unwrap()]],
@@ -1032,8 +1854,9 @@ mod tests {
         );
     }
 
+    // unsupported date format letter is an error
     #[test]
-    fn unsupported_date_format_letter_is_an_error() {
+    fn unsupp_date_fmt_letter_is_an_err() {
         let g = grid(
             &["when"],
             vec![vec![CellValue::date("2024-03-05T14:30:07Z").unwrap()]],
@@ -1048,8 +1871,9 @@ mod tests {
         ));
     }
 
+    // unterminated quote in date format is an error
     #[test]
-    fn unterminated_quote_in_date_format_is_an_error() {
+    fn unterminated_quote_in_date_fmt_is_an_err() {
         let g = grid(
             &["when"],
             vec![vec![CellValue::date("2024-03-05T14:30:07Z").unwrap()]],
@@ -1064,8 +1888,9 @@ mod tests {
         ));
     }
 
+    // malformed date cell is an error only when a format is set
     #[test]
-    fn malformed_date_cell_is_an_error_only_when_a_format_is_set() {
+    fn malformed_date_cell_err_fmt_set() {
         // CellValue::Date is a public variant, so a malformed string
         // can bypass CellValue::date's validation; formatting must
         // fail cleanly rather than panic.
@@ -1086,5 +1911,179 @@ mod tests {
             export_custom_tabular(&g, &CustomTabularExportOptions::default()).unwrap(),
             "when\nnot-a-date\n"
         );
+    }
+
+    #[test]
+    fn output_limit_enforced_on_header_and_rows() {
+        let g = grid(
+            &["col"],
+            vec![vec![CellValue::string("abc")], vec![CellValue::string("def")]],
+        );
+        // Header is "col\n" (4 bytes); limit 3 fails on header.
+        let err = export_tabular_to_string(
+            &g,
+            b',',
+            true,
+            true,
+            TabularSelection {
+                rows: None,
+                columns: None,
+                date_segments: None,
+            },
+            false,
+            3,
+        );
+        assert!(matches!(err, Err(ExportError::OutputLimit { limit: 3 })));
+
+        // Exact fit for full output "col\nabc\ndef\n" (12 bytes) succeeds; 11 fails.
+        let ok = export_tabular_to_string(
+            &g,
+            b',',
+            true,
+            true,
+            TabularSelection {
+                rows: None,
+                columns: None,
+                date_segments: None,
+            },
+            false,
+            12,
+        )
+        .unwrap();
+        assert_eq!(ok, "col\nabc\ndef\n");
+
+        let err2 = export_tabular_to_string(
+            &g,
+            b',',
+            true,
+            true,
+            TabularSelection {
+                rows: None,
+                columns: None,
+                date_segments: None,
+            },
+            false,
+            11,
+        );
+        assert!(matches!(err2, Err(ExportError::OutputLimit { limit: 11 })));
+    }
+
+    // single pass quoting handles utf8 quotes crlf and custom delimiters
+    #[test]
+    fn single_pass_quoting_hnd_utf8_quotes_crlf() {
+        let g = grid(
+            &["text", "num", "flag"],
+            vec![
+                vec![
+                    CellValue::string("café,\"latte\"\r\n\"end\""),
+                    CellValue::number(-3.5),
+                    CellValue::boolean(true),
+                ],
+                vec![
+                    CellValue::string("\"leading"),
+                    CellValue::number(42.0),
+                    CellValue::boolean(false),
+                ],
+                vec![
+                    CellValue::string("plain UTF-8 naïve"),
+                    CellValue::number(0.0),
+                    CellValue::boolean(true),
+                ],
+            ],
+        );
+        let csv_out = export_csv(&g, &CsvExportOptions::default()).unwrap();
+        assert_eq!(
+            csv_out,
+            concat!(
+                "text,num,flag\n",
+                "\"café,\"\"latte\"\"\r\n\"\"end\"\"\",-3.5,true\n",
+                "\"\"\"leading\",42,false\n",
+                "plain UTF-8 naïve,0,true\n",
+            )
+        );
+        // Non-standard delimiter present inside formatted numbers/booleans must still quote.
+        let custom_delim = CsvExportOptions {
+            delimiter: b'.',
+            ..Default::default()
+        };
+        let out_dot = export_csv(&g, &custom_delim).unwrap();
+        assert_eq!(
+            out_dot,
+            concat!(
+                "text.num.flag\n",
+                "\"café,\"\"latte\"\"\r\n\"\"end\"\"\".\"-3.5\".true\n",
+                "\"\"\"leading\".42.false\n",
+                "plain UTF-8 naïve.0.true\n",
+            )
+        );
+        let out_t = export_csv(
+            &g,
+            &CsvExportOptions {
+                delimiter: b't',
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(out_t.contains("\"true\"\n"));
+    }
+
+    // fast csv f64 matches rust display across edge values
+    #[test]
+    fn csv_fast_f64_matches_display() {
+        let mut num_buf = String::new();
+        let vals = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            42.0,
+            42.5,
+            42.57,
+            -0.01,
+            -0.5,
+            99.99,
+            123456.78,
+            1234567890.12,
+            1e15,
+            -1e15,
+            9_007_199_254_740_991.0,
+            9_007_199_254_740_992.0,
+            1.005,
+            1.2300000000000002,
+            0.0001,
+            1e20,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for v in vals {
+            let mut out = Vec::new();
+            push_csv_f64(&mut out, v, &mut num_buf);
+            assert_eq!(String::from_utf8(out).unwrap(), format!("{v}"), "val={v:?}");
+        }
+    }
+
+    // swar csv scanner agrees with naive byte scan on boundaries
+    #[test]
+    fn csv_swar_scan_matches_naive() {
+        let samples = [
+            "",
+            "a",
+            "1234567",
+            "12345678",
+            "123456789",
+            "1234567,tail",
+            "12345678\"quote",
+            "01234567\r\nend",
+            "abcdefghijklmnop,q",
+            "café naïve",
+        ];
+        for s in samples {
+            let b = s.as_bytes();
+            let naive = b.iter().position(|&c| matches!(c, b',' | b'"' | b'\r' | b'\n'));
+            assert_eq!(first_special_byte_ascii(b, b','), naive, "s={s:?}");
+            let naive_q = b.iter().position(|&c| c == b'"');
+            assert_eq!(first_quote_byte(b), naive_q, "q s={s:?}");
+        }
     }
 }

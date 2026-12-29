@@ -1,0 +1,12 @@
+CHARSET="UTF-8";
+AXIS-VERSION="2020";
+TITLE="Synthetic Civic Participation Rate (%) by Region and Year";
+STUB="region";
+HEADING="year";
+VALUES("region")="North","South","East","West";
+VALUES("year")="2023","2024","2025";
+DATA=
+64.2 66.8 68.1
+58.5 59.0 61.4
+61.7 63.2 64.9
+70.1 69.5 72.3;

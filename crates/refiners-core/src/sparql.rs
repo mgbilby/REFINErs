@@ -2784,7 +2784,7 @@ mod tests {
 
     /// Asserts the error is a `RefineError::Expression` whose message
     /// contains `needle`.
-    fn assert_sparql_error(result: Result<SparqlQuerySummary, RefineError>, needle: &str) {
+    fn assert_sparql_err(result: Result<SparqlQuerySummary, RefineError>, needle: &str) {
         match result {
             Err(RefineError::Expression(msg)) => {
                 assert!(
@@ -2912,8 +2912,9 @@ mod tests {
         assert!(!summary.triple_shapes[0].predicate_variable);
     }
 
+    // select star expands to sorted in scope variables
     #[test]
-    fn select_star_expands_to_sorted_in_scope_variables() {
+    fn select_star_expands_sorted_scope() {
         // spargebra expands SELECT * to the sorted in-scope variables
         // (oxrdf's Variable orders by name), and the text scanner
         // recovers the star marker itself.
@@ -2966,8 +2967,9 @@ mod tests {
         assert_eq!(summary.triple_patterns, 1);
     }
 
+    // subselect does not confuse the outer projection
     #[test]
-    fn subselect_does_not_confuse_the_outer_projection() {
+    fn subselect_not_confuse_outer_projection() {
         let summary = parse_select_query(
             "SELECT ?s WHERE { { SELECT ?x WHERE { ?x ?p ?o } } ?s ?p2 ?x }",
         )
@@ -2980,18 +2982,18 @@ mod tests {
 
     #[test]
     fn invalid_queries_error_cleanly() {
-        assert_sparql_error(parse_select_query(""), "SPARQL parse error");
-        assert_sparql_error(
+        assert_sparql_err(parse_select_query(""), "SPARQL parse error");
+        assert_sparql_err(
             parse_select_query("SELECT ?s WHERE { ?s ?p }"),
             "SPARQL parse error",
         );
-        assert_sparql_error(
+        assert_sparql_err(
             parse_select_query("SELECT ?s WHERE { ?s ?p ?o"),
             "SPARQL parse error",
         );
-        assert_sparql_error(parse_select_query("THIS IS NOT SPARQL"), "SPARQL parse error");
+        assert_sparql_err(parse_select_query("THIS IS NOT SPARQL"), "SPARQL parse error");
         // Update queries are a separate grammar entry point.
-        assert_sparql_error(
+        assert_sparql_err(
             parse_select_query(
                 "INSERT DATA { <http://ex.org/s> <http://ex.org/p> <http://ex.org/o> }",
             ),
@@ -3001,15 +3003,15 @@ mod tests {
 
     #[test]
     fn non_select_forms_rejected() {
-        assert_sparql_error(
+        assert_sparql_err(
             parse_select_query("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }"),
             "only SELECT queries are supported, got CONSTRUCT",
         );
-        assert_sparql_error(
+        assert_sparql_err(
             parse_select_query("ASK { ?s ?p ?o }"),
             "only SELECT queries are supported, got ASK",
         );
-        assert_sparql_error(
+        assert_sparql_err(
             parse_select_query("DESCRIBE ?s WHERE { ?s ?p ?o }"),
             "only SELECT queries are supported, got DESCRIBE",
         );
@@ -3021,7 +3023,7 @@ mod tests {
         let mut over = String::from("SELECT ?s WHERE { ?s ?p ?o }");
         over.push_str(&" ".repeat(MAX_SPARQL_QUERY_BYTES));
         assert!(over.len() > MAX_SPARQL_QUERY_BYTES);
-        assert_sparql_error(parse_select_query(&over), "exceeds");
+        assert_sparql_err(parse_select_query(&over), "exceeds");
 
         // Exactly at the cap (padded with trailing spaces): accepted.
         let base = "SELECT ?s WHERE { ?s ?p ?o }";
@@ -3030,8 +3032,9 @@ mod tests {
         assert!(parse_select_query(&at_cap).is_ok());
     }
 
+    // scanner ignores keywords in comments and strings
     #[test]
-    fn scanner_ignores_keywords_in_comments_and_strings() {
+    fn scanner_ignores_keywords_comments_txts() {
         // A comment and a string literal containing PREFIX/SELECT
         // lookalikes must not produce declarations or a star flag.
         let summary = parse_select_query(
@@ -3046,7 +3049,7 @@ mod tests {
     // ----- SQL translation -----
 
     /// Asserts the translation error message contains `needle`.
-    fn assert_translate_error(result: Result<SparqlSql, RefineError>, needle: &str) {
+    fn assert_tr_err(result: Result<SparqlSql, RefineError>, needle: &str) {
         match result {
             Err(RefineError::Expression(msg)) => {
                 assert!(
@@ -3081,8 +3084,9 @@ mod tests {
         assert_eq!(out.params, vec!["http://ex.org/p1", "http://ex.org/p2"]);
     }
 
+    // sql variable predicate and literal object
     #[test]
-    fn sql_variable_predicate_and_literal_object() {
+    fn sql_variable_predicate_literal_object() {
         let out = sparql_to_sql("SELECT ?s ?p WHERE { ?s ?p \"lit\" }").unwrap();
         assert_eq!(
             out.sql,
@@ -3162,8 +3166,9 @@ mod tests {
         );
     }
 
+    // sql select star projects in scope variables
     #[test]
-    fn sql_select_star_projects_in_scope_variables() {
+    fn sql_select_star_projs_in_scope_variables() {
         // SELECT * expands to the sorted in-scope variables.
         let out = sparql_to_sql("SELECT * WHERE { ?s ?p ?o }").unwrap();
         assert_eq!(
@@ -3184,18 +3189,18 @@ mod tests {
     #[test]
     fn sql_unsupported_shapes_rejected() {
         // FILTER and OPTIONAL are tested in the FILTER/OPTIONAL block below.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { SERVICE <http://ex.org/sparql> { ?s ?p ?o } }"),
             "SERVICE",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { { SELECT ?x WHERE { ?x ?p ?o } } ?s ?p2 ?x }"),
             "subselects",
         );
         // Recursive paths (*/+) are unsupported (negated property
         // sets, plain-IRI alternatives and zero-or-one are tested in
         // the property-paths block).
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { ?s <http://ex.org/p>* ?o }"),
             "zero-or-more",
         );
@@ -3203,15 +3208,15 @@ mod tests {
         // see sql_order_by_desc below. Arithmetic expression ordering
         // is supported (see the ORDER BY expressions block); function
         // calls in ORDER BY are still rejected:
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { ?s ?p ?o } ORDER BY DESC(STRLEN(?o))"),
             "ORDER BY function calls",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT REDUCED ?s WHERE { ?s ?p ?o }"),
             "SELECT REDUCED",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s FROM <http://ex.org/g> WHERE { ?s ?p ?o }"),
             "FROM dataset clauses",
         );
@@ -3401,57 +3406,57 @@ mod tests {
 
     #[test]
     fn sql_filter_optional_rejections() {
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { { ?s ?p ?o } UNION { ?s ?p2 ?o2 } }"),
             "UNION",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { ?s ?p ?o MINUS { ?s ?p2 ?o2 } }"),
             "MINUS",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { GRAPH <http://ex.org/g> { ?s ?p ?o } }"),
             "GRAPH",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { ?s ?p ?o VALUES ?x { 1 } }"),
             "VALUES",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s ?y WHERE { ?s ?p ?o BIND(?o AS ?y) }"),
             "BIND",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { { SELECT ?x WHERE { ?x ?p ?o } } ?s ?p2 ?x }"),
             "subselects",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { SERVICE <http://ex.org/sparql> { ?s ?p ?o } }"),
             "SERVICE",
         );
         // Recursive paths (*/+) are unsupported (negated property
         // sets, plain-IRI alternatives and zero-or-one are tested in
         // the property-paths block).
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { ?s <http://ex.org/p>* ?o }"),
             "zero-or-more",
         );
         // Rejections for FILTER/OPTIONAL:
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { OPTIONAL { ?s ?p ?o } }"),
             "OPTIONAL without a preceding required pattern",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { ?s ?p ?o FILTER(str(?o) = \"x\") }"),
             "FILTER functions other than regex()",
         );
         // Additional rejections (ORDER BY DESC on a variable is
         // supported — see sql_order_by_desc).
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT REDUCED ?s WHERE { ?s ?p ?o }"),
             "SELECT REDUCED",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s FROM <http://ex.org/g> WHERE { ?s ?p ?o }"),
             "FROM dataset clauses",
         );
@@ -3598,8 +3603,9 @@ mod tests {
         assert_eq!(out.params, vec!["http://ex.org/p"]);
     }
 
+    // sql aggregate group by without aggregates
     #[test]
-    fn sql_aggregate_group_by_without_aggregates() {
+    fn sql_aggregate_group_by_wo_aggregates() {
         // GROUP BY with no aggregates is a dedup by keys; the outer
         // query still uses the subquery shape.
         let out = sparql_to_sql(
@@ -3613,8 +3619,9 @@ mod tests {
         assert_eq!(out.params, vec!["http://ex.org/p"]);
     }
 
+    // sql aggregate group by bare var as dropped by parser
     #[test]
-    fn sql_aggregate_group_by_bare_var_as_dropped_by_parser() {
+    fn sql_aggregate_group_bare_var_dropped() {
         // Upstream normalization, pinned deliberately: for a
         // bare-variable group condition spargebra's GroupClause
         // grammar ignores the AS binding entirely (verified in the
@@ -3640,7 +3647,7 @@ mod tests {
 
         // Projecting the dropped variable is a loud parse error, not
         // a silent wrong result.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?d (COUNT(?s) AS ?cnt) WHERE { ?s ?p ?dept } GROUP BY (?dept AS ?d)",
             ),
@@ -3654,21 +3661,21 @@ mod tests {
         // HAVING forms are rejected (see sql_having_rejections).
         // Aggregate functions outside the supported set (COUNT,
         // SUM, AVG, MIN, MAX since phases 5-6) are rejected by name.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT (GROUP_CONCAT(?o) AS ?c) WHERE { ?s ?p ?o }"),
             "GROUP_CONCAT",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT (COUNT(?o + 1) AS ?c) WHERE { ?s ?p ?o }"),
             "non-variable",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT (COUNT(DISTINCT *) AS ?c) WHERE { ?s ?p ?o }"),
             "COUNT(DISTINCT *)",
         );
         // ORDER BY must reference a GROUP BY key or an aggregate
         // alias under aggregates.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?dept (COUNT(?s) AS ?cnt) WHERE { ?s ?p ?dept } GROUP BY ?dept ORDER BY ?s",
             ),
@@ -3678,15 +3685,15 @@ mod tests {
         // creates an Extend node below the Group and stays rejected
         // as a BIND-class expression. (With a bare-variable
         // expression spargebra drops the AS binding at parse time —
-        // see sql_aggregate_group_by_bare_var_as_dropped_by_parser.)
-        assert_translate_error(
+        // see sql_aggregate_group_bare_var_dropped.)
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT (COUNT(?s) AS ?cnt) WHERE { ?s ?p ?dept } GROUP BY (?dept + 1 AS ?d)",
             ),
             "BIND",
         );
         // A VALUES clause above the Group keeps its own message.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT (COUNT(?o) AS ?c) WHERE { ?s ?p ?o } VALUES ?x { 1 }"),
             "VALUES",
         );
@@ -3788,17 +3795,17 @@ mod tests {
     fn sql_summary_aggregates_rejections() {
         // SAMPLE remains rejected by name (GROUP_CONCAT is covered
         // in the aggregate rejection block).
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT (SAMPLE(?o) AS ?c) WHERE { ?s ?p ?o }"),
             "SAMPLE",
         );
         // Non-variable arguments are rejected for every supported
         // function, with the function named in the message.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT (SUM(?o + 1) AS ?c) WHERE { ?s ?p ?o }"),
             "SUM with a non-variable argument",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT (MIN(?o + 1) AS ?c) WHERE { ?s ?p ?o }"),
             "MIN with a non-variable argument",
         );
@@ -3882,27 +3889,27 @@ mod tests {
     #[test]
     fn sql_order_by_expr_rejections() {
         // Function calls in ORDER BY (numeric arithmetic only).
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { ?s ?p ?o } ORDER BY STRLEN(?o)"),
             "ORDER BY function calls",
         );
         // Non-arithmetic expressions.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { ?s ?p ?o } ORDER BY (?o > 1)"),
             "numeric arithmetic only",
         );
         // Constant-only ordering is meaningless.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { ?s ?p ?o } ORDER BY (5)"),
             "ORDER BY constant expressions",
         );
         // Non-numeric literals inside arithmetic.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { ?s ?p ?o } ORDER BY (?o + \"x\")"),
             "non-numeric literal",
         );
         // Aggregate mode: arithmetic leaves must be keys or aliases.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?dept (COUNT(?s) AS ?cnt) WHERE { ?s ?p ?dept } GROUP BY ?dept ORDER BY (?s + 1)",
             ),
@@ -4022,8 +4029,9 @@ mod tests {
         assert_eq!(out.params, vec!["1"]);
     }
 
+    // sql having without group by normalizes to row filter
     #[test]
-    fn sql_having_without_group_by_normalizes_to_row_filter() {
+    fn sql_having_wo_group_by_norm_to_row_filt() {
         // Upstream normalization, pinned deliberately: with no GROUP
         // BY and no aggregates, spargebra wraps the HAVING Filter
         // around the bare WHERE tree — the exact same tree shape as a
@@ -4046,7 +4054,7 @@ mod tests {
     fn sql_having_rejections() {
         // Pattern variables that are not GROUP BY keys are unbound
         // after grouping — rejected (spec-consistent).
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?dept (COUNT(?s) AS ?cnt) WHERE { ?s ?p ?dept . ?s ?q ?o } GROUP BY ?dept HAVING (?o = \"x\")",
             ),
@@ -4054,26 +4062,26 @@ mod tests {
         );
         // SELECT aliases are scoped after HAVING by spargebra, so
         // they arrive as unresolvable variables and are rejected too.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?dept (COUNT(?s) AS ?cnt) WHERE { ?s ?p ?dept } GROUP BY ?dept HAVING (?cnt > 1)",
             ),
             "not a GROUP BY key or aggregate",
         );
         // Functions, arithmetic and BOUND stay rejected in HAVING.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?dept WHERE { ?s ?p ?dept } GROUP BY ?dept HAVING (STRLEN(?dept) > 1)",
             ),
             "HAVING function calls",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?dept WHERE { ?s ?p ?dept } GROUP BY ?dept HAVING (?dept + 1 > 2)",
             ),
             "arithmetic in HAVING",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?dept WHERE { ?s ?p ?dept } GROUP BY ?dept HAVING (BOUND(?dept))",
             ),
@@ -4185,32 +4193,32 @@ mod tests {
     fn sql_exists_rejections() {
         // OPTIONAL, FILTER (hence nested EXISTS) and UNION inside
         // EXISTS patterns are rejected with clear messages.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?s WHERE { ?s ?p ?o FILTER EXISTS { ?s ?q ?x OPTIONAL { ?x ?r ?y } } }",
             ),
             "OPTIONAL inside EXISTS patterns",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?s WHERE { ?s ?p ?o FILTER EXISTS { ?s ?q ?x FILTER(?x > 1) } }",
             ),
             "FILTER inside EXISTS patterns",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?s WHERE { ?s ?p ?o FILTER EXISTS { { ?s ?q ?x } UNION { ?s ?r ?y } } }",
             ),
             "UNION",
         );
         // EXISTS outside FILTER stays rejected: HAVING and ORDER BY.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?dept (COUNT(?s) AS ?cnt) WHERE { ?s ?p ?dept } GROUP BY ?dept HAVING (EXISTS { ?s ?q ?x })",
             ),
             "EXISTS in HAVING",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { ?s ?p ?o } ORDER BY (EXISTS { ?s ?q ?x })"),
             "EXISTS in ORDER BY",
         );
@@ -4308,19 +4316,19 @@ mod tests {
     #[test]
     fn sql_property_path_rejections() {
         // Recursive operators are deferred to the CTE follow-up phase.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s WHERE { ?s <http://ex.org/p>+ ?o }"),
             "zero-or-more",
         );
         // Alternatives containing non-plain path forms.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?s WHERE { ?s (^<http://ex.org/p>|<http://ex.org/q>) ?o }",
             ),
             "alternative paths containing",
         );
         // Zero-or-one with complex inner expressions.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?x . ?x (<http://ex.org/q>/<http://ex.org/r>)? ?o }",
             ),
@@ -4328,24 +4336,24 @@ mod tests {
         );
         // Zero-or-one as the first pattern (no preceding required
         // pattern) and with an unbound subject variable.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql("SELECT ?s ?o WHERE { ?s <http://ex.org/p>? ?o }"),
             "without a preceding required pattern",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?s ?o WHERE { ?x <http://ex.org/p> ?y . ?s <http://ex.org/q>? ?o }",
             ),
             "unbound subject variable",
         );
         // Paths inside OPTIONAL and EXISTS patterns remain unsupported.
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?s WHERE { ?s ?p ?o OPTIONAL { ?s !<http://ex.org/q> ?x } }",
             ),
             "inside OPTIONAL or EXISTS",
         );
-        assert_translate_error(
+        assert_tr_err(
             sparql_to_sql(
                 "SELECT ?s WHERE { ?s ?p ?o FILTER EXISTS { ?s !<http://ex.org/q> ?x } }",
             ),

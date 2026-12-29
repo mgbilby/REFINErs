@@ -36,7 +36,9 @@ use crate::error::RefineError;
 use crate::grid::Grid;
 use crate::recon::ReconJudgment;
 use crate::value::CellValue;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write;
 
 /// The default number of histogram buckets for [`numeric_facet`].
 pub const DEFAULT_BUCKET_COUNT: usize = 10;
@@ -69,6 +71,185 @@ pub struct NumericFacetStats {
     pub buckets: Vec<(f64, f64, usize)>,
 }
 
+/// Largest integer magnitude exactly representable in `f64` (`2^53 - 1`).
+const MAX_EXACT_INT: f64 = 9_007_199_254_740_991.0;
+
+/// Two-digit ASCII lookup table for fast integer formatting.
+const DIGITS_2: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Converts a finite integer-valued `f64` in `-2^53+1..=2^53-1` to `i64`,
+/// rejecting `-0.0` so its `Display` output (`"-0"`) falls back to `write!`.
+#[inline]
+fn f64_to_exact_i64(n: f64) -> Option<i64> {
+    if !(-MAX_EXACT_INT..=MAX_EXACT_INT).contains(&n)
+        || n.trunc() != n
+        || n.to_bits() == (-0.0_f64).to_bits()
+    {
+        return None;
+    }
+    Some(n as i64)
+}
+
+/// Formats an `i64` into a 24-byte stack buffer, matching `i64::Display`
+/// (and `f64::Display` for values returned by [`f64_to_exact_i64`]).
+#[inline]
+fn fmt_i64(val: i64, buf: &mut [u8; 24]) -> &str {
+    if val == 0 {
+        return "0";
+    }
+    let neg = val < 0;
+    let mut mag = val.unsigned_abs();
+    let mut pos = buf.len();
+    while mag >= 100 {
+        let rem = (mag % 100) as usize;
+        mag /= 100;
+        pos -= 2;
+        buf[pos] = DIGITS_2[rem * 2];
+        buf[pos + 1] = DIGITS_2[rem * 2 + 1];
+    }
+    if mag >= 10 {
+        let rem = mag as usize;
+        pos -= 2;
+        buf[pos] = DIGITS_2[rem * 2];
+        buf[pos + 1] = DIGITS_2[rem * 2 + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + mag as u8;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    std::str::from_utf8(&buf[pos..]).expect("ascii digits")
+}
+
+/// Formats a finite integer-valued `f64` into `buf`, matching `f64::Display`
+/// exactly for `-9_007_199_254_740_991..=9_007_199_254_740_991` (rejecting `-0.0`).
+#[inline]
+pub(crate) fn fmt_f64_int(n: f64, buf: &mut [u8; 24]) -> Option<&str> {
+    f64_to_exact_i64(n).map(|val| fmt_i64(val, buf))
+}
+
+/// Counts rendered non-null values in `col_index` using borrowed `&str`
+/// keys for string, date, error, and boolean cells, a fast `i64` map for
+/// exact integer numbers (formatted once per unique value via [`fmt_i64`]),
+/// and a reusable `String` buffer fallback for fractional/extreme numbers.
+fn collect_text_counts<'a>(
+    grid: &'a Grid,
+    col_index: usize,
+) -> Result<Vec<(Cow<'a, str>, usize)>, RefineError> {
+    collect_text_counts_min(grid, col_index, 1)
+}
+
+/// Like [`collect_text_counts`], emitting only values whose total count
+/// is at least `min_cnt` so callers like [`duplicates_facet`] skip
+/// formatting and allocating singletons.
+fn collect_text_counts_min<'a>(
+    grid: &'a Grid,
+    col_index: usize,
+    min_cnt: usize,
+) -> Result<Vec<(Cow<'a, str>, usize)>, RefineError> {
+    use std::collections::hash_map::Entry;
+    check_column(grid, col_index)?;
+    let rows = grid.rows();
+    let cap_hint = rows.len().min(1024);
+    let mut counts: HashMap<Cow<'a, str>, usize> = HashMap::new();
+    let mut int_counts: HashMap<i64, usize> = HashMap::new();
+    if cap_hint > 0 {
+        if let Some(first_val) = rows
+            .iter()
+            .take(8)
+            .map(|r| r.get(col_index).expect("row width invariant").value())
+            .find(|v| !matches!(v, CellValue::Null))
+        {
+            match first_val {
+                CellValue::Number(n) if f64_to_exact_i64(*n).is_some() => {
+                    int_counts.reserve(cap_hint);
+                }
+                _ => counts.reserve(cap_hint),
+            }
+        }
+    }
+    let mut num_buf = String::new();
+    let mut stack_buf = [0u8; 24];
+    for row in rows {
+        // The row-width invariant guarantees the cell exists.
+        let val = row
+            .get(col_index)
+            .expect("row width invariant")
+            .value();
+        match val {
+            CellValue::Null => continue,
+            CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => {
+                match counts.entry(Cow::Borrowed(s.as_str())) {
+                    Entry::Occupied(mut occ) => *occ.get_mut() += 1,
+                    Entry::Vacant(vac) => {
+                        vac.insert(1);
+                    }
+                }
+            }
+            CellValue::Boolean(b) => {
+                let txt = if *b { "true" } else { "false" };
+                *counts.entry(Cow::Borrowed(txt)).or_insert(0) += 1;
+            }
+            CellValue::Number(n) => {
+                if let Some(iv) = f64_to_exact_i64(*n) {
+                    *int_counts.entry(iv).or_insert(0) += 1;
+                } else {
+                    num_buf.clear();
+                    let _ = write!(&mut num_buf, "{n}");
+                    if let Some(cnt) = counts.get_mut(num_buf.as_str()) {
+                        *cnt += 1;
+                    } else {
+                        counts.insert(Cow::Owned(num_buf.clone()), 1);
+                    }
+                }
+            }
+        }
+    }
+    if int_counts.is_empty() {
+        if min_cnt <= 1 {
+            return Ok(counts.into_iter().collect());
+        }
+        return Ok(counts
+            .into_iter()
+            .filter(|&(_, cnt)| cnt >= min_cnt)
+            .collect());
+    }
+    if counts.is_empty() {
+        let mut items = Vec::with_capacity(if min_cnt <= 1 { int_counts.len() } else { 0 });
+        for (iv, cnt) in int_counts {
+            if cnt < min_cnt {
+                continue;
+            }
+            let txt = fmt_i64(iv, &mut stack_buf);
+            items.push((Cow::Owned(txt.to_owned()), cnt));
+        }
+        return Ok(items);
+    }
+    for (iv, cnt) in int_counts {
+        let txt = fmt_i64(iv, &mut stack_buf);
+        if let Some(existing) = counts.get_mut(txt) {
+            *existing += cnt;
+        } else {
+            counts.insert(Cow::Owned(txt.to_owned()), cnt);
+        }
+    }
+    if min_cnt <= 1 {
+        Ok(counts.into_iter().collect())
+    } else {
+        Ok(counts
+            .into_iter()
+            .filter(|&(_, cnt)| cnt >= min_cnt)
+            .collect())
+    }
+}
+
 /// Computes the text facet of the column at `col_index`: a list of
 /// `(value, count)` pairs over all rows, where each non-null cell
 /// contributes its rendered value (via [`CellValue`]'s `Display`
@@ -81,22 +262,46 @@ pub fn text_facet(
     grid: &Grid,
     col_index: usize,
 ) -> Result<Vec<(String, usize)>, RefineError> {
-    check_column(grid, col_index)?;
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for row in grid.rows() {
-        // The row-width invariant guarantees the cell exists.
-        let value = row
-            .get(col_index)
-            .expect("row width invariant")
-            .value();
-        if value.is_null() {
-            continue;
+    let mut items = collect_text_counts(grid, col_index)?;
+    items.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(items
+        .into_iter()
+        .map(|(value, count)| (value.into_owned(), count))
+        .collect())
+}
+
+/// Zero-allocation scalar accumulator for finite numeric facet values.
+struct NumericAccumulator {
+    count: usize,
+    min: f64,
+    max: f64,
+    sum: f64,
+}
+
+impl NumericAccumulator {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            sum: 0.0,
         }
-        *counts.entry(value.to_string()).or_insert(0) += 1;
     }
-    let mut items: Vec<(String, usize)> = counts.into_iter().collect();
-    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(items)
+
+    #[inline]
+    fn push(&mut self, value: f64) {
+        self.count += 1;
+        self.min = self.min.min(value);
+        self.max = self.max.max(value);
+        self.sum += value;
+    }
+}
+
+/// Maps a finite value into its equal-width bucket index within `[0, n)`.
+#[inline]
+fn bucket_idx(val: f64, min: f64, width: f64, n: usize) -> usize {
+    let idx = ((val - min) / width).floor() as isize;
+    idx.clamp(0, n as isize - 1) as usize
 }
 
 /// Computes the numeric facet of the column at `col_index` with the
@@ -123,38 +328,50 @@ pub fn numeric_facet_with_buckets(
 ) -> Result<NumericFacetStats, RefineError> {
     check_column(grid, col_index)?;
 
-    let mut values: Vec<f64> = Vec::new();
+    let rows = grid.rows();
+    let mut acc = NumericAccumulator::new();
     let mut null_count = 0usize;
     let mut non_numeric_count = 0usize;
-    for row in grid.rows() {
+    for row in rows {
         let value = row
             .get(col_index)
             .expect("row width invariant")
             .value();
         match value {
             CellValue::Null => null_count += 1,
-            CellValue::Number(n) if n.is_finite() => values.push(*n),
+            CellValue::Number(n) if n.is_finite() => acc.push(*n),
             _ => non_numeric_count += 1,
         }
     }
-    Ok(stats_from_values(
-        &values,
+    Ok(finish_num_stats(
+        &acc,
         null_count,
         non_numeric_count,
         bucket_count,
+        |min, width, n, cnts| {
+            for row in rows {
+                if let CellValue::Number(val) =
+                    row.get(col_index).expect("row width invariant").value()
+                {
+                    if val.is_finite() {
+                        cnts[bucket_idx(*val, min, width, n)] += 1;
+                    }
+                }
+            }
+        },
     ))
 }
 
-/// Computes the statistics over collected numeric values, shared by
-/// the numeric facet and the best-score facet.
-fn stats_from_values(
-    values: &[f64],
+/// Finalizes [`NumericFacetStats`] from scalar stats and a second-pass
+/// bucket filler, avoiding an `O(rows)` `Vec<f64>` allocation.
+fn finish_num_stats(
+    acc: &NumericAccumulator,
     null_count: usize,
     non_numeric_count: usize,
     bucket_count: usize,
+    fill: impl FnOnce(f64, f64, usize, &mut [usize]),
 ) -> NumericFacetStats {
-    let count = values.len();
-    if count == 0 {
+    if acc.count == 0 {
         return NumericFacetStats {
             count: 0,
             null_count,
@@ -166,20 +383,40 @@ fn stats_from_values(
         };
     }
 
-    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-    let max = values
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
-    let mean = values.iter().sum::<f64>() / count as f64;
-
-    let buckets = build_buckets(values, min, max, bucket_count.max(1));
+    let n = bucket_count.max(1);
+    let mean = acc.sum / acc.count as f64;
+    let buckets = if acc.min == acc.max || n == 1 {
+        vec![(acc.min, acc.max, acc.count)]
+    } else {
+        let width = (acc.max - acc.min) / n as f64;
+        let mut stack_cnts = [0usize; 64];
+        let mut heap_cnts;
+        let cnts: &mut [usize] = if n <= stack_cnts.len() {
+            &mut stack_cnts[..n]
+        } else {
+            heap_cnts = vec![0usize; n];
+            &mut heap_cnts[..]
+        };
+        fill(acc.min, width, n, cnts);
+        (0..n)
+            .map(|i| {
+                let lo = acc.min + i as f64 * width;
+                // Make the last bucket's upper bound exactly `max`.
+                let hi = if i == n - 1 {
+                    acc.max
+                } else {
+                    acc.min + (i + 1) as f64 * width
+                };
+                (lo, hi, cnts[i])
+            })
+            .collect()
+    };
     NumericFacetStats {
-        count,
+        count: acc.count,
         null_count,
         non_numeric_count,
-        min,
-        max,
+        min: acc.min,
+        max: acc.max,
         mean,
         buckets,
     }
@@ -285,47 +522,34 @@ pub fn best_score_facet_with_buckets(
     bucket_count: usize,
 ) -> Result<NumericFacetStats, RefineError> {
     check_column(grid, col_index)?;
-    let mut values: Vec<f64> = Vec::new();
+    let rows = grid.rows();
+    let mut acc = NumericAccumulator::new();
     let mut null_count = 0usize;
     let mut non_numeric_count = 0usize;
-    for row in grid.rows() {
+    for row in rows {
         let cell = row.get(col_index).expect("row width invariant");
         match cell.recon().and_then(|recon| recon.best_candidate()) {
-            Some(candidate) if candidate.score.is_finite() => values.push(candidate.score),
+            Some(candidate) if candidate.score.is_finite() => acc.push(candidate.score),
             Some(_) => non_numeric_count += 1,
             None => null_count += 1,
         }
     }
-    Ok(stats_from_values(
-        &values,
+    Ok(finish_num_stats(
+        &acc,
         null_count,
         non_numeric_count,
         bucket_count,
+        |min, width, n, cnts| {
+            for row in rows {
+                let cell = row.get(col_index).expect("row width invariant");
+                if let Some(candidate) = cell.recon().and_then(|recon| recon.best_candidate()) {
+                    if candidate.score.is_finite() {
+                        cnts[bucket_idx(candidate.score, min, width, n)] += 1;
+                    }
+                }
+            }
+        },
     ))
-}
-
-/// Builds `n` equal-width buckets over `[min, max]`, or a single
-/// degenerate bucket when `min == max`.
-fn build_buckets(values: &[f64], min: f64, max: f64, n: usize) -> Vec<(f64, f64, usize)> {
-    if min == max {
-        return vec![(min, max, values.len())];
-    }
-    let width = (max - min) / n as f64;
-    let mut counts = vec![0usize; n];
-    for &v in values {
-        // Clamp so the maximum value lands in the last bucket.
-        let idx = ((v - min) / width).floor() as isize;
-        let idx = idx.clamp(0, n as isize - 1) as usize;
-        counts[idx] += 1;
-    }
-    (0..n)
-        .map(|i| {
-            let lo = min + i as f64 * width;
-            // Make the last bucket's upper bound exactly `max`.
-            let hi = if i == n - 1 { max } else { min + (i + 1) as f64 * width };
-            (lo, hi, counts[i])
-        })
-        .collect()
 }
 
 /// Searches every cell of the grid for `query` (#213): a
@@ -345,17 +569,47 @@ pub fn cross_column_search(grid: &Grid, query: &str) -> Vec<(usize, usize, Strin
     if query.is_empty() {
         return Vec::new();
     }
-    let needle = query.to_lowercase();
+    let needle = if query.is_ascii() {
+        query.to_ascii_lowercase()
+    } else {
+        query.to_lowercase()
+    };
+    let needle_is_ascii = needle.is_ascii();
+    let needle_bytes = needle.as_bytes();
     let mut hits = Vec::new();
+    let mut stack_buf = [0u8; 24];
+    let mut num_buf = String::new();
+    let mut lower_buf = String::new();
     for (row_index, row) in grid.rows().iter().enumerate() {
         for (col_index, cell) in row.cells().iter().enumerate() {
-            let value = cell.value();
-            if value.is_null() {
-                continue;
-            }
-            let rendered = value.to_string();
-            if rendered.to_lowercase().contains(&needle) {
-                hits.push((row_index, col_index, rendered));
+            let text: &str = match cell.value() {
+                CellValue::Null => continue,
+                CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => s.as_str(),
+                CellValue::Boolean(b) => {
+                    if *b {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                }
+                CellValue::Number(n) => {
+                    if let Some(s) = fmt_f64_int(*n, &mut stack_buf) {
+                        s
+                    } else {
+                        num_buf.clear();
+                        let _ = write!(&mut num_buf, "{n}");
+                        num_buf.as_str()
+                    }
+                }
+            };
+            let matched = if needle_is_ascii && text.is_ascii() {
+                crate::search::contains_ascii_ignore_case(text.as_bytes(), needle_bytes)
+            } else {
+                crate::search::fill_lowercase(text, &mut lower_buf);
+                lower_buf.contains(needle.as_str())
+            };
+            if matched {
+                hits.push((row_index, col_index, text.to_owned()));
             }
         }
     }
@@ -460,10 +714,15 @@ pub fn text_facet_with_labels(
     col_index: usize,
     labels: &FacetValueLabels,
 ) -> Result<Vec<(String, usize)>, RefineError> {
-    Ok(text_facet(grid, col_index)?
+    let mut items = collect_text_counts(grid, col_index)?;
+    items.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(items
         .into_iter()
         .map(|(value, count)| {
-            let shown = labels.get(&value).unwrap_or(value.as_str()).to_string();
+            let shown = match labels.get(value.as_ref()) {
+                Some(label) => label.to_string(),
+                None => value.into_owned(),
+            };
             (shown, count)
         })
         .collect())
@@ -495,6 +754,24 @@ impl BlankFacetStats {
 ///
 /// OpenRefine's "blank" concept distinguishes null from empty string;
 /// this facet surfaces all three states plus the non-blank count.
+/// Returns `true` when `s` is whitespace-only according to `char::is_whitespace`,
+/// scanning raw ASCII bytes first and falling back to `str::trim` only on
+/// non-ASCII bytes or vertical tab (`0x0b`).
+#[inline]
+fn is_blank_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for &b in bytes {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b < 0x80 && b != 0x0b {
+            return false;
+        }
+        return s.trim().is_empty();
+    }
+    true
+}
+
 pub fn blank_facet(
     grid: &Grid,
     col_index: usize,
@@ -502,14 +779,21 @@ pub fn blank_facet(
     check_column(grid, col_index)?;
     let mut stats = BlankFacetStats::default();
     for row in grid.rows() {
-        let value = row
+        let val = row
             .get(col_index)
             .expect("row width invariant")
             .value();
-        match value {
+        match val {
             CellValue::Null => stats.null_count += 1,
-            CellValue::String(s) if s.is_empty() => stats.empty_count += 1,
-            CellValue::String(s) if s.trim().is_empty() => stats.whitespace_count += 1,
+            CellValue::String(s) => {
+                if s.is_empty() {
+                    stats.empty_count += 1;
+                } else if is_blank_str(s) {
+                    stats.whitespace_count += 1;
+                } else {
+                    stats.non_blank_count += 1;
+                }
+            }
             _ => stats.non_blank_count += 1,
         }
     }
@@ -523,8 +807,12 @@ pub fn duplicates_facet(
     grid: &Grid,
     col_index: usize,
 ) -> Result<Vec<(String, usize)>, RefineError> {
-    let all = text_facet(grid, col_index)?;
-    Ok(all.into_iter().filter(|(_, count)| *count > 1).collect())
+    let mut items = collect_text_counts_min(grid, col_index, 2)?;
+    items.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(items
+        .into_iter()
+        .map(|(val, cnt)| (val.into_owned(), cnt))
+        .collect())
 }
 
 /// Computes the word facet of a column: splits each non-null string
@@ -538,23 +826,70 @@ pub fn word_facet(
     col_index: usize,
 ) -> Result<Vec<(String, usize)>, RefineError> {
     check_column(grid, col_index)?;
-    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut counts: HashMap<Cow<'_, str>, usize> = HashMap::new();
+    let mut num_buf = String::new();
+    let mut stack_buf = [0u8; 24];
     for row in grid.rows() {
         let value = row
             .get(col_index)
             .expect("row width invariant")
             .value();
-        if value.is_null() {
-            continue;
-        }
-        let text = value.to_string();
-        for word in text.split_whitespace() {
-            *counts.entry(word.to_string()).or_insert(0) += 1;
+        match value {
+            CellValue::Null => continue,
+            CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => {
+                for word in s.split_whitespace() {
+                    *counts.entry(Cow::Borrowed(word)).or_insert(0) += 1;
+                }
+            }
+            CellValue::Boolean(b) => {
+                let word = if *b { "true" } else { "false" };
+                *counts.entry(Cow::Borrowed(word)).or_insert(0) += 1;
+            }
+            CellValue::Number(n) => {
+                if let Some(word) = fmt_f64_int(*n, &mut stack_buf) {
+                    if let Some(count) = counts.get_mut(word) {
+                        *count += 1;
+                    } else {
+                        counts.insert(Cow::Owned(word.to_owned()), 1);
+                    }
+                } else {
+                    num_buf.clear();
+                    let _ = write!(&mut num_buf, "{n}");
+                    for word in num_buf.split_whitespace() {
+                        if let Some(count) = counts.get_mut(word) {
+                            *count += 1;
+                        } else {
+                            counts.insert(Cow::Owned(word.to_string()), 1);
+                        }
+                    }
+                }
+            }
         }
     }
-    let mut items: Vec<(String, usize)> = counts.into_iter().collect();
-    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(items)
+    let mut items: Vec<(Cow<'_, str>, usize)> = counts.into_iter().collect();
+    items.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(items
+        .into_iter()
+        .map(|(word, count)| (word.into_owned(), count))
+        .collect())
+}
+
+/// Returns the rendered byte length of a non-null cell value (or `None` for `Null`).
+#[inline]
+fn cell_txt_len(value: &CellValue, stack_buf: &mut [u8; 24], num_buf: &mut String) -> Option<usize> {
+    match value {
+        CellValue::Null => None,
+        CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => Some(s.len()),
+        CellValue::Boolean(b) => Some(if *b { 4 } else { 5 }),
+        CellValue::Number(n) => match fmt_f64_int(*n, stack_buf) {
+            Some(s) => Some(s.len()),
+            None => {
+                num_buf.clear();
+                let _ = write!(num_buf, "{n}");
+                Some(num_buf.len())
+            }
+        },
+    }
 }
 
 /// Computes the text-length facet of a column: numeric statistics over
@@ -568,19 +903,38 @@ pub fn text_length_facet(
     col_index: usize,
 ) -> Result<NumericFacetStats, RefineError> {
     check_column(grid, col_index)?;
-    let mut values: Vec<f64> = Vec::new();
+    let rows = grid.rows();
+    let mut acc = NumericAccumulator::new();
     let mut null_count = 0usize;
-    for row in grid.rows() {
+    let mut num_buf = String::new();
+    let mut stack_buf = [0u8; 24];
+    for row in rows {
         let value = row
             .get(col_index)
             .expect("row width invariant")
             .value();
-        match value {
-            CellValue::Null => null_count += 1,
-            other => values.push(other.to_string().len() as f64),
+        match cell_txt_len(value, &mut stack_buf, &mut num_buf) {
+            Some(len) => acc.push(len as f64),
+            None => null_count += 1,
         }
     }
-    Ok(stats_from_values(&values, null_count, 0, DEFAULT_BUCKET_COUNT))
+    Ok(finish_num_stats(
+        &acc,
+        null_count,
+        0,
+        DEFAULT_BUCKET_COUNT,
+        |min, width, n, cnts| {
+            for row in rows {
+                let value = row
+                    .get(col_index)
+                    .expect("row width invariant")
+                    .value();
+                if let Some(len) = cell_txt_len(value, &mut stack_buf, &mut num_buf) {
+                    cnts[bucket_idx(len as f64, min, width, n)] += 1;
+                }
+            }
+        },
+    ))
 }
 
 fn check_column(grid: &Grid, col_index: usize) -> Result<(), RefineError> {
@@ -678,12 +1032,20 @@ pub fn hidden_char_facet(
     let mut stats = HiddenCharFacetStats::default();
     for row in grid.rows() {
         let value = row.get(col_index).expect("row width invariant").value();
-        if value.is_null() {
-            stats.null_count += 1;
-        } else if value.to_string().chars().any(is_hidden_char) {
-            stats.with_hidden += 1;
-        } else {
-            stats.without_hidden += 1;
+        match value {
+            CellValue::Null => stats.null_count += 1,
+            CellValue::String(s) | CellValue::Error(s) => {
+                if s.chars().any(is_hidden_char) {
+                    stats.with_hidden += 1;
+                } else {
+                    stats.without_hidden += 1;
+                }
+            }
+            // Dates are validated ASCII ISO-8601; booleans and numbers
+            // always render to printable ASCII without control/format chars.
+            CellValue::Date(_) | CellValue::Boolean(_) | CellValue::Number(_) => {
+                stats.without_hidden += 1;
+            }
         }
     }
     Ok(stats)
@@ -759,8 +1121,9 @@ mod tests {
         Grid::with_rows(cm, rows).unwrap()
     }
 
+    // text facet counts values and sorts by count then value
     #[test]
-    fn text_facet_counts_values_and_sorts_by_count_then_value() {
+    fn text_fct_cnts_vals_sorts_cnt_then_val() {
         let g = grid_with(
             "city",
             vec![
@@ -782,8 +1145,9 @@ mod tests {
         );
     }
 
+    // text facet skips null but counts other types via display
     #[test]
-    fn text_facet_skips_null_but_counts_other_types_via_display() {
+    fn text_fct_skips_null_but_cnts_other_types() {
         let g = grid_with(
             "mixed",
             vec![
@@ -814,8 +1178,9 @@ mod tests {
         assert_eq!(total, 6);
     }
 
+    // text facet empty grid and all null column
     #[test]
-    fn text_facet_empty_grid_and_all_null_column() {
+    fn text_fct_emp_grid_and_all_null_col() {
         let empty = grid_with("c", vec![]);
         assert_eq!(text_facet(&empty, 0).unwrap(), vec![]);
 
@@ -862,8 +1227,9 @@ mod tests {
         assert_eq!(total, stats.count);
     }
 
+    // numeric facet separates null and non numeric counts
     #[test]
-    fn numeric_facet_separates_null_and_non_numeric_counts() {
+    fn num_fct_separates_null_and_non_num_cnts() {
         let g = grid_with(
             "n",
             vec![
@@ -887,8 +1253,9 @@ mod tests {
         assert_eq!(total, 2);
     }
 
+    // numeric facet empty grid and all null column
     #[test]
-    fn numeric_facet_empty_grid_and_all_null_column() {
+    fn num_fct_emp_grid_and_all_null_col() {
         let empty = grid_with("n", vec![]);
         let stats = numeric_facet(&empty, 0).unwrap();
         assert_eq!(stats.count, 0);
@@ -905,8 +1272,9 @@ mod tests {
         assert!(stats.buckets.is_empty());
     }
 
+    // numeric facet single value yields one degenerate bucket
     #[test]
-    fn numeric_facet_single_value_yields_one_degenerate_bucket() {
+    fn num_fct_single_val_yields_one_degenerate() {
         let g = grid_with("n", vec![CellValue::number(7.0), CellValue::number(7.0)]);
         let stats = numeric_facet(&g, 0).unwrap();
         assert_eq!(stats.count, 2);
@@ -916,8 +1284,9 @@ mod tests {
         assert_eq!(stats.buckets, vec![(7.0, 7.0, 2)]);
     }
 
+    // numeric facet default bucket count is ten
     #[test]
-    fn numeric_facet_default_bucket_count_is_ten() {
+    fn num_fct_dfl_bucket_cnt_is_ten() {
         let values: Vec<CellValue> = (0..100).map(|i| CellValue::number(i as f64)).collect();
         let g = grid_with("n", values);
         let stats = numeric_facet(&g, 0).unwrap();
@@ -929,16 +1298,18 @@ mod tests {
         assert_eq!(stats.buckets[0].2, 10);
     }
 
+    // numeric facet bucket count is clamped to one
     #[test]
-    fn numeric_facet_bucket_count_is_clamped_to_one() {
+    fn num_fct_bucket_cnt_is_clamped_to_one() {
         let g = grid_with("n", vec![CellValue::number(1.0), CellValue::number(2.0)]);
         let stats = numeric_facet_with_buckets(&g, 0, 0).unwrap();
         assert_eq!(stats.buckets.len(), 1);
         assert_eq!(stats.buckets[0].2, 2);
     }
 
+    // numeric facet rejects out of bounds column
     #[test]
-    fn numeric_facet_rejects_out_of_bounds_column() {
+    fn numeric_facet_rejects_oob_column() {
         let g = grid_with("n", vec![CellValue::number(1.0)]);
         assert!(matches!(
             numeric_facet(&g, 5).unwrap_err(),
@@ -1031,8 +1402,9 @@ mod tests {
         ));
     }
 
+    // best score facet stats over best candidate scores
     #[test]
-    fn best_score_facet_stats_over_best_candidate_scores() {
+    fn best_score_fct_stats_over_best_candidate() {
         let mut g = grid_with("c", vec![CellValue::Null; 4]);
         // Best candidate scores: 100 (first of two) and 50.
         set_recon(&mut g, 0, recon_with_candidates(&[100.0, 60.0]));
@@ -1053,8 +1425,9 @@ mod tests {
         );
     }
 
+    // best score facet counts non finite and handles empty
     #[test]
-    fn best_score_facet_counts_non_finite_and_handles_empty() {
+    fn best_score_fct_cnts_non_finite_hnd_emp() {
         let mut g = grid_with("c", vec![CellValue::Null; 2]);
         set_recon(&mut g, 0, recon_with_candidates(&[f64::NAN]));
         // Row 1: no recon data.
@@ -1076,8 +1449,9 @@ mod tests {
         ));
     }
 
+    // boolean facet counts true false null and other
     #[test]
-    fn boolean_facet_counts_true_false_null_and_other() {
+    fn boolean_fct_cnts_true_false_null_other() {
         let g = grid_with(
             "flag",
             vec![
@@ -1104,8 +1478,9 @@ mod tests {
         );
     }
 
+    // boolean facet all boolean empty and out of bounds
     #[test]
-    fn boolean_facet_all_boolean_empty_and_out_of_bounds() {
+    fn boolean_facet_all_boolean_empty_and_oob() {
         let g = grid_with(
             "flag",
             vec![CellValue::boolean(true), CellValue::boolean(true)],
@@ -1148,8 +1523,9 @@ mod tests {
         Grid::with_rows(cm, rows).unwrap()
     }
 
+    // cross column search matches across columns case insensitively
     #[test]
-    fn cross_column_search_matches_across_columns_case_insensitively() {
+    fn cross_col_search_match_across_cols_case() {
         let g = two_col_grid();
         // "france" matches the country column of rows 0 and 1 despite
         // the different case; results are in row-major order.
@@ -1167,8 +1543,9 @@ mod tests {
         );
     }
 
+    // cross column search matches rendered non string cells and skips nulls
     #[test]
-    fn cross_column_search_matches_rendered_non_string_cells_and_skips_nulls() {
+    fn cross_col_search_match_rendered_non_txt() {
         let g = two_col_grid();
         // The number 30 matches through its rendered text; the null
         // cell of row 2 never matches (an empty query aside).
@@ -1182,10 +1559,73 @@ mod tests {
         assert!(cross_column_search(&empty, "x").is_empty());
     }
 
+    // cross column search unicode and number parity
+    #[test]
+    fn cross_col_search_uni_and_num_parity() {
+        let cm = ColumnModel::new(vec!["a".to_string(), "b".to_string()]).unwrap();
+        let rows = vec![
+            Row::from_values(vec![
+                CellValue::string("Café"),
+                CellValue::string("kelvin \u{212A}"),
+            ]),
+            Row::from_values(vec![CellValue::Number(-0.0), CellValue::Number(12.5)]),
+            Row::from_values(vec![CellValue::Boolean(false), CellValue::error("BOOM")]),
+        ];
+        let g = Grid::with_rows(cm, rows).unwrap();
+
+        assert_eq!(
+            cross_column_search(&g, "CAFÉ"),
+            vec![(0, 0, "Café".to_string())]
+        );
+        assert_eq!(
+            cross_column_search(&g, "k"),
+            vec![(0, 1, "kelvin \u{212A}".to_string())]
+        );
+        assert_eq!(
+            cross_column_search(&g, "-0"),
+            vec![(1, 0, "-0".to_string())]
+        );
+        assert_eq!(
+            cross_column_search(&g, "12.5"),
+            vec![(1, 1, "12.5".to_string())]
+        );
+        assert_eq!(
+            cross_column_search(&g, "FALSE"),
+            vec![(2, 0, "false".to_string())]
+        );
+        assert_eq!(
+            cross_column_search(&g, "boom"),
+            vec![(2, 1, "BOOM".to_string())]
+        );
+    }
+
+    // blank facet handles ascii and unicode whitespace
+    #[test]
+    fn blank_fct_hnd_ascii_and_uni_ws() {
+        let g = grid_with(
+            "s",
+            vec![
+                CellValue::Null,
+                CellValue::string(""),
+                CellValue::string("   \t\n"),
+                CellValue::string("\u{00A0}"),
+                CellValue::string("hello"),
+                CellValue::string(" leading"),
+                CellValue::string("é"),
+            ],
+        );
+        let stats = blank_facet(&g, 0).unwrap();
+        assert_eq!(stats.null_count, 1);
+        assert_eq!(stats.empty_count, 1);
+        assert_eq!(stats.whitespace_count, 2);
+        assert_eq!(stats.non_blank_count, 3);
+    }
+
     // ----- facet value labels (#1011) ----------------------------------------
 
+    // facet value labels set get remove and json round trip
     #[test]
-    fn facet_value_labels_set_get_remove_and_json_round_trip() {
+    fn fct_val_lbls_set_get_remove_and_json_rt() {
         let mut labels = FacetValueLabels::new();
         assert!(labels.is_empty());
         labels.set("US", "United States");
@@ -1209,8 +1649,9 @@ mod tests {
         assert!(FacetValueLabels::from_json(&serde_json::json!({"US": 5})).is_err());
     }
 
+    // text facet with labels overlays display strings only
     #[test]
-    fn text_facet_with_labels_overlays_display_strings_only() {
+    fn text_fct_lbls_overlays_display_txts() {
         let g = grid_with(
             "country",
             vec![
@@ -1290,8 +1731,9 @@ mod tests {
         ));
     }
 
+    // hidden char facet counts control and format characters
     #[test]
-    fn hidden_char_facet_counts_control_and_format_characters() {
+    fn hidden_char_fct_cnts_control_and_fmt_chs() {
         // #5207 (REFINErs extension).
         let g = grid_with(
             "c",
@@ -1419,8 +1861,9 @@ mod tests {
         assert!(words.is_empty());
     }
 
+    // text length facet measures string lengths
     #[test]
-    fn text_length_facet_measures_string_lengths() {
+    fn text_len_fct_measures_txt_lens() {
         let g = grid_with(
             "c",
             vec![
@@ -1438,8 +1881,9 @@ mod tests {
         assert!((stats.mean - 4.0).abs() < 0.01);
     }
 
+    // text length facet numbers use rendered length
     #[test]
-    fn text_length_facet_numbers_use_rendered_length() {
+    fn text_len_fct_nums_use_rendered_len() {
         let g = grid_with(
             "c",
             vec![
@@ -1532,5 +1976,56 @@ mod tests {
         assert_eq!(star_stats.starred, 1);
         assert_eq!(flag_stats.flagged, 0);
         assert_eq!(flag_stats.unflagged, 1);
+    }
+
+    // blank facet handles ascii ws, vtab, nbsp, and mixed strings
+    #[test]
+    fn blank_fct_handles_ws_edge_cases() {
+        let g = grid_with(
+            "notes",
+            vec![
+                CellValue::Null,
+                CellValue::string(""),
+                CellValue::string("   \t\r\n"),
+                CellValue::string("\x0b"),
+                CellValue::string("\u{00A0} "),
+                CellValue::string("  abc"),
+                CellValue::string(" \x0b x"),
+                CellValue::string(" \u{00A0}z"),
+                CellValue::number(0.0),
+            ],
+        );
+        let sts = blank_facet(&g, 0).unwrap();
+        assert_eq!(sts.null_count, 1);
+        assert_eq!(sts.empty_count, 1);
+        assert_eq!(sts.whitespace_count, 3);
+        assert_eq!(sts.non_blank_count, 4);
+    }
+
+    // duplicates facet skips singletons on int and mixed columns
+    #[test]
+    fn dup_fct_skips_singletons_int_mixed() {
+        let ints = grid_with(
+            "n",
+            vec![
+                CellValue::number(1.0),
+                CellValue::number(2.0),
+                CellValue::number(2.0),
+                CellValue::number(3.0),
+                CellValue::number(2.0),
+            ],
+        );
+        assert_eq!(duplicates_facet(&ints, 0).unwrap(), vec![("2".to_string(), 3)]);
+
+        let mixed = grid_with(
+            "m",
+            vec![
+                CellValue::number(7.0),
+                CellValue::string("7"),
+                CellValue::string("only"),
+                CellValue::Null,
+            ],
+        );
+        assert_eq!(duplicates_facet(&mixed, 0).unwrap(), vec![("7".to_string(), 2)]);
     }
 }

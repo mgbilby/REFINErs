@@ -675,8 +675,9 @@ mod tests {
         ));
     }
 
+    // constructor rejects duplicate target names
     #[test]
-    fn constructor_rejects_duplicate_target_names() {
+    fn constructor_rej_dup_target_names() {
         let g = sample_grid();
         let mut props = properties();
         props[1].target_column_name = "dob".to_string();
@@ -688,8 +689,9 @@ mod tests {
         }
     }
 
+    // constructor rejects a target name colliding with an existing column
     #[test]
-    fn constructor_rejects_a_target_name_colliding_with_an_existing_column() {
+    fn constructor_rej_target_name_colliding() {
         let g = sample_grid();
         let mut props = properties();
         props[0].target_column_name = "age".to_string();
@@ -724,8 +726,9 @@ mod tests {
         assert_eq!(op.service_url, "https://wikidata.example/recon");
     }
 
+    // apply adds the columns after the reconciled column
     #[test]
-    fn apply_adds_the_columns_after_the_reconciled_column() {
+    fn apply_adds_cols_post_reconciled_col() {
         let mut g = sample_grid();
         let op = DataExtendOperation::data_extend_with_data(&g, 0, properties(), fetched_rows())
             .unwrap();
@@ -786,8 +789,9 @@ mod tests {
         assert_eq!(g.row(1).unwrap().get(2).unwrap().value(), &CellValue::Null);
     }
 
+    // apply shifts the key column index and revert restores it
     #[test]
-    fn apply_shifts_the_key_column_index_and_revert_restores_it() {
+    fn apply_shifts_key_col_idx_revert_restores() {
         let mut g = sample_grid();
         g.column_model_mut().set_key_column_index(1).unwrap();
         let original = g.clone();
@@ -836,8 +840,9 @@ mod tests {
         assert_eq!(g, applied);
     }
 
+    // apply fails without mutating when the grid changed
     #[test]
-    fn apply_fails_without_mutating_when_the_grid_changed() {
+    fn apply_fails_wo_mutating_grid_changed() {
         let mut g = sample_grid();
         let op = DataExtendOperation::data_extend_with_data(&g, 0, properties(), fetched_rows())
             .unwrap();
@@ -853,8 +858,9 @@ mod tests {
         assert_eq!(g, before);
     }
 
+    // revert fails without mutating when the grid changed
     #[test]
-    fn revert_fails_without_mutating_when_the_grid_changed() {
+    fn revert_fails_wo_mutating_grid_changed() {
         let mut g = sample_grid();
         let op = DataExtendOperation::data_extend_with_data(&g, 0, properties(), fetched_rows())
             .unwrap();
@@ -870,8 +876,9 @@ mod tests {
         assert_eq!(g, before);
     }
 
+    // cell ext data records replaces and iterates
     #[test]
-    fn cell_ext_data_records_replaces_and_iterates() {
+    fn cell_ext_data_recs_repl_and_iterates() {
         let mut ext = CellExtData::new();
         assert!(ext.is_empty());
         assert_eq!(ext.get("P569"), None);
@@ -892,8 +899,9 @@ mod tests {
         assert_eq!(entries[1].0, "P19");
     }
 
+    // cell ext data to json matches the archive shape
     #[test]
-    fn cell_ext_data_to_json_matches_the_archive_shape() {
+    fn cell_ext_data_json_match_arch_shape() {
         // The shape the archive exporter uses for old_ext_data, in
         // insertion order.
         let mut ext = CellExtData::new();
@@ -958,8 +966,9 @@ mod tests {
         );
     }
 
+    // cell ext data from json rejects malformed input
     #[test]
-    fn cell_ext_data_from_json_rejects_malformed_input() {
+    fn cell_ext_data_json_rej_malformed_input() {
         // Not an object.
         assert!(CellExtData::from_json(&serde_json::json!([1, 2])).is_err());
         assert!(CellExtData::from_json(&serde_json::json!("x")).is_err());
@@ -1005,8 +1014,9 @@ mod tests {
         g.row(r).unwrap().get(0).unwrap().ext_data().cloned()
     }
 
+    // apply populates the source cells ext data
     #[test]
-    fn apply_populates_the_source_cells_ext_data() {
+    fn apply_populates_the_src_cells_ext_data() {
         let mut g = sample_grid();
         let op = DataExtendOperation::data_extend_with_data(&g, 0, properties(), fetched_rows())
             .unwrap();
@@ -1025,8 +1035,9 @@ mod tests {
         assert_eq!(column_names(&g), vec!["name", "dob", "pob", "age"]);
     }
 
+    // apply merges with existing ext data and revert restores it
     #[test]
-    fn apply_merges_with_existing_ext_data_and_revert_restores_it() {
+    fn apply_merges_exist_ext_data_revert() {
         let mut g = sample_grid();
         // An unrelated property already fetched onto row 0's cell.
         let mut prior = CellExtData::new();
@@ -1055,8 +1066,9 @@ mod tests {
         assert_eq!(source_ext(&g, 1), None);
     }
 
+    // apply revert apply redoes the ext data identically
     #[test]
-    fn apply_revert_apply_redoes_the_ext_data_identically() {
+    fn apply_revert_apply_redoes_ext_data() {
         let mut g = sample_grid();
         let op = DataExtendOperation::data_extend_with_data(&g, 0, properties(), fetched_rows())
             .unwrap();
@@ -1072,8 +1084,9 @@ mod tests {
         assert_eq!(g, applied);
     }
 
+    // apply leaves cells without fetched values untouched
     #[test]
-    fn apply_leaves_cells_without_fetched_values_untouched() {
+    fn apply_leaves_cells_wo_fetched_vals() {
         let mut g = sample_grid();
         // No property fetched for either row: all nulls.
         let rows = vec![
@@ -1109,8 +1122,9 @@ mod tests {
         }
     }
 
+    // apply rejects crafted fetched rows dimensions without mutating
     #[test]
-    fn apply_rejects_crafted_fetched_rows_dimensions_without_mutating() {
+    fn apply_rej_crafted_fetched_rows() {
         // More rows than the grid.
         let mut g = sample_grid();
         let before = g.clone();
@@ -1156,8 +1170,9 @@ mod tests {
         assert_eq!(g, before);
     }
 
+    // apply rejects crafted insert positions without mutating
     #[test]
-    fn apply_rejects_crafted_insert_positions_without_mutating() {
+    fn apply_rej_crafted_insert_positions_wo() {
         // inserted_at beyond the grid width.
         let mut g = sample_grid();
         let before = g.clone();
@@ -1187,8 +1202,9 @@ mod tests {
         assert_eq!(g, before);
     }
 
+    // apply rejects crafted duplicate target names
     #[test]
-    fn apply_rejects_crafted_duplicate_target_names() {
+    fn apply_rej_crafted_dup_target_names() {
         // The constructor refuses these; a field-by-field crafted
         // operation must be refused by apply's own re-validation.
         let mut g = sample_grid();
@@ -1212,8 +1228,9 @@ mod tests {
         assert_eq!(g, before);
     }
 
+    // revert rejects crafted old ext data row counts without mutating
     #[test]
-    fn revert_rejects_crafted_old_ext_data_row_counts_without_mutating() {
+    fn revert_rej_crafted_old_ext_data_row_cnts() {
         let mut g = sample_grid();
         let op = DataExtendOperation::data_extend_with_data(&g, 0, properties(), fetched_rows())
             .unwrap();
@@ -1230,8 +1247,9 @@ mod tests {
         assert_eq!(g, applied);
     }
 
+    // apply stores error values as visible error cells
     #[test]
-    fn apply_stores_error_values_as_visible_error_cells() {
+    fn apply_stores_err_vals_visible_err_cells() {
         // Pinned intended behavior: a fetched Error value is data,
         // not a null — it is written as an error cell in the new
         // column and merged into the source cell's ext data (only
@@ -1261,8 +1279,9 @@ mod tests {
         assert_eq!(source_ext(&g, 1), None);
     }
 
+    // cell ext data from json caps the entry count
     #[test]
-    fn cell_ext_data_from_json_caps_the_entry_count() {
+    fn cell_ext_data_json_caps_entry_cnt() {
         // At the cap: parses (all ids distinct).
         let entries: Vec<serde_json::Value> = (0..MAX_CELL_EXT_ENTRIES)
             .map(|i| serde_json::json!({"id": format!("P{i}"), "value": i}))

@@ -1,0 +1,17 @@
+##TITLE=Synthetic Solar Analog Calibration Spectrum
+##JCAMP-DX=5.00
+##DATA TYPE=UV/VIS SPECTRUM
+##ORIGIN=Example Mountain Observatory (Synthetic)
+##OWNER=Public Domain Demo
+$$ Calibration lamp exposure taken before twilight flats
+##XUNITS=NANOMETERS
+##YUNITS=RELATIVE INTENSITY
+##FIRSTX=400.0
+##LASTX=700.0
+##NPOINTS=4
+##XYDATA=(X++(Y..Y))
+400.0 0.82
+500.0 1.00
+600.0 0.94
+700.0 0.78
+##END=

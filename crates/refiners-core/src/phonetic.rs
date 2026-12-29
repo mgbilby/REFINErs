@@ -81,88 +81,209 @@ const DM_MAX_LENGTH: usize = 6;
 /// Port of Commons Codec's `ColognePhonetic.colognePhonetic`; see the
 /// module docs for the algorithm and the documented deviations.
 pub(crate) fn cologne_phonetic(text: &str) -> String {
-    // Preprocess: uppercase, then map the capital umlauts to their
-    // base letters (mirrors ColognePhonetic.preprocess).
-    let mut input: Vec<char> = Vec::with_capacity(text.len());
-    for c in text.chars() {
-        for u in c.to_uppercase() {
-            input.push(match u {
-                '\u{00C4}' => 'A',
-                '\u{00DC}' => 'U',
-                '\u{00D6}' => 'O',
-                other => other,
-            });
-        }
+    let mut out = String::with_capacity(text.len().min(64));
+    cologne_phonetic_into(text, &mut out);
+    out
+}
+
+/// Minimal byte-output sink shared by [`cologne_phonetic_into`] (`String`)
+/// and [`cologne_phonetic_bytes_into`] (`Vec<u8>`) so both paths share the
+/// exact same logic without duplicating state-machine code or using `unsafe`.
+trait CologneSink {
+    fn clear(&mut self);
+    fn push_ascii_digit(&mut self, b: u8);
+}
+
+impl CologneSink for String {
+    #[inline]
+    fn clear(&mut self) {
+        String::clear(self);
     }
 
-    const IGNORE: char = '-';
-    let mut out = String::new();
-    let mut last_code = '/';
+    #[inline]
+    fn push_ascii_digit(&mut self, b: u8) {
+        self.push(b as char);
+    }
+}
+
+impl CologneSink for Vec<u8> {
+    #[inline]
+    fn clear(&mut self) {
+        Vec::clear(self);
+    }
+
+    #[inline]
+    fn push_ascii_digit(&mut self, b: u8) {
+        self.push(b);
+    }
+}
+
+/// Encodes `text` into `out` (cleared first), avoiding per-call `Vec<char>`
+/// and `String` allocations when callers reuse a scratch buffer.
+pub(crate) fn cologne_phonetic_into(text: &str, out: &mut String) {
+    cologne_phonetic_sink(text, out);
+}
+
+/// Byte-buffer counterpart of [`cologne_phonetic_into`]. Cologne codes are
+/// strictly ASCII digits (`b'0'..=b'8'`), so writing directly into a reusable
+/// `Vec<u8>` skips UTF-8 push checks in tight clustering loops.
+pub(crate) fn cologne_phonetic_bytes_into(text: &str, out: &mut Vec<u8>) {
+    cologne_phonetic_sink(text, out);
+}
+
+fn cologne_phonetic_sink(text: &str, out: &mut impl CologneSink) {
+    const IGNORE: u8 = b'-';
+    out.clear();
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    if n == 0 {
+        return;
+    }
+
+    let mut last_code = b'/';
     let mut last_char = IGNORE;
-    let n = input.len();
-    let mut i = 0usize;
-    while i < n {
-        let chr = input[i];
-        let next_char = if i + 1 < n { input[i + 1] } else { IGNORE };
-        i += 1;
+    let mut has_output = false;
+
+    // Single-pass ASCII fast path: cache the lookahead uppercase byte instead
+    // of scanning `text.is_ascii()` upfront and uppercasing every byte twice.
+    if bytes[0] < 0x80 {
+        let mut chr = bytes[0].to_ascii_uppercase();
+        let mut all_ascii = true;
+        for i in 0..n {
+            let next_char = if i + 1 < n {
+                let nb = bytes[i + 1];
+                if nb >= 0x80 {
+                    all_ascii = false;
+                    break;
+                }
+                nb.to_ascii_uppercase()
+            } else {
+                IGNORE
+            };
+            if chr.is_ascii_uppercase() {
+                cologne_step(
+                    out,
+                    &mut last_code,
+                    &mut last_char,
+                    &mut has_output,
+                    chr,
+                    next_char,
+                );
+            }
+            chr = next_char;
+        }
+        if all_ascii {
+            return;
+        }
+        // Non-ASCII byte encountered mid-string: restart on the streaming
+        // Unicode path so lookahead across multi-char expansions stays exact.
+        out.clear();
+        last_code = b'/';
+        last_char = IGNORE;
+        has_output = false;
+    }
+
+    // Streaming Unicode path: uppercase and fold capital umlauts with
+    // one-char lookahead, avoiding any intermediate `Vec<char>` allocation.
+    let mut it = text
+        .chars()
+        .flat_map(|c| c.to_uppercase())
+        .map(|u| match u {
+            '\u{00C4}' => 'A',
+            '\u{00DC}' => 'U',
+            '\u{00D6}' => 'O',
+            other => other,
+        });
+    let mut cur = it.next();
+    while let Some(chr) = cur {
+        let next_opt = it.next();
+        cur = next_opt;
         // Characters outside A-Z are ignored without updating
         // last_char (mirrors the Java `continue`).
         if !chr.is_ascii_uppercase() {
             continue;
         }
-        // The arm order mirrors the Java if/else chain exactly.
-        match chr {
-            'A' | 'E' | 'I' | 'J' | 'O' | 'U' | 'Y' => {
-                cologne_put(&mut out, &mut last_code, '0')
-            }
-            'B' => cologne_put(&mut out, &mut last_code, '1'),
-            'P' if next_char != 'H' => cologne_put(&mut out, &mut last_code, '1'),
-            'D' | 'T' if !matches!(next_char, 'C' | 'S' | 'Z') => {
-                cologne_put(&mut out, &mut last_code, '2')
-            }
-            'F' | 'P' | 'V' | 'W' => cologne_put(&mut out, &mut last_code, '3'),
-            'G' | 'K' | 'Q' => cologne_put(&mut out, &mut last_code, '4'),
-            'X' if !matches!(last_char, 'C' | 'K' | 'Q') => {
-                cologne_put(&mut out, &mut last_code, '4');
-                cologne_put(&mut out, &mut last_code, '8');
-            }
-            'S' | 'Z' => cologne_put(&mut out, &mut last_code, '8'),
-            'C' => {
-                if out.is_empty() {
-                    if matches!(next_char, 'A' | 'H' | 'K' | 'L' | 'O' | 'Q' | 'R' | 'U' | 'X') {
-                        cologne_put(&mut out, &mut last_code, '4');
-                    } else {
-                        cologne_put(&mut out, &mut last_code, '8');
-                    }
-                } else if matches!(last_char, 'S' | 'Z')
-                    || !matches!(next_char, 'A' | 'H' | 'K' | 'O' | 'Q' | 'U' | 'X')
-                {
-                    cologne_put(&mut out, &mut last_code, '8');
-                } else {
-                    cologne_put(&mut out, &mut last_code, '4');
-                }
-            }
-            'D' | 'T' | 'X' => cologne_put(&mut out, &mut last_code, '8'),
-            'R' => cologne_put(&mut out, &mut last_code, '7'),
-            'L' => cologne_put(&mut out, &mut last_code, '5'),
-            'M' | 'N' => cologne_put(&mut out, &mut last_code, '6'),
-            'H' => cologne_put(&mut out, &mut last_code, IGNORE),
-            _ => {}
-        }
-        last_char = chr;
+        let next_char = match next_opt {
+            Some(c) if c.is_ascii_uppercase() => c as u8,
+            _ => IGNORE,
+        };
+        cologne_step(
+            out,
+            &mut last_code,
+            &mut last_char,
+            &mut has_output,
+            chr as u8,
+            next_char,
+        );
     }
-    out
+}
+
+/// Processes one ASCII uppercase byte `chr` with lookahead `next_char`
+/// (ASCII uppercase or `b'-'`), mirroring the Java if/else chain exactly.
+#[inline]
+fn cologne_step(
+    out: &mut impl CologneSink,
+    last_code: &mut u8,
+    last_char: &mut u8,
+    has_output: &mut bool,
+    chr: u8,
+    next_char: u8,
+) {
+    match chr {
+        b'A' | b'E' | b'I' | b'J' | b'O' | b'U' | b'Y' => {
+            cologne_put(out, last_code, has_output, b'0')
+        }
+        b'B' => cologne_put(out, last_code, has_output, b'1'),
+        b'P' if next_char != b'H' => cologne_put(out, last_code, has_output, b'1'),
+        b'D' | b'T' if !matches!(next_char, b'C' | b'S' | b'Z') => {
+            cologne_put(out, last_code, has_output, b'2')
+        }
+        b'F' | b'P' | b'V' | b'W' => cologne_put(out, last_code, has_output, b'3'),
+        b'G' | b'K' | b'Q' => cologne_put(out, last_code, has_output, b'4'),
+        b'X' if !matches!(*last_char, b'C' | b'K' | b'Q') => {
+            cologne_put(out, last_code, has_output, b'4');
+            cologne_put(out, last_code, has_output, b'8');
+        }
+        b'S' | b'Z' => cologne_put(out, last_code, has_output, b'8'),
+        b'C' => {
+            if !*has_output {
+                if matches!(
+                    next_char,
+                    b'A' | b'H' | b'K' | b'L' | b'O' | b'Q' | b'R' | b'U' | b'X'
+                ) {
+                    cologne_put(out, last_code, has_output, b'4');
+                } else {
+                    cologne_put(out, last_code, has_output, b'8');
+                }
+            } else if matches!(*last_char, b'S' | b'Z')
+                || !matches!(next_char, b'A' | b'H' | b'K' | b'O' | b'Q' | b'U' | b'X')
+            {
+                cologne_put(out, last_code, has_output, b'8');
+            } else {
+                cologne_put(out, last_code, has_output, b'4');
+            }
+        }
+        b'D' | b'T' | b'X' => cologne_put(out, last_code, has_output, b'8'),
+        b'R' => cologne_put(out, last_code, has_output, b'7'),
+        b'L' => cologne_put(out, last_code, has_output, b'5'),
+        b'M' | b'N' => cologne_put(out, last_code, has_output, b'6'),
+        b'H' => cologne_put(out, last_code, has_output, b'-'),
+        _ => {}
+    }
+    *last_char = chr;
 }
 
 /// Stores one code, mirroring `CologneOutputBuffer.put`: ignored
 /// codes are never stored; a code equal to the previous code is not
 /// stored; `0` is stored only as the first entry; `last_code` tracks
 /// only stored non-`0` codes.
-fn cologne_put(out: &mut String, last_code: &mut char, code: char) {
-    let accept = code != '-';
-    let non_z = code != '0';
-    if accept && *last_code != code && (non_z || out.is_empty()) {
-        out.push(code);
+#[inline]
+fn cologne_put(out: &mut impl CologneSink, last_code: &mut u8, has_output: &mut bool, code: u8) {
+    let accept = code != b'-';
+    let non_z = code != b'0';
+    if accept && *last_code != code && (non_z || !*has_output) {
+        out.push_ascii_digit(code);
+        *has_output = true;
     }
     if non_z && accept {
         *last_code = code;
@@ -587,6 +708,45 @@ mod tests {
             ("Miyagi", "Miyako"),
         ] {
             assert_eq!(cologne_phonetic(a), cologne_phonetic(b), "{a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn cologne_into_reuses_buffer_and_matches_unicode_expansions() {
+        let mut buf = String::from("stale_prefix_must_be_cleared");
+        let mut byte_buf = b"stale_prefix_must_be_cleared".to_vec();
+        for (source, expected) in [
+            ("", ""),
+            ("h", ""),
+            ("hc", "8"),
+            ("hca", "4"),
+            ("A\u{00DF}", "08"),
+            ("P\u{00DF}", "18"),
+            ("T\u{00DF}", "8"), // TSS -> 8, 8 (deduped), 8 (deduped)
+            ("D\u{00C4}", "2"), // DA -> 2, trailing 0 dropped
+            ("\u{FB02}o", "35"), // ﬂo -> FLO -> 3, 5, trailing 0 dropped
+            ("\u{FB01}sch", "38"), // ﬁ -> FI
+            ("M\u{00FC}ller-L\u{00FC}denscheidt", "65752682"),
+            ("123 !?", ""),
+            ("a!b", "01"),
+            ("p!h", "1"), // punctuation between P and H stays in lookahead
+            ("c!a", "8"), // non-A-Z next char makes C onset '8'; trailing 0 dropped
+            ("x\u{00E9}z", "48"),
+            ("c\u{00E9}", "8"),
+            ("s\u{00DF}c", "8"),
+            ("k\u{00DF}x", "4848"), // KSSX -> 4, 8, 8(dup), 48 (X after S)
+            ("\u{00E4}bc", "018"), // non-ASCII at byte 0
+            ("abc\u{00DF}", "018"), // non-ASCII at final byte
+        ] {
+            cologne_phonetic_into(source, &mut buf);
+            cologne_phonetic_bytes_into(source, &mut byte_buf);
+            assert_eq!(buf, expected, "cologne_phonetic_into({source:?})");
+            assert_eq!(
+                byte_buf.as_slice(),
+                expected.as_bytes(),
+                "cologne_phonetic_bytes_into({source:?})"
+            );
+            assert_eq!(cologne_phonetic(source), expected, "cologne_phonetic({source:?})");
         }
     }
 

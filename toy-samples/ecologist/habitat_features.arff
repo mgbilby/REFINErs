@@ -1,0 +1,19 @@
+% Synthetic ecological plot dataset for REFINErs ARFF importer
+@relation habitat_plots
+
+@attribute plot_id string
+@attribute habitat {Upland,Wetland,Meadow,Prairie,Ravine}
+@attribute canopy_pct numeric
+@attribute soil_ph numeric
+@attribute species_richness numeric
+@attribute surveyed_date date "yyyy-MM-dd"
+
+@data
+'P-01',Upland,78.5,5.8,14,2025-05-10
+'P-02',Wetland,42.0,6.4,19,2025-05-11
+'P-03',Meadow,12.5,6.7,22,2025-05-12
+'P-04',Prairie,5.0,7.1,26,2025-05-13
+'P-05',Ravine,88.2,5.5,11,2025-05-15
+'P-06',Upland,?,5.9,13,2025-05-16
+'P-07',Meadow,15.0,6.8,20,2025-05-17
+'P-08',Wetland,39.5,6.2,17,2025-05-18

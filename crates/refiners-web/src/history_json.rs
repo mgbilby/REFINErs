@@ -362,8 +362,9 @@ mod tests {
         serde_json::to_string(&refiners_export::archive_exporter::history_to_json(history)).unwrap()
     }
 
+    // round trip through the archiver shape preserves all operations
     #[test]
-    fn round_trip_through_the_archiver_shape_preserves_all_operations() {
+    fn rt_through_archiver_shape_keep_ops() {
         let (grid, history) = full_history();
         let json = serialize(&history);
         let parsed = parse_history(&json, &grid).unwrap();
@@ -375,8 +376,9 @@ mod tests {
         assert_eq!(restored.future(), history.future());
     }
 
+    // restored history behaves identically on the real grid
     #[test]
-    fn restored_history_behaves_identically_on_the_real_grid() {
+    fn restored_hist_behaves_identically_real() {
         let (grid, history) = full_history();
         let json = serialize(&history);
         let restored = load_history(&json, &grid).unwrap();
@@ -416,8 +418,9 @@ mod tests {
         assert!(err.contains("unknown operation"), "unexpected: {err}");
     }
 
+    // parse rejects missing fields and wrong types
     #[test]
-    fn parse_rejects_missing_fields_and_wrong_types() {
+    fn parse_rej_miss_fields_and_wrong_types() {
         let grid = demo_grid();
         // Missing "new".
         let err = parse_history(
@@ -528,8 +531,9 @@ mod tests {
         assert!(parse_history(json, &grid).is_err());
     }
 
+    // date strings parse as dates and plain strings as strings
     #[test]
-    fn date_strings_parse_as_dates_and_plain_strings_as_strings() {
+    fn date_txts_parse_dates_plain_txts_txts() {
         let grid = demo_grid();
         // A canonical ISO-8601 UTC string round-trips as a Date.
         let json = "{\"past\":[{\"op\":\"set_cell\",\"row\":0,\"col\":0,\"old\":\"2024-03-05T14:30:07Z\",\"new\":null}],\"future\":[]}";
@@ -572,8 +576,9 @@ mod tests {
         assert!(!err.is_empty());
     }
 
+    // restore rejects a history inconsistent with the grid
     #[test]
-    fn restore_rejects_a_history_inconsistent_with_the_grid() {
+    fn restore_rej_hist_inconsistent_grid() {
         // A remove_column op consistent with the loaded grid (the grid
         // is the post-removal state, as a real save would be) restores
         // fine.
@@ -601,8 +606,9 @@ mod tests {
         assert!(err.contains("operation budget"), "unexpected: {err}");
     }
 
+    // load history restores old recon end to end
     #[test]
-    fn load_history_restores_old_recon_end_to_end() {
+    fn load_hist_restores_old_recon_end_to_end() {
         // A hand-written history in the exact archiver shape, covering
         // old_recon serialization. The loaded grid is the
         // post-operation state: (0,0) holds the new value with the
@@ -661,8 +667,9 @@ mod tests {
         assert!(err.contains("empty"), "unexpected: {err}");
     }
 
+    // batch inner ops count against the operation budget
     #[test]
-    fn batch_inner_ops_count_against_the_operation_budget() {
+    fn batch_inner_ops_cnt_against_op_budget() {
         let grid = demo_grid();
         let inner = "{\"op\":\"set_cell\",\"row\":0,\"col\":0,\"old\":null,\"new\":null}";
         let ops = vec![inner; MAX_HISTORY_OPS + 1];
@@ -763,8 +770,9 @@ mod tests {
         (grid, history)
     }
 
+    // transpose operations round trip through the archiver shape
     #[test]
-    fn transpose_operations_round_trip_through_the_archiver_shape() {
+    fn xpose_ops_rt_through_the_archiver_shape() {
         let (grid, history) = transpose_history();
         let json = serialize(&history);
         // The serialized shape carries both discriminators and the
@@ -782,8 +790,9 @@ mod tests {
         assert_eq!(restored.future(), history.future());
     }
 
+    // restored transpose history undoes one operation at a time
     #[test]
-    fn restored_transpose_history_undoes_one_operation_at_a_time() {
+    fn restored_xpose_hist_undoes_one_op_at() {
         let (grid, history) = transpose_history();
         let json = serialize(&history);
         let restored = load_history(&json, &grid).unwrap();
@@ -821,8 +830,9 @@ mod tests {
         assert_eq!(g2, grid);
     }
 
+    // parse rejects malformed transpose operations
     #[test]
-    fn parse_rejects_malformed_transpose_operations() {
+    fn parse_rej_malformed_xpose_ops() {
         let grid = demo_grid();
         // Missing old_grid.
         let json = "{\"past\":[{\"op\":\"transpose_rows_into_columns\",\"column\":0,\"row_count\":2}],\"future\":[]}";

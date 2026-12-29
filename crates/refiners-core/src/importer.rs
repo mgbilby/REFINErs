@@ -232,6 +232,13 @@
 //! (merge failures keep the inner importer's message after the
 //! prefix; non-`CsvParse` variants pass through unchanged).
 //!
+//! Extended archive codec audit (`.xz`, `.lzma`, `.7z`): no pure-Rust
+//! LZMA/XZ/7z crate is present in `Cargo.lock`, and pulling in
+//! C-binding crates (`xz2`/`liblzma`) or heavy un-audited decoders
+//! would violate the pure-Rust/wasm/binary-size posture. Use
+//! [`unsupported_archive_codec_msg`] to give users actionable guidance
+//! recommending `.tar.zst`, `.zst`, `.tar.gz`, or `.zip`.
+//!
 //! # RDF (`import_rdf`)
 //!
 //! Mirrors OpenRefine's `RdfTripleImporter` (Jena-based), parsed
@@ -560,6 +567,10 @@ pub fn import_csv(text: &str, options: &CsvOptions) -> Result<Grid, RefineError>
     import_csv_with_progress(text, options, None)
 }
 
+/// Minimum and maximum buffer capacity for the streaming CSV reader.
+const CSV_READ_BUF_MIN: usize = 8 * 1024;
+const CSV_READ_BUF_MAX: usize = 64 * 1024;
+
 /// Like [`import_csv`], with an optional progress callback (#4236):
 /// the callback fires once per record read, with `done` = the byte
 /// offset at which that record starts and `total` = the input's byte
@@ -576,16 +587,6 @@ pub fn import_csv_with_progress(
         return Err(limit_exceeded("input byte", MAX_IMPORT_BYTES, text.len()));
     }
 
-    let mut reader = csv::ReaderBuilder::new()
-        .delimiter(options.delimiter)
-        // Headers are handled manually below so we can validate them
-        // (empty names, duplicates) and generate names in no-header mode.
-        .has_headers(false)
-        // Allow records of varying length; ragged rows are normalized
-        // below according to the documented policy.
-        .flexible(true)
-        .from_reader(text.as_bytes());
-
     // #2199: an explicit 1-based header row selection skips the rows
     // above it (metadata rows) and takes precedence over `has_header`.
     let header_index: Option<usize> = match options.header_row {
@@ -598,118 +599,697 @@ pub fn import_csv_with_progress(
         None => None,
     };
     let has_header = header_index.is_some() || options.has_header;
-
-    let mut records: Vec<csv::StringRecord> = Vec::new();
-    let mut data_rows = 0usize;
-    let mut record_index = 0usize;
     let total_bytes = text.len() as u64;
-    for result in reader.records() {
-        let record = result.map_err(|e| RefineError::CsvParse(format!("CSV parse error: {e}")))?;
+    let mut rows: Vec<Row> = Vec::new();
+
+    let can_fast_scan =
+        options.delimiter.is_ascii() && !matches!(options.delimiter, b'"' | b'\r' | b'\n');
+    let fast_header = if has_header
+        && header_index.is_none()
+        && options.skip_data_rows == 0
+        && can_fast_scan
+    {
+        parse_csv_header_fast(text, options.delimiter)?
+    } else {
+        None
+    };
+
+    if let Some((column_model, header_start, data_start)) = fast_header {
         if let Some(cb) = progress.as_deref_mut() {
-            // The record carries its own start position (the reader
-            // itself is mutably borrowed by the records iterator).
-            let done = record.position().map(|p| p.byte()).unwrap_or(0);
-            cb(Progress::new(done, total_bytes));
+            cb(Progress::new(header_start as u64, total_bytes));
         }
-        // Master's ignoreLines: skipped records are never inspected.
-        if record_index < options.skip_data_rows {
+        let width = column_model.len();
+        let fallback_at = if let Some(cb) = progress.as_deref_mut() {
+            csv_read_rows_fast::<true>(text, data_start, &mut rows, width, options, Some(cb))?
+        } else {
+            csv_read_rows_fast::<false>(text, data_start, &mut rows, width, options, None)?
+        };
+        if let Some(offset) = fallback_at {
+            let mut record = csv::StringRecord::new();
+            let mut fb_reader = csv::ReaderBuilder::new()
+                .delimiter(options.delimiter)
+                .buffer_capacity((text.len() - offset).clamp(CSV_READ_BUF_MIN, CSV_READ_BUF_MAX))
+                .has_headers(false)
+                .flexible(true)
+                .from_reader(&text.as_bytes()[offset..]);
+            if let Some(cb) = progress {
+                csv_read_rows::<true>(
+                    &mut fb_reader,
+                    &mut record,
+                    &mut rows,
+                    width,
+                    options,
+                    text.len(),
+                    offset as u64,
+                    Some(cb),
+                )?;
+            } else {
+                csv_read_rows::<false>(
+                    &mut fb_reader,
+                    &mut record,
+                    &mut rows,
+                    width,
+                    options,
+                    text.len(),
+                    offset as u64,
+                    None,
+                )?;
+            }
+        }
+        return Grid::with_rows(column_model, rows);
+    }
+
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(options.delimiter)
+        .buffer_capacity(text.len().clamp(CSV_READ_BUF_MIN, CSV_READ_BUF_MAX))
+        // Headers are handled manually below so we can validate them
+        // (empty names, duplicates) and generate names in no-header mode.
+        .has_headers(false)
+        // Allow records of varying length; ragged rows are normalized
+        // below according to the documented policy.
+        .flexible(true)
+        .from_reader(text.as_bytes());
+
+    let mut record = csv::StringRecord::new();
+    let mut record_index = 0usize;
+
+    if has_header {
+        let mut column_model: Option<ColumnModel> = None;
+        while reader
+            .read_record(&mut record)
+            .map_err(|e| RefineError::CsvParse(format!("CSV parse error: {e}")))?
+        {
+            if let Some(cb) = progress.as_deref_mut() {
+                // The record carries its own start position (the reader
+                // itself is mutably borrowed during parsing).
+                let done = record.position().map(|p| p.byte()).unwrap_or(0);
+                cb(Progress::new(done, total_bytes));
+            }
+            // Master's ignoreLines: skipped records are never inspected.
+            if record_index < options.skip_data_rows {
+                record_index += 1;
+                continue;
+            }
+            if record.len() > MAX_COLUMNS {
+                return Err(limit_exceeded("column", MAX_COLUMNS, record.len()));
+            }
+            // Indices below count records AFTER the skipped ones.
+            let effective_index = record_index - options.skip_data_rows;
+            let is_header = match header_index {
+                Some(h) => effective_index == h,
+                None => options.has_header && effective_index == 0,
+            };
+            let before_header = match header_index {
+                Some(h) => effective_index < h,
+                None => false,
+            };
+            if before_header {
+                // Pre-header (metadata) rows are skipped entirely.
+                record_index += 1;
+                continue;
+            }
+            if is_header {
+                let names: Vec<String> = record.iter().map(str::to_owned).collect();
+                if names.iter().any(|n| n.is_empty()) {
+                    return Err(RefineError::EmptyHeader);
+                }
+                // Validates uniqueness of names and the non-empty column list.
+                let cm = ColumnModel::new(names)?;
+                column_model = Some(cm);
+                record_index += 1;
+                break;
+            }
             record_index += 1;
-            continue;
         }
-        if record.len() > MAX_COLUMNS {
-            return Err(limit_exceeded("column", MAX_COLUMNS, record.len()));
-        }
-        // Indices below count records AFTER the skipped ones.
-        let effective_index = record_index - options.skip_data_rows;
-        let is_header = match header_index {
-            Some(h) => effective_index == h,
-            None => options.has_header && effective_index == 0,
-        };
-        let before_header = match header_index {
-            Some(h) => effective_index < h,
-            None => false,
-        };
-        if !is_header && !before_header {
-            if let Some(max) = options.max_rows {
-                if data_rows >= max {
-                    break;
+        let Some(column_model) = column_model else {
+            if let Some(h) = header_index {
+                let remaining = record_index.saturating_sub(options.skip_data_rows);
+                if remaining <= h {
+                    return Err(RefineError::CsvParse(format!(
+                        "CSV parse error: header row {} not found: input has {remaining} records after skipping {}",
+                        h + 1,
+                        options.skip_data_rows
+                    )));
                 }
             }
-            if data_rows >= MAX_IMPORT_ROWS {
-                return Err(limit_exceeded("row", MAX_IMPORT_ROWS, data_rows + 1));
-            }
-            data_rows += 1;
-        }
-        // Pre-header (metadata) rows are skipped entirely.
-        if !before_header {
-            records.push(record);
-        }
-        record_index += 1;
-    }
-    if let Some(h) = header_index {
-        let remaining = record_index.saturating_sub(options.skip_data_rows);
-        if remaining <= h {
-            return Err(RefineError::CsvParse(format!(
-                "CSV parse error: header row {} not found: input has {remaining} records after skipping {}",
-                h + 1,
-                options.skip_data_rows
-            )));
-        }
-    }
-
-    let (names, data): (Vec<String>, &[csv::StringRecord]) = if has_header {
-        let Some(header) = records.first() else {
             // No records at all: ColumnModel::new rejects the empty
             // name list with EmptyColumnModel.
             return Err(RefineError::EmptyColumnModel);
         };
-        let names: Vec<String> = header.iter().map(str::to_string).collect();
-        if names.iter().any(|n| n.is_empty()) {
-            return Err(RefineError::EmptyHeader);
+        let width = column_model.len();
+        let data_start = reader.position().byte().min(text.len() as u64) as usize;
+        if can_fast_scan {
+            let fallback_at = if let Some(cb) = progress.as_deref_mut() {
+                csv_read_rows_fast::<true>(
+                    text,
+                    data_start,
+                    &mut rows,
+                    width,
+                    options,
+                    Some(cb),
+                )?
+            } else {
+                csv_read_rows_fast::<false>(text, data_start, &mut rows, width, options, None)?
+            };
+            if let Some(offset) = fallback_at {
+                let mut fb_reader = csv::ReaderBuilder::new()
+                    .delimiter(options.delimiter)
+                    .buffer_capacity(
+                        (text.len() - offset).clamp(CSV_READ_BUF_MIN, CSV_READ_BUF_MAX),
+                    )
+                    .has_headers(false)
+                    .flexible(true)
+                    .from_reader(&text.as_bytes()[offset..]);
+                if let Some(cb) = progress {
+                    csv_read_rows::<true>(
+                        &mut fb_reader,
+                        &mut record,
+                        &mut rows,
+                        width,
+                        options,
+                        text.len(),
+                        offset as u64,
+                        Some(cb),
+                    )?;
+                } else {
+                    csv_read_rows::<false>(
+                        &mut fb_reader,
+                        &mut record,
+                        &mut rows,
+                        width,
+                        options,
+                        text.len(),
+                        offset as u64,
+                        None,
+                    )?;
+                }
+            }
+        } else if let Some(cb) = progress {
+            csv_read_rows::<true>(
+                &mut reader,
+                &mut record,
+                &mut rows,
+                width,
+                options,
+                text.len(),
+                0,
+                Some(cb),
+            )?;
+        } else {
+            csv_read_rows::<false>(
+                &mut reader,
+                &mut record,
+                &mut rows,
+                width,
+                options,
+                text.len(),
+                0,
+                None,
+            )?;
         }
-        (names, &records[1..])
+        Grid::with_rows(column_model, rows)
     } else {
-        let width = records.iter().map(csv::StringRecord::len).max().unwrap_or(0);
-        let names = (1..=width).map(|i| format!("Column {i}")).collect();
-        (names, &records[..])
-    };
+        let mut skipped_all = true;
+        if options.skip_data_rows > 0 {
+            while record_index < options.skip_data_rows {
+                if !reader
+                    .read_record(&mut record)
+                    .map_err(|e| RefineError::CsvParse(format!("CSV parse error: {e}")))?
+                {
+                    skipped_all = false;
+                    break;
+                }
+                if let Some(cb) = progress.as_deref_mut() {
+                    let done = record.position().map(|p| p.byte()).unwrap_or(0);
+                    cb(Progress::new(done, total_bytes));
+                }
+                record_index += 1;
+            }
+        }
+        let max_width = if !skipped_all {
+            0
+        } else if let Some(cb) = progress {
+            csv_read_no_hdr::<true>(
+                &mut reader,
+                &mut record,
+                &mut rows,
+                options,
+                text.len(),
+                Some(cb),
+            )?
+        } else {
+            csv_read_no_hdr::<false>(
+                &mut reader,
+                &mut record,
+                &mut rows,
+                options,
+                text.len(),
+                None,
+            )?
+        };
+        let names = (1..=max_width).map(|i| format!("Column {i}")).collect();
+        let column_model = ColumnModel::new(names)?;
+        // Pad short rows with null cells to the maximum column count.
+        for row in &mut rows {
+            if row.len() < max_width {
+                row.cells_vec_mut().resize_with(max_width, Cell::null);
+            }
+        }
+        Grid::with_rows(column_model, rows)
+    }
+}
 
-    // Validates uniqueness of names and the non-empty column list.
-    let column_model = ColumnModel::new(names)?;
-    let width = column_model.len();
+/// Effective data-row cap from `max_rows`, [`MAX_IMPORT_ROWS`], and
+/// [`MAX_TOTAL_CELLS`] for a grid of column `width`.
+#[inline]
+fn csv_row_cap(width: usize, max_rows: Option<usize>) -> usize {
+    let max_by_cells = (MAX_TOTAL_CELLS / width.max(1) as u64).min(usize::MAX as u64) as usize;
+    max_rows
+        .unwrap_or(MAX_IMPORT_ROWS)
+        .min(MAX_IMPORT_ROWS)
+        .min(max_by_cells)
+}
 
-    // Total-cell budget, checked before any row is built: each data
-    // row costs its padded width in cells, so ragged input cannot
-    // amplify into quadratic null-padding. (Rows wider than the column
-    // count are rejected below either way, so `max` is exact here.)
-    let total_cells: u64 = data
-        .iter()
-        .map(|record| record.len().max(width) as u64)
-        .sum();
-    if total_cells > MAX_TOTAL_CELLS {
-        return Err(RefineError::CsvParse(format!(
-            "import exceeds the total cell limit of {MAX_TOTAL_CELLS} (would pad to {total_cells} cells)"
-        )));
+/// Resolves a hit on `csv_row_cap` to either a soft `max_rows` stop
+/// (`Ok(())`) or the matching budget error.
+#[cold]
+fn csv_cap_err(data_rows: usize, width: usize, max_rows: Option<usize>) -> Result<(), RefineError> {
+    if let Some(max) = max_rows {
+        if data_rows >= max {
+            return Ok(());
+        }
+    }
+    if data_rows >= MAX_IMPORT_ROWS {
+        return Err(limit_exceeded("row", MAX_IMPORT_ROWS, data_rows + 1));
+    }
+    let next_cells = (data_rows + 1) as u64 * width as u64;
+    Err(RefineError::CsvParse(format!(
+        "import exceeds the total cell limit of {MAX_TOTAL_CELLS} (would pad to {next_cells} cells)"
+    )))
+}
+
+/// Builds a 256-byte lookup table flagging CSV sentinel bytes:
+/// `0` = normal, `1` = `delim`, `2` = `\n`, `3` = `\r`, `4` = `"`.
+#[inline]
+fn csv_special_lut(delim: u8) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    lut[delim as usize] = 1;
+    lut[b'\n' as usize] = 2;
+    lut[b'\r' as usize] = 3;
+    lut[b'"' as usize] = 4;
+    lut
+}
+
+/// Scans forward from `pos` using the sentinel LUT, returning `(index, kind)`
+/// of the first special byte (or `(bytes.len(), 0)`). Returning `kind` avoids
+/// a second bounds check and LUT lookup per field.
+#[inline]
+fn csv_find_special(bytes: &[u8], mut pos: usize, lut: &[u8; 256]) -> (usize, u8) {
+    let len = bytes.len();
+    while pos < len {
+        let kind = lut[bytes[pos] as usize];
+        if kind != 0 {
+            return (pos, kind);
+        }
+        pos += 1;
+    }
+    (len, 0)
+}
+
+/// Fast unquoted header-line parser, avoiding `csv::Reader` construction
+/// (64 KiB buffer alloc/copy and `StringRecord`) for plain CSV/TSV inputs.
+/// Returns `Ok(Some((column_model, header_start, data_start)))`, `Ok(None)`
+/// to fall back to `csv::Reader` (quotes or lone `\r`), or an error for
+/// empty/duplicate/oversized headers or empty input.
+fn parse_csv_header_fast(
+    text: &str,
+    delim: u8,
+) -> Result<Option<(ColumnModel, usize, usize)>, RefineError> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let lut = csv_special_lut(delim);
+    let mut pos = 0usize;
+
+    // Skip leading empty lines (matches csv::Reader).
+    while pos < len {
+        let b = bytes[pos];
+        if b == b'\n' {
+            pos += 1;
+        } else if b == b'\r' {
+            if pos + 1 < len && bytes[pos + 1] == b'\n' {
+                pos += 2;
+            } else {
+                return Ok(None);
+            }
+        } else {
+            break;
+        }
+    }
+    if pos >= len {
+        return Err(RefineError::EmptyColumnModel);
     }
 
-    let mut grid = Grid::new(column_model);
-    for (i, record) in data.iter().enumerate() {
+    let header_start = pos;
+    let mut names: Vec<String> = Vec::new();
+    let mut field_start = pos;
+    let data_start;
+    loop {
+        let (hit, kind) = csv_find_special(bytes, pos, &lut);
+        pos = hit;
+        if kind == 4 || (kind == 3 && !(pos + 1 < len && bytes[pos + 1] == b'\n')) {
+            // Quote character or lone '\r' in header: delegate to csv::Reader.
+            return Ok(None);
+        }
+        if field_start == pos {
+            return Err(RefineError::EmptyHeader);
+        }
+        if names.len() >= MAX_COLUMNS {
+            return Err(limit_exceeded("column", MAX_COLUMNS, names.len() + 1));
+        }
+        names.push(text[field_start..pos].to_owned());
+        match kind {
+            1 => {
+                pos += 1;
+                field_start = pos;
+            }
+            2 => {
+                data_start = pos + 1;
+                break;
+            }
+            3 => {
+                data_start = pos + 2;
+                break;
+            }
+            _ => {
+                data_start = len;
+                break;
+            }
+        }
+    }
+
+    let cm = ColumnModel::new(names)?;
+    Ok(Some((cm, header_start, data_start)))
+}
+
+/// Converts a raw CSV field slice to a [`Cell`] without constructing a `&str`
+/// for empty fields or short integer/decimal literals.
+#[inline]
+fn field_bytes_to_cell(
+    text: &str,
+    bytes: &[u8],
+    field_start: usize,
+    field_end: usize,
+    infer_numbers: bool,
+) -> Cell {
+    if field_start == field_end {
+        return Cell::null();
+    }
+    if infer_numbers {
+        let first = bytes[field_start];
+        if first.wrapping_sub(b'0') <= 9 || matches!(first, b'-' | b'+' | b'.') {
+            let field_bytes = &bytes[field_start..field_end];
+            match parse_short_num(field_bytes) {
+                ShortNum::Num(num) => return Cell::new(CellValue::Number(num)),
+                ShortNum::NotNum => {}
+                ShortNum::Fallback => {
+                    if could_be_finite_f64(field_bytes) {
+                        let s = &text[field_start..field_end];
+                        if let Ok(n) = s.parse::<f64>() {
+                            if n.is_finite() {
+                                return Cell::new(CellValue::Number(n));
+                            }
+                        }
+                        return Cell::new(CellValue::String(s.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    Cell::new(CellValue::String(text[field_start..field_end].to_owned()))
+}
+
+/// Fast single-pass CSV data loop for unquoted lines, bypassing `csv::Reader`'s
+/// buffered copy, state machine, scratch `StringRecord`, and redundant UTF-8
+/// validation (since `text` is already valid UTF-8 and all sentinel bytes are
+/// ASCII). Returns `Ok(Some(offset))` at the start of the first line that
+/// contains `"`, a lone `\r`, or more than `width` fields so the caller can
+/// resume seamlessly with `csv::Reader`.
+fn csv_read_rows_fast<const WITH_PROG: bool>(
+    text: &str,
+    start: usize,
+    rows: &mut Vec<Row>,
+    width: usize,
+    options: &CsvOptions,
+    mut progress: ProgressCallback<'_>,
+) -> Result<Option<usize>, RefineError> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let lut = csv_special_lut(options.delimiter);
+    let infer_numbers = options.infer_numbers;
+    let max_rows = options.max_rows;
+    let row_cap = csv_row_cap(width, max_rows);
+    let total_bytes = len as u64;
+    let mut pos = start;
+
+    while pos < len {
+        // Skip empty lines (matches csv::Reader).
+        let b0 = bytes[pos];
+        if b0 == b'\n' {
+            pos += 1;
+            continue;
+        }
+        if b0 == b'\r' {
+            if pos + 1 < len && bytes[pos + 1] == b'\n' {
+                pos += 2;
+                continue;
+            }
+            // Lone '\r': delegate to csv::Reader for exact terminator rules.
+            return Ok(Some(pos));
+        }
+
+        let line_start = pos;
+        let data_rows = rows.len();
+        if data_rows >= row_cap {
+            if WITH_PROG {
+                if let Some(cb) = progress.as_deref_mut() {
+                    cb(Progress::new(line_start as u64, total_bytes));
+                }
+            }
+            csv_cap_err(data_rows, width, max_rows)?;
+            return Ok(None);
+        }
+
+        let mut cells = Vec::with_capacity(width);
+        let mut field_start = pos;
+        let mut field_idx = 0usize;
+        let mut fell_back = false;
+
+        loop {
+            let (hit, kind) = csv_find_special(bytes, pos, &lut);
+            pos = hit;
+            if kind == 4 || (kind == 3 && !(pos + 1 < len && bytes[pos + 1] == b'\n')) || field_idx >= width {
+                fell_back = true;
+                break;
+            }
+            cells.push(field_bytes_to_cell(
+                text,
+                bytes,
+                field_start,
+                pos,
+                infer_numbers,
+            ));
+            field_idx += 1;
+            match kind {
+                1 => {
+                    pos += 1;
+                    field_start = pos;
+                }
+                2 => {
+                    pos += 1;
+                    break;
+                }
+                3 => {
+                    pos += 2;
+                    break;
+                }
+                _ => break,
+            }
+        }
+
+        if fell_back {
+            return Ok(Some(line_start));
+        }
+        if WITH_PROG {
+            if let Some(cb) = progress.as_deref_mut() {
+                cb(Progress::new(line_start as u64, total_bytes));
+            }
+        }
+        if field_idx < width {
+            cells.resize_with(width, Cell::null);
+        }
+        if data_rows == 0 {
+            let est_bytes_per_row = (pos - line_start).max(width.saturating_mul(2)).max(16);
+            let remaining = len.saturating_sub(pos);
+            rows.reserve((remaining / est_bytes_per_row).min(row_cap));
+        }
+        rows.push(Row::new(cells));
+    }
+
+    Ok(None)
+}
+
+/// Header-mode CSV data loop specialized on `WITH_PROG` so the common
+/// `progress.is_none()` path compiles out callback checks and
+/// `record.position()`.
+#[allow(clippy::too_many_arguments)]
+fn csv_read_rows<const WITH_PROG: bool>(
+    reader: &mut csv::Reader<&[u8]>,
+    record: &mut csv::StringRecord,
+    rows: &mut Vec<Row>,
+    width: usize,
+    options: &CsvOptions,
+    text_len: usize,
+    base_offset: u64,
+    mut progress: ProgressCallback<'_>,
+) -> Result<(), RefineError> {
+    let infer_numbers = options.infer_numbers;
+    let max_rows = options.max_rows;
+    let row_cap = csv_row_cap(width, max_rows);
+    let total_bytes = text_len as u64;
+    while reader
+        .read_record(record)
+        .map_err(|e| RefineError::CsvParse(format!("CSV parse error: {e}")))?
+    {
+        if WITH_PROG {
+            if let Some(cb) = progress.as_deref_mut() {
+                let done = base_offset
+                    .saturating_add(record.position().map(|p| p.byte()).unwrap_or(0));
+                cb(Progress::new(done, total_bytes));
+            }
+        }
+        let data_rows = rows.len();
+        if data_rows >= row_cap {
+            return csv_cap_err(data_rows, width, max_rows);
+        }
         if record.len() > width {
             return Err(RefineError::RowWidthMismatch {
-                row: i,
+                row: data_rows,
                 expected: width,
                 actual: record.len(),
             });
         }
-        let mut values: Vec<CellValue> = record
-            .iter()
-            .map(|field| field_to_value(field, options.infer_numbers))
-            .collect();
-        // Pad short rows with null cells to the column count.
-        values.resize(width, CellValue::Null);
-        grid.push_row(Row::from_values(values))?;
+        if data_rows == 0 {
+            rows.reserve(estimate_csv_row_capacity(
+                text_len.saturating_sub(base_offset as usize),
+                record,
+                width,
+                max_rows,
+            ));
+        }
+        rows.push(record_to_row(record, width, infer_numbers));
     }
-    Ok(grid)
+    Ok(())
+}
+
+/// No-header CSV data loop specialized on `WITH_PROG` so the common
+/// `progress.is_none()` path compiles out callback checks and
+/// `record.position()`.
+fn csv_read_no_hdr<const WITH_PROG: bool>(
+    reader: &mut csv::Reader<&[u8]>,
+    record: &mut csv::StringRecord,
+    rows: &mut Vec<Row>,
+    options: &CsvOptions,
+    text_len: usize,
+    mut progress: ProgressCallback<'_>,
+) -> Result<usize, RefineError> {
+    let infer_numbers = options.infer_numbers;
+    let max_rows = options.max_rows;
+    let total_bytes = text_len as u64;
+    let mut max_width = 0usize;
+    let mut row_cap = max_rows.unwrap_or(MAX_IMPORT_ROWS).min(MAX_IMPORT_ROWS);
+    while reader
+        .read_record(record)
+        .map_err(|e| RefineError::CsvParse(format!("CSV parse error: {e}")))?
+    {
+        if WITH_PROG {
+            if let Some(cb) = progress.as_deref_mut() {
+                let done = record.position().map(|p| p.byte()).unwrap_or(0);
+                cb(Progress::new(done, total_bytes));
+            }
+        }
+        let rec_len = record.len();
+        if rec_len > MAX_COLUMNS {
+            return Err(limit_exceeded("column", MAX_COLUMNS, rec_len));
+        }
+        let data_rows = rows.len();
+        if data_rows >= row_cap {
+            csv_cap_err(data_rows, max_width.max(rec_len), max_rows)?;
+            break;
+        }
+        if rec_len > max_width {
+            max_width = rec_len;
+            row_cap = csv_row_cap(max_width, max_rows);
+            if data_rows >= row_cap {
+                csv_cap_err(data_rows, max_width, max_rows)?;
+                break;
+            }
+        }
+        if data_rows == 0 {
+            rows.reserve(estimate_csv_row_capacity(
+                text_len,
+                record,
+                max_width,
+                max_rows,
+            ));
+        }
+        rows.push(record_to_row(record, rec_len, infer_numbers));
+    }
+    Ok(max_width)
+}
+
+/// Conservatively estimates initial `Vec<Row>` capacity from the input
+/// byte length and the first data record, clamped against import budgets
+/// and `max_rows`.
+fn estimate_csv_row_capacity(
+    text_len: usize,
+    first_record: &csv::StringRecord,
+    width: usize,
+    max_rows: Option<usize>,
+) -> usize {
+    let est_bytes_per_row = first_record
+        .as_slice()
+        .len()
+        .saturating_add(width)
+        .max(width.saturating_mul(2))
+        .max(16);
+    let cap = csv_row_cap(width, max_rows);
+    let remaining_bytes = first_record
+        .position()
+        .map(|p| text_len.saturating_sub(p.byte().min(usize::MAX as u64) as usize))
+        .unwrap_or(text_len);
+    (remaining_bytes / est_bytes_per_row).min(cap)
+}
+
+/// Converts a single CSV record directly into a [`Row`] with one
+/// `Vec<Cell>` allocation of capacity `width`, padding short rows with
+/// null cells.
+#[inline]
+fn record_to_row(record: &csv::StringRecord, width: usize, infer_numbers: bool) -> Row {
+    if record.len() == width {
+        let cells: Vec<Cell> = record
+            .iter()
+            .map(|field| Cell::new(field_to_value(field, infer_numbers)))
+            .collect();
+        return Row::new(cells);
+    }
+    let mut cells = Vec::with_capacity(width);
+    cells.extend(
+        record
+            .iter()
+            .map(|field| Cell::new(field_to_value(field, infer_numbers))),
+    );
+    cells.resize_with(width, Cell::null);
+    Row::new(cells)
 }
 
 /// Decodes raw import bytes to text according to `encoding` (#6597).
@@ -736,32 +1316,51 @@ pub fn decode_import_bytes(
     data: &[u8],
     encoding: &EncodingOption,
 ) -> Result<String, RefineError> {
+    dec_imp_bytes(data, encoding).map(std::borrow::Cow::into_owned)
+}
+
+/// Zero-copy internal decoder returning [`std::borrow::Cow::Borrowed`] when
+/// `data` is already valid UTF-8 (or pure ASCII under `Auto` / single-byte
+/// decoders), avoiding full-input `String` copies in the byte importers.
+fn dec_imp_bytes<'a>(
+    data: &'a [u8],
+    enc_opt: &EncodingOption,
+) -> Result<std::borrow::Cow<'a, str>, RefineError> {
     // BOM wins over sniffing and over explicit labels.
     if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(data) {
-        let (text, _had_errors) = enc.decode_without_bom_handling(&data[bom_len..]);
-        return Ok(text.into_owned());
+        let (txt, _had_err) = enc.decode_without_bom_handling(&data[bom_len..]);
+        return Ok(txt);
     }
-    match encoding {
-        EncodingOption::Utf8 => Ok(String::from_utf8_lossy(data).into_owned()),
-        EncodingOption::Label(label) => {
+    match enc_opt {
+        EncodingOption::Utf8 => Ok(String::from_utf8_lossy(data)),
+        EncodingOption::Label(lbl) => {
             // for_label_no_replacement: labels encoding_rs maps to its
             // REPLACEMENT encoding (e.g. "replacement", "iso-2022-cn")
             // are refused rather than decoded to error characters.
-            let enc = encoding_rs::Encoding::for_label_no_replacement(label.as_bytes())
+            let enc = encoding_rs::Encoding::for_label_no_replacement(lbl.as_bytes())
                 .ok_or_else(|| {
                     RefineError::CsvParse(format!(
-                        "import encoding error: unknown or unsupported encoding label {label:?}"
+                        "import encoding error: unknown or unsupported encoding label {lbl:?}"
                     ))
                 })?;
-            let (text, _had_errors) = enc.decode_without_bom_handling(data);
-            Ok(text.into_owned())
+            let (txt, _had_err) = enc.decode_without_bom_handling(data);
+            Ok(txt)
         }
         EncodingOption::Auto => {
+            // Pure ASCII has no BOM (checked above) and decodes identically
+            // under every encoding chardetng can return (ISO-2022-JP is
+            // denied in `sniff_encoding`), so borrow directly and skip the
+            // full-buffer statistical scan.
+            if data.is_ascii() {
+                if let Ok(txt) = std::str::from_utf8(data) {
+                    return Ok(std::borrow::Cow::Borrowed(txt));
+                }
+            }
             // (A BOM was already handled above, so this is pure
             // statistical detection — see `sniff_encoding`.)
             let enc = sniff_encoding(data);
-            let (text, _had_errors) = enc.decode_without_bom_handling(data);
-            Ok(text.into_owned())
+            let (txt, _had_err) = enc.decode_without_bom_handling(data);
+            Ok(txt)
         }
     }
 }
@@ -790,6 +1389,9 @@ pub fn detect_encoding(data: &[u8]) -> &'static str {
     if let Some((enc, _bom_len)) = encoding_rs::Encoding::for_bom(data) {
         return enc.name();
     }
+    if data.is_ascii() {
+        return encoding_rs::UTF_8.name();
+    }
     sniff_encoding(data).name()
 }
 
@@ -804,8 +1406,8 @@ pub fn import_csv_bytes(data: &[u8], options: &CsvOptions) -> Result<Grid, Refin
     if data.len() > MAX_IMPORT_BYTES {
         return Err(limit_exceeded("input byte", MAX_IMPORT_BYTES, data.len()));
     }
-    let text = decode_import_bytes(data, &options.encoding)?;
-    import_csv(&text, options)
+    let txt = dec_imp_bytes(data, &options.encoding)?;
+    import_csv(&txt, options)
 }
 
 /// Like [`import_csv_bytes`], with the #4236 per-record progress
@@ -823,25 +1425,160 @@ pub fn import_csv_bytes_with_progress(
     if data.len() > MAX_IMPORT_BYTES {
         return Err(limit_exceeded("input byte", MAX_IMPORT_BYTES, data.len()));
     }
-    let text = decode_import_bytes(data, &options.encoding)?;
-    import_csv_with_progress(&text, options, progress)
+    let txt = dec_imp_bytes(data, &options.encoding)?;
+    import_csv_with_progress(&txt, options, progress)
+}
+
+/// Fast byte-level superset check for strings that Rust's
+/// `str::parse::<f64>()` can parse into a finite `f64`.
+///
+/// Rejects text cells (e.g. `"Alice"`, `"New York"`), `NaN`/`inf`,
+/// whitespace-padded numbers, ISO dates (`"2024-01-15"`), and phone
+/// numbers without entering `dec2flt`, while preserving exact parsing
+/// semantics for every valid finite float literal.
+#[inline]
+fn could_be_finite_f64(bytes: &[u8]) -> bool {
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    if !first.is_ascii_digit() && !matches!(first, b'-' | b'+' | b'.') {
+        return false;
+    }
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    if !last.is_ascii_digit() && last != b'.' {
+        return false;
+    }
+    if rest.is_empty() {
+        return first.is_ascii_digit();
+    }
+    let mut prev = first;
+    for &b in rest {
+        if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E') {
+            prev = b;
+            continue;
+        }
+        if (b == b'-' || b == b'+') && (prev == b'e' || prev == b'E') {
+            prev = b;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+enum ShortNum {
+    Num(f64),
+    NotNum,
+    Fallback,
+}
+
+/// Zero-alloc fast parser for short pure-ASCII integers (up to 15 digits)
+/// and simple decimals (up to 15 total digits, one `.` with at least one
+/// digit on each side), optional leading `-`, and no leading zero unless
+/// `"0"` or `"0."`.
+///
+/// Every integer `< 10^15` and every power `10^0..=10^14` is exact in
+/// IEEE-754 `f64`, so both integer casts and `(acc as f64) / POW10[frac_len]`
+/// match `str::parse::<f64>()` bit-for-bit (Clinger 1990), including signed
+/// zero (`"-0"`, `"-0.0"` -> `-0.0`). Anything else returns `ShortNum::Fallback`
+/// to fall back to `could_be_finite_f64` + `str::parse::<f64>()`, or
+/// `ShortNum::NotNum` when a non-numeric byte appears before any exponent.
+#[inline]
+fn parse_short_num(bytes: &[u8]) -> ShortNum {
+    let Some((&first, rest)) = bytes.split_first() else {
+        return ShortNum::NotNum;
+    };
+    let (neg, digits) = if first == b'-' {
+        (true, rest)
+    } else {
+        (false, bytes)
+    };
+    let len = digits.len();
+    // Up to 15 digits plus at most one '.' (16 bytes max); even 16 digits
+    // fit in u64 without overflow and are rejected when dot_pos is None.
+    if len == 0 {
+        return ShortNum::NotNum;
+    }
+    if len > 16 {
+        return ShortNum::Fallback;
+    }
+    let d0 = digits[0].wrapping_sub(b'0');
+    if d0 > 9 {
+        return ShortNum::Fallback;
+    }
+    let mut acc = u64::from(d0);
+    let mut dot_pos: Option<usize> = None;
+    for (i, &b) in digits[1..].iter().enumerate() {
+        if b == b'.' {
+            if dot_pos.is_some() || (i > 0 && d0 == 0) {
+                return ShortNum::Fallback;
+            }
+            dot_pos = Some(i + 1);
+            continue;
+        }
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            // No 'e'/'E' has been seen yet, so anything other than 'e'/'E'
+            // (e.g. '-', '/', ':', ' ' in ISO dates or codes) cannot parse as f64.
+            return if matches!(b, b'e' | b'E') {
+                ShortNum::Fallback
+            } else {
+                ShortNum::NotNum
+            };
+        }
+        acc = acc * 10 + u64::from(d);
+    }
+    let num = match dot_pos {
+        None => {
+            if len > 15 || (len > 1 && d0 == 0) {
+                return ShortNum::Fallback;
+            }
+            acc as f64
+        }
+        Some(pos) => {
+            let frac_len = len - pos - 1;
+            if frac_len == 0 {
+                return ShortNum::Fallback;
+            }
+            const POW10: [f64; 15] = [
+                1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14,
+            ];
+            (acc as f64) / POW10[frac_len]
+        }
+    };
+    ShortNum::Num(if neg { -num } else { num })
 }
 
 /// Converts one raw field to a cell value: empty fields become `null`;
 /// with inference enabled, finite-`f64`-parseable fields become numbers;
 /// everything else stays a string.
+#[inline]
 fn field_to_value(field: &str, infer_numbers: bool) -> CellValue {
     if field.is_empty() {
         return CellValue::Null;
     }
     if infer_numbers {
-        if let Ok(n) = field.parse::<f64>() {
-            if n.is_finite() {
-                return CellValue::Number(n);
+        let bytes = field.as_bytes();
+        let first = bytes[0];
+        if first.wrapping_sub(b'0') <= 9 || matches!(first, b'-' | b'+' | b'.') {
+            match parse_short_num(bytes) {
+                ShortNum::Num(num) => return CellValue::Number(num),
+                ShortNum::NotNum => {}
+                ShortNum::Fallback => {
+                    if could_be_finite_f64(bytes) {
+                        if let Ok(n) = field.parse::<f64>() {
+                            if n.is_finite() {
+                                return CellValue::Number(n);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    CellValue::string(field)
+    CellValue::String(field.to_owned())
 }
 
 // ----- JSON importer --------------------------------------------------------
@@ -2374,6 +3111,8 @@ pub enum ArchiveFormat {
     Zip,
     /// A gzip-compressed `.tar` archive (`.tar.gz` / `.tgz`).
     TarGz,
+    /// A zstd-compressed `.tar` archive (`.tar.zst` / `.tzst`).
+    TarZst,
 }
 
 /// Options controlling how [`import_archive`] reads an archive. See
@@ -2449,6 +3188,7 @@ pub fn import_archive_with_progress(
     let entries = match format {
         ArchiveFormat::Zip => archive_zip_entries(data, options)?,
         ArchiveFormat::TarGz => archive_targz_entries(data, options)?,
+        ArchiveFormat::TarZst => archive_tarzst_entries(data, options)?,
     };
     if entries.is_empty() {
         return Err(archive_err("no supported entries found".to_string()));
@@ -2524,22 +3264,38 @@ fn archive_zip_entries(
             )));
         }
         let compressed = entry.compressed_size();
-        if compressed > 0 && declared > compressed.saturating_mul(MAX_ARCHIVE_COMPRESSION_RATIO) {
-            return Err(archive_err(format!(
-                "entry {name:?} compression ratio exceeds {MAX_ARCHIVE_COMPRESSION_RATIO}:1 (declared {declared} bytes from {compressed} compressed)"
-            )));
+        let ratio_cap = if compressed > 0 {
+            Some(compressed.saturating_mul(MAX_ARCHIVE_COMPRESSION_RATIO))
+        } else {
+            None
+        };
+        if let Some(rc) = ratio_cap {
+            if declared > rc {
+                return Err(archive_err(format!(
+                    "entry {name:?} compression ratio exceeds {MAX_ARCHIVE_COMPRESSION_RATIO}:1 (declared {declared} bytes from {compressed} compressed)"
+                )));
+            }
         }
+        let read_cap = ratio_cap.map_or(remaining, |rc| remaining.min(rc));
         let mut buf = Vec::new();
         entry
-            .take(remaining.saturating_add(1))
+            .take(read_cap.saturating_add(1))
             .read_to_end(&mut buf)
             .map_err(|e| archive_err(format!("entry {name:?}: {e}")))?;
-        if buf.len() as u64 > remaining {
+        let actual = buf.len() as u64;
+        if actual > remaining {
             return Err(archive_err(format!(
                 "entry {name:?} exceeds the remaining byte budget of {remaining} (archive bomb?)"
             )));
         }
-        total_bytes += buf.len() as u64;
+        if let Some(rc) = ratio_cap {
+            if actual > rc {
+                return Err(archive_err(format!(
+                    "entry {name:?} compression ratio exceeds {MAX_ARCHIVE_COMPRESSION_RATIO}:1 (decompressed at least {actual} bytes from {compressed} compressed)"
+                )));
+            }
+        }
+        total_bytes += actual;
         // Invalid UTF-8 means a binary file with a text extension:
         // skip it like any other unsupported entry.
         let Ok(text) = String::from_utf8(buf) else {
@@ -2550,29 +3306,52 @@ fn archive_zip_entries(
     Ok(out)
 }
 
-/// Extracts the supported entries of a `.tar.gz` archive. The gzip
-/// stream is decompressed through a hard cap of `max_total_bytes + 1`
-/// bytes first (gzip-bomb guard; the buffer is bounded by
-/// `max_total_bytes`), then the tar is parsed from memory with the
-/// same per-entry limits as the zip path.
-fn archive_targz_entries(
-    data: &[u8],
-    options: &ArchiveOptions,
-) -> Result<Vec<(String, String, ImportFormat)>, RefineError> {
+/// Decompresses a zstd frame through a bounded reader, enforcing both
+/// the caller's decompressed byte budget (`cap`) and
+/// [`MAX_ARCHIVE_COMPRESSION_RATIO`] (decompression-bomb guard).
+/// `ruzstd`'s streaming decoder never pre-allocates from the frame
+/// header's declared content size, so the `.take(effective + 1)` cut
+/// is the actual bound.
+fn archive_unzstd_bounded(data: &[u8], cap: u64) -> Result<Vec<u8>, RefineError> {
     use std::io::Read;
-    let cap = options.max_total_bytes as u64;
-    let decoder = flate2::read::MultiGzDecoder::new(data);
+    let ratio_cap = (data.len() as u64).saturating_mul(MAX_ARCHIVE_COMPRESSION_RATIO);
+    let effective_cap = if data.is_empty() {
+        cap
+    } else {
+        cap.min(ratio_cap)
+    };
+    let decoder = ruzstd::decoding::StreamingDecoder::new(data)
+        .map_err(|e| archive_err(format!("zstd decompression failed: {e}")))?;
     let mut decompressed = Vec::new();
     decoder
-        .take(cap.saturating_add(1))
+        .take(effective_cap.saturating_add(1))
         .read_to_end(&mut decompressed)
-        .map_err(|e| archive_err(format!("gzip decompression failed: {e}")))?;
-    if decompressed.len() as u64 > cap {
+        .map_err(|e| archive_err(format!("zstd decompression failed: {e}")))?;
+    let out_len = decompressed.len() as u64;
+    if out_len > cap {
         return Err(archive_err(format!(
             "decompressed size exceeds the byte budget of {cap} (archive bomb?)"
         )));
     }
-    let mut archive = tar::Archive::new(&decompressed[..]);
+    if !data.is_empty() && out_len > ratio_cap {
+        return Err(archive_err(format!(
+            "zstd compression ratio exceeds {MAX_ARCHIVE_COMPRESSION_RATIO}:1 (decompressed at least {out_len} bytes from {} compressed)",
+            data.len()
+        )));
+    }
+    Ok(decompressed)
+}
+
+/// Extracts supported entries from an already-decompressed `.tar`
+/// buffer, enforcing entry-count, path-safety, regular-file, glob,
+/// declared-size, and actual-read byte budgets.
+fn archive_tar_entries(
+    decompressed: &[u8],
+    options: &ArchiveOptions,
+) -> Result<Vec<(String, String, ImportFormat)>, RefineError> {
+    use std::io::Read;
+    let cap = options.max_total_bytes as u64;
+    let mut archive = tar::Archive::new(decompressed);
     let mut seen = 0usize;
     let mut total_bytes: u64 = 0;
     let mut out: Vec<(String, String, ImportFormat)> = Vec::new();
@@ -2631,6 +3410,151 @@ fn archive_targz_entries(
         out.push((name, text, format));
     }
     Ok(out)
+}
+
+/// Decompresses a (possibly multi-member) gzip stream through a bounded
+/// reader, enforcing both the caller's decompressed byte budget (`cap`) and
+/// [`MAX_ARCHIVE_COMPRESSION_RATIO`] (decompression-bomb guard).
+fn archive_ungz_bounded(data: &[u8], cap: u64) -> Result<Vec<u8>, RefineError> {
+    use std::io::Read;
+    let ratio_cap = (data.len() as u64).saturating_mul(MAX_ARCHIVE_COMPRESSION_RATIO);
+    let effective_cap = if data.is_empty() {
+        cap
+    } else {
+        cap.min(ratio_cap)
+    };
+    let decoder = flate2::read::MultiGzDecoder::new(data);
+    // Pure capacity hint (never trusted for security): clamp to 16x compressed
+    // size, effective_cap, and 64 MiB so hostile trailers cannot over-allocate.
+    const MAX_GZIP_PREALLOC: usize = 64 * 1024 * 1024;
+    let hint_cap = data
+        .len()
+        .saturating_mul(16)
+        .min(effective_cap.min(usize::MAX as u64) as usize)
+        .min(MAX_GZIP_PREALLOC);
+    let est_decomp = if data.len() >= 18 {
+        let trailer = &data[data.len() - 4..];
+        let isize = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]) as usize;
+        if isize >= data.len() {
+            isize.min(hint_cap)
+        } else {
+            data.len().saturating_mul(8).min(hint_cap)
+        }
+    } else {
+        data.len().saturating_mul(8).min(hint_cap)
+    };
+    let mut decompressed = Vec::with_capacity(est_decomp);
+    decoder
+        .take(effective_cap.saturating_add(1))
+        .read_to_end(&mut decompressed)
+        .map_err(|e| archive_err(format!("gzip decompression failed: {e}")))?;
+    let out_len = decompressed.len() as u64;
+    if out_len > cap {
+        return Err(archive_err(format!(
+            "decompressed size exceeds the byte budget of {cap} (archive bomb?)"
+        )));
+    }
+    if !data.is_empty() && out_len > ratio_cap {
+        return Err(archive_err(format!(
+            "gzip compression ratio exceeds {MAX_ARCHIVE_COMPRESSION_RATIO}:1 (decompressed at least {out_len} bytes from {} compressed)",
+            data.len()
+        )));
+    }
+    Ok(decompressed)
+}
+
+/// Extracts the supported entries of a `.tar.gz` archive. The gzip
+/// stream is decompressed through [`archive_ungz_bounded`] enforcing both
+/// `max_total_bytes` and [`MAX_ARCHIVE_COMPRESSION_RATIO`], then the tar
+/// is parsed from memory with the same per-entry limits as the zip path.
+fn archive_targz_entries(
+    data: &[u8],
+    options: &ArchiveOptions,
+) -> Result<Vec<(String, String, ImportFormat)>, RefineError> {
+    let decompressed = archive_ungz_bounded(data, options.max_total_bytes as u64)?;
+    archive_tar_entries(&decompressed, options)
+}
+
+/// Extracts the supported entries of a `.tar.zst` / `.tzst` archive
+/// using `ruzstd::decoding::StreamingDecoder`, enforcing both
+/// `max_total_bytes` and [`MAX_ARCHIVE_COMPRESSION_RATIO`] before
+/// parsing tar entries with the shared limits.
+fn archive_tarzst_entries(
+    data: &[u8],
+    options: &ArchiveOptions,
+) -> Result<Vec<(String, String, ImportFormat)>, RefineError> {
+    let decompressed = archive_unzstd_bounded(data, options.max_total_bytes as u64)?;
+    archive_tar_entries(&decompressed, options)
+}
+
+/// Imports a single zstd-compressed text file (e.g. `data.csv.zst`,
+/// where `entry_name` is the inner filename `"data.csv"`). Enforces
+/// [`MAX_IMPORT_BYTES`], `options.max_entries >= 1`, path safety,
+/// `options.file_pattern`, `options.max_total_bytes`, and
+/// [`MAX_ARCHIVE_COMPRESSION_RATIO`] via `ruzstd`.
+pub fn import_zst(
+    data: &[u8],
+    entry_name: &str,
+    options: &ArchiveOptions,
+) -> Result<Grid, RefineError> {
+    if data.len() > MAX_IMPORT_BYTES {
+        return Err(limit_exceeded("input byte", MAX_IMPORT_BYTES, data.len()));
+    }
+    if options.max_entries == 0 {
+        return Err(archive_err("entry count exceeds the limit of 0".to_string()));
+    }
+    if !is_safe_archive_path(entry_name) {
+        return Err(archive_err(format!("unsafe entry path: {entry_name:?}")));
+    }
+    if let Some(pattern) = &options.file_pattern {
+        if !glob_matches(pattern, entry_name) {
+            return Err(archive_err("no supported entries found".to_string()));
+        }
+    }
+    let Some(format) = archive_entry_format(entry_name) else {
+        if let Some(msg) = unsupported_archive_codec_msg(entry_name) {
+            return Err(archive_err(msg));
+        }
+        return Err(archive_err(format!(
+            "unsupported entry format for {entry_name:?}"
+        )));
+    };
+    let decompressed = archive_unzstd_bounded(data, options.max_total_bytes as u64)?;
+    let text = String::from_utf8(decompressed)
+        .map_err(|e| archive_err(format!("entry {entry_name:?} is not valid UTF-8: {e}")))?;
+    let multi = MultiFileOptions {
+        add_provenance_column: options.add_provenance_column,
+    };
+    import_multiple(&[(entry_name, text.as_str(), format)], &multi).map_err(|e| match e {
+        RefineError::CsvParse(msg) => archive_err(msg),
+        other => other,
+    })
+}
+
+/// Returns actionable guidance when `path` uses an extended archive
+/// codec (`.xz`, `.txz`, `.tar.xz`, `.lzma`, `.tlz`, `.tar.lzma`,
+/// `.7z`) that is intentionally excluded to keep the core build
+/// pure-Rust, wasm-friendly, and free of C-binding (`liblzma`) crates.
+pub fn unsupported_archive_codec_msg(path: &str) -> Option<String> {
+    let base = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    let matched = [
+        ".tar.xz",
+        ".txz",
+        ".xz",
+        ".tar.lzma",
+        ".tlz",
+        ".lzma",
+        ".7z",
+    ]
+    .into_iter()
+    .find(|ext| base.ends_with(ext))?;
+    Some(format!(
+        "unsupported archive codec {matched:?} for {path:?}: LZMA/XZ/7z codecs are not bundled (pure-Rust build avoids C liblzma bindings); recompress as .tar.zst, .zst, .tar.gz, or .zip"
+    ))
 }
 
 /// Whether an archive entry path is safe to accept: non-empty, no NUL
@@ -3359,18 +4283,7 @@ pub fn extract_project_archive_entries(
     if data.len() > MAX_IMPORT_BYTES {
         return Err(limit_exceeded("input byte", MAX_IMPORT_BYTES, data.len()));
     }
-    let cap = max_total_bytes;
-    let decoder = flate2::read::MultiGzDecoder::new(data);
-    let mut decompressed = Vec::new();
-    decoder
-        .take(cap.saturating_add(1))
-        .read_to_end(&mut decompressed)
-        .map_err(|e| archive_err(format!("gzip decompression failed: {e}")))?;
-    if decompressed.len() as u64 > cap {
-        return Err(archive_err(format!(
-            "decompressed size exceeds the byte budget of {cap} (archive bomb?)"
-        )));
-    }
+    let decompressed = archive_ungz_bounded(data, max_total_bytes)?;
     let mut archive = tar::Archive::new(&decompressed[..]);
     let mut seen = 0usize;
     let mut out: Vec<(String, String)> = Vec::new();
@@ -3398,7 +4311,8 @@ pub fn extract_project_archive_entries(
         }
         // The whole decompressed stream is already capped above, so
         // reading an entry to end cannot exceed the budget.
-        let mut buf = Vec::new();
+        let est_size = (entry.size().min(decompressed.len() as u64)) as usize;
+        let mut buf = Vec::with_capacity(est_size);
         entry
             .read_to_end(&mut buf)
             .map_err(|e| archive_err(format!("entry {name:?}: {e}")))?;
@@ -3409,6 +4323,760 @@ pub fn extract_project_archive_entries(
         out.push((name, text));
     }
     Ok(out)
+}
+
+/// Zero-alloc check matching `crate::value::validate_iso8601_utc`: strict
+/// `YYYY-MM-DDTHH:MM:SSZ` (exactly 20 bytes) with calendar/range checks.
+#[inline]
+fn is_iso8601_utc(b: &[u8]) -> bool {
+    if b.len() != 20 {
+        return false;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z'
+    {
+        return false;
+    }
+    #[inline(always)]
+    fn u2(b: &[u8], i: usize) -> Option<u32> {
+        let d0 = b[i].wrapping_sub(b'0');
+        let d1 = b[i + 1].wrapping_sub(b'0');
+        if d0 > 9 || d1 > 9 {
+            return None;
+        }
+        Some(u32::from(d0) * 10 + u32::from(d1))
+    }
+    let (Some(y_hi), Some(y_lo), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        u2(b, 0),
+        u2(b, 2),
+        u2(b, 5),
+        u2(b, 8),
+        u2(b, 11),
+        u2(b, 14),
+        u2(b, 17),
+    ) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let year = y_hi * 100 + y_lo;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    day >= 1 && day <= max_day
+}
+
+#[inline]
+fn export_str_to_val(s: String) -> CellValue {
+    if is_iso8601_utc(s.as_bytes()) {
+        CellValue::Date(s)
+    } else {
+        CellValue::String(s)
+    }
+}
+
+const JSON_WS: [bool; 256] = {
+    let mut t = [false; 256];
+    t[b' ' as usize] = true;
+    t[b'\t' as usize] = true;
+    t[b'\n' as usize] = true;
+    t[b'\r' as usize] = true;
+    t
+};
+
+/// Skips JSON whitespace bytes (` `, `\t`, `\n`, `\r`).
+#[inline]
+fn json_skip_ws(bytes: &[u8], pos: &mut usize) {
+    let len = bytes.len();
+    let mut i = *pos;
+    while i < len && JSON_WS[bytes[i] as usize] {
+        i += 1;
+    }
+    *pos = i;
+}
+
+/// Result of scanning a JSON string literal starting at `bytes[*pos] == b'"'`.
+enum JsonStrTok<'a> {
+    Plain(&'a str),
+    Escaped(usize, usize),
+}
+
+/// Scans a JSON string token starting at `bytes[*pos] == b'"'`, returning
+/// a zero-copy `&str` slice when unescaped or the byte bounds `[open, close]`
+/// when backslash escapes are present. Returns `None` on malformed syntax.
+const JSON_STR_STOP: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        t[i] = true;
+        i += 1;
+    }
+    t[b'"' as usize] = true;
+    t[b'\\' as usize] = true;
+    t
+};
+
+#[inline]
+fn json_scan_str<'a>(json: &'a str, bytes: &[u8], pos: &mut usize) -> Option<JsonStrTok<'a>> {
+    let len = bytes.len();
+    let open = *pos;
+    if open >= len || bytes[open] != b'"' {
+        return None;
+    }
+    let start = open + 1;
+    let mut i = start;
+    // Fast path for unescaped strings (the common case in exported grid.json).
+    while i < len && !JSON_STR_STOP[bytes[i] as usize] {
+        i += 1;
+    }
+    if i < len && bytes[i] == b'"' {
+        *pos = i + 1;
+        return Some(JsonStrTok::Plain(&json[start..i]));
+    }
+    while i < len {
+        let b = bytes[i];
+        if b == b'"' {
+            *pos = i + 1;
+            return Some(JsonStrTok::Escaped(open, i));
+        }
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b < 0x20 {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the exclusive end offset of a balanced JSON object starting at
+/// `bytes[start] == b'{'`, respecting string literals/escapes and capping
+/// nesting depth at 128 (matching serde_json).
+fn json_scan_obj_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    if start >= len || bytes[start] != b'{' {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    let mut in_str = false;
+    while i < len {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            } else if b < 0x20 {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > 128 {
+                    return None;
+                }
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return if b == b'}' { Some(i + 1) } else { None };
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses a single JSON non-negative integer token as `usize` without leading
+/// zeros (except `"0"`). Returns `None` on invalid syntax or overflow.
+#[inline]
+fn json_scan_usize(bytes: &[u8], pos: &mut usize) -> Option<usize> {
+    let len = bytes.len();
+    let start = *pos;
+    if start >= len {
+        return None;
+    }
+    let d0 = bytes[start].wrapping_sub(b'0');
+    if d0 > 9 {
+        return None;
+    }
+    if d0 == 0 {
+        let next = start + 1;
+        if next < len
+            && (bytes[next].is_ascii_digit()
+                || matches!(bytes[next], b'.' | b'e' | b'E' | b'-' | b'+'))
+        {
+            return None;
+        }
+        *pos = next;
+        return Some(0);
+    }
+    let mut acc = usize::from(d0);
+    let mut i = start + 1;
+    while i < len {
+        let b = bytes[i];
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            acc = acc.checked_mul(10)?.checked_add(usize::from(d))?;
+            i += 1;
+        } else if matches!(b, b'.' | b'e' | b'E' | b'-' | b'+') {
+            return None;
+        } else {
+            break;
+        }
+    }
+    *pos = i;
+    Some(acc)
+}
+
+/// Parses a single JSON number token starting at `pos` in one pass for short
+/// integers and simple decimals, falling back to `serde_json::Number` for
+/// exponents / long integers / unusual syntax.
+#[inline]
+fn json_scan_num(
+    json: &str,
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Option<Result<f64, ()>> {
+    const POW10: [f64; 15] = [
+        1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14,
+    ];
+    let len = bytes.len();
+    let start = *pos;
+    let mut i = start;
+    if i >= len {
+        return None;
+    }
+    let neg = if bytes[i] == b'-' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let d_start = i;
+    if i < len {
+        let d0 = bytes[i].wrapping_sub(b'0');
+        if d0 <= 9 {
+            let mut acc = u64::from(d0);
+            let mut digits = 1usize;
+            let mut dot_pos: Option<usize> = None;
+            let mut simple = true;
+            i += 1;
+            while i < len {
+                let b = bytes[i];
+                let d = b.wrapping_sub(b'0');
+                if d <= 9 {
+                    digits += 1;
+                    if digits > 15 {
+                        simple = false;
+                        i += 1;
+                        break;
+                    }
+                    acc = acc * 10 + u64::from(d);
+                    i += 1;
+                } else if b == b'.' {
+                    if dot_pos.is_some() || (i - d_start > 1 && d0 == 0) {
+                        simple = false;
+                        i += 1;
+                        break;
+                    }
+                    dot_pos = Some(i);
+                    i += 1;
+                } else if matches!(b, b'e' | b'E' | b'-' | b'+') {
+                    simple = false;
+                    i += 1;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if simple {
+                let num = match dot_pos {
+                    None => {
+                        if digits > 1 && d0 == 0 {
+                            None
+                        } else {
+                            Some(acc as f64)
+                        }
+                    }
+                    Some(dp) => {
+                        let frac_len = i - dp - 1;
+                        if frac_len == 0 || frac_len >= POW10.len() {
+                            None
+                        } else {
+                            Some((acc as f64) / POW10[frac_len])
+                        }
+                    }
+                };
+                if let Some(n) = num {
+                    *pos = i;
+                    return Some(Ok(if neg { -n } else { n }));
+                }
+            }
+        }
+    }
+    // Fallback: advance over remaining number characters and use serde_json.
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i == start {
+        return None;
+    }
+    let tok = &json[start..i];
+    let n: serde_json::Number = serde_json::from_str(tok).ok()?;
+    *pos = i;
+    Some(n.as_f64().ok_or(()))
+}
+
+/// Fast single-pass streaming parser for project archive `grid.json`.
+/// Avoids allocating `serde_json::Value` DOM trees, per-row `IndexMap`s,
+/// duplicate column-name keys, per-cell error context strings, and
+/// `InvalidDate` error allocations.
+///
+/// Returns `Ok(Some(grid))` on success, `Ok(None)` to delegate to
+/// `parse_proj_grid_dom` (escaped/duplicate row-0 keys or syntax errors so
+/// canonical `serde_json` errors and semantics are preserved), or `Err(e)` on
+/// budget/schema/cell-validation failures.
+fn parse_proj_grid_fast(json: &str) -> Result<Option<Grid>, RefineError> {
+    let bytes = json.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    json_skip_ws(bytes, &mut pos);
+    if pos >= len || bytes[pos] != b'[' {
+        return Ok(None);
+    }
+    pos += 1;
+    json_skip_ws(bytes, &mut pos);
+    if pos >= len {
+        return Ok(None);
+    }
+    if bytes[pos] == b']' {
+        pos += 1;
+        json_skip_ws(bytes, &mut pos);
+        if pos != len {
+            return Ok(None);
+        }
+        return Err(archive_err(
+            "grid.json: empty row array carries no column names".to_string(),
+        ));
+    }
+    if bytes[pos] != b'{' {
+        return Ok(None);
+    }
+
+    // Parse row 0 to discover columns in document order without duplicates.
+    let row0_start = pos;
+    pos += 1;
+    let mut names: Vec<String> = Vec::new();
+    let mut col_idx: HashMap<&str, usize> = HashMap::new();
+    let mut row0_cells: Vec<Cell> = Vec::new();
+    let mut row0_flagged = false;
+    let mut row0_starred = false;
+
+    json_skip_ws(bytes, &mut pos);
+    if pos < len && bytes[pos] == b'}' {
+        return Err(RefineError::EmptyColumnModel);
+    }
+    loop {
+        json_skip_ws(bytes, &mut pos);
+        let key = match json_scan_str(json, bytes, &mut pos) {
+            Some(JsonStrTok::Plain(k)) => k,
+            _ => return Ok(None),
+        };
+        json_skip_ws(bytes, &mut pos);
+        if pos >= len || bytes[pos] != b':' {
+            return Ok(None);
+        }
+        pos += 1;
+        json_skip_ws(bytes, &mut pos);
+        if is_reserved_row_key(key) {
+            let Some(b) = parse_json_bool(bytes, &mut pos) else {
+                // Non-boolean value or syntax error: verify it is valid JSON value via DOM.
+                return Ok(None);
+            };
+            if key == "flagged" {
+                row0_flagged = b;
+            } else {
+                row0_starred = b;
+            }
+        } else {
+            if col_idx.contains_key(key) {
+                // Duplicate key in row 0: fall back to DOM for last-key-wins parity.
+                return Ok(None);
+            }
+            if names.len() >= MAX_COLUMNS {
+                return Err(limit_exceeded("column", MAX_COLUMNS, names.len() + 1));
+            }
+            let idx = names.len();
+            col_idx.insert(key, idx);
+            let cell = match parse_json_cell_fast(json, bytes, &mut pos, 0, key)? {
+                Some(c) => c,
+                None => return Ok(None),
+            };
+            names.push(key.to_owned());
+            row0_cells.push(cell);
+        }
+        json_skip_ws(bytes, &mut pos);
+        if pos >= len {
+            return Ok(None);
+        }
+        match bytes[pos] {
+            b',' => pos += 1,
+            b'}' => {
+                pos += 1;
+                break;
+            }
+            _ => return Ok(None),
+        }
+    }
+
+    if names.is_empty() {
+        return Err(RefineError::EmptyColumnModel);
+    }
+    let width = names.len();
+    let row_cap = (MAX_TOTAL_CELLS / width as u64)
+        .min(MAX_IMPORT_ROWS as u64)
+        .min(usize::MAX as u64) as usize;
+    if 1 > row_cap {
+        let total_cells = width as u64;
+        return Err(RefineError::CsvParse(format!(
+            "import exceeds the total cell limit of {MAX_TOTAL_CELLS} (would pad to {total_cells} cells)"
+        )));
+    }
+
+    let est_row_bytes = (pos - row0_start).max(width.saturating_mul(4)).max(16);
+    let est_rows = (len.saturating_sub(row0_start) / est_row_bytes)
+        .saturating_add(1)
+        .min(row_cap);
+    let mut rows: Vec<Row> = Vec::with_capacity(est_rows);
+    let mut row0 = Row::new(row0_cells);
+    if row0_flagged {
+        row0.set_flagged(true);
+    }
+    if row0_starred {
+        row0.set_starred(true);
+    }
+    rows.push(row0);
+
+    // Precompute exact pretty-printed key prefixes (`    "<name>": `) for
+    // zero-scan column-order matching on refiners-export output.
+    let pred_prefixes: Vec<Vec<u8>> = names
+        .iter()
+        .map(|name| {
+            let mut p = Vec::with_capacity(name.len() + 8);
+            p.extend_from_slice(b"    \"");
+            p.extend_from_slice(name.as_bytes());
+            p.extend_from_slice(b"\": ");
+            p
+        })
+        .collect();
+
+    // Parse remaining rows with column-order prediction (zero HashMap lookups
+    // when rows emit keys in column order, which refiners-export always does).
+    loop {
+        json_skip_ws(bytes, &mut pos);
+        if pos >= len {
+            return Ok(None);
+        }
+        match bytes[pos] {
+            b',' => pos += 1,
+            b']' => {
+                pos += 1;
+                break;
+            }
+            _ => return Ok(None),
+        }
+        json_skip_ws(bytes, &mut pos);
+        if pos >= len || bytes[pos] != b'{' {
+            return Ok(None);
+        }
+        let row_idx = rows.len();
+        if row_idx >= row_cap {
+            if row_idx >= MAX_IMPORT_ROWS {
+                return Err(limit_exceeded("row", MAX_IMPORT_ROWS, row_idx + 1));
+            }
+            let total_cells = (row_idx + 1) as u64 * width as u64;
+            return Err(RefineError::CsvParse(format!(
+                "import exceeds the total cell limit of {MAX_TOTAL_CELLS} (would pad to {total_cells} cells)"
+            )));
+        }
+        pos += 1;
+
+        let mut cells: Vec<Cell> = Vec::with_capacity(width);
+        let mut flagged = false;
+        let mut starred = false;
+        let mut pred_col = 0usize;
+        let mut padded = false;
+
+        if pos < len && bytes[pos] == b'\n' {
+            pos += 1;
+        } else {
+            json_skip_ws(bytes, &mut pos);
+            if pos < len && bytes[pos] == b'}' {
+                pos += 1;
+                cells.resize_with(width, Cell::null);
+                rows.push(Row::new(cells));
+                continue;
+            }
+        }
+        loop {
+            if !padded && pred_col < width {
+                let prefix = &pred_prefixes[pred_col];
+                if bytes[pos..].starts_with(prefix) {
+                    pos += prefix.len();
+                    let col_name = &names[pred_col];
+                    let cell = match parse_json_cell_fast(json, bytes, &mut pos, row_idx, col_name)? {
+                        Some(c) => c,
+                        None => return Ok(None),
+                    };
+                    cells.push(cell);
+                    pred_col += 1;
+                    if pos < len && bytes[pos] == b',' {
+                        pos += 1;
+                        if pos < len && bytes[pos] == b'\n' {
+                            pos += 1;
+                        }
+                        continue;
+                    }
+                    if pos < len && bytes[pos] == b'\n' {
+                        pos += 1;
+                        if bytes[pos..].starts_with(b"  }") {
+                            pos += 3;
+                            break;
+                        }
+                    }
+                    json_skip_ws(bytes, &mut pos);
+                    if pos >= len {
+                        return Ok(None);
+                    }
+                    match bytes[pos] {
+                        b',' => pos += 1,
+                        b'}' => {
+                            pos += 1;
+                            break;
+                        }
+                        _ => return Ok(None),
+                    }
+                    continue;
+                }
+            }
+
+            json_skip_ws(bytes, &mut pos);
+            let key_owned: String;
+            let key: &str = match json_scan_str(json, bytes, &mut pos) {
+                Some(JsonStrTok::Plain(k)) => k,
+                Some(JsonStrTok::Escaped(open, close)) => {
+                    let Ok(s) = serde_json::from_str::<String>(&json[open..=close]) else {
+                        return Ok(None);
+                    };
+                    key_owned = s;
+                    &key_owned
+                }
+                None => return Ok(None),
+            };
+            json_skip_ws(bytes, &mut pos);
+            if pos >= len || bytes[pos] != b':' {
+                return Ok(None);
+            }
+            pos += 1;
+            json_skip_ws(bytes, &mut pos);
+
+            // Fast path: key matches the predicted next column name in order.
+            if !padded && pred_col < width && key == names[pred_col] {
+                let cell = match parse_json_cell_fast(json, bytes, &mut pos, row_idx, key)? {
+                    Some(c) => c,
+                    None => return Ok(None),
+                };
+                cells.push(cell);
+                pred_col += 1;
+            } else if is_reserved_row_key(key) {
+                let Some(b) = parse_json_bool(bytes, &mut pos) else {
+                    return Ok(None);
+                };
+                if key == "flagged" {
+                    flagged = b;
+                } else {
+                    starred = b;
+                }
+            } else {
+                let Some(&idx) = col_idx.get(key) else {
+                    return Err(archive_err(format!(
+                        "grid.json: row {row_idx} has unknown column {key:?}"
+                    )));
+                };
+                if !padded {
+                    cells.resize_with(width, Cell::null);
+                    padded = true;
+                }
+                let cell = match parse_json_cell_fast(json, bytes, &mut pos, row_idx, key)? {
+                    Some(c) => c,
+                    None => return Ok(None),
+                };
+                cells[idx] = cell;
+            }
+
+            json_skip_ws(bytes, &mut pos);
+            if pos >= len {
+                return Ok(None);
+            }
+            match bytes[pos] {
+                b',' => pos += 1,
+                b'}' => {
+                    pos += 1;
+                    break;
+                }
+                _ => return Ok(None),
+            }
+        }
+        if !padded && cells.len() < width {
+            cells.resize_with(width, Cell::null);
+        }
+        let mut row = Row::new(cells);
+        if flagged {
+            row.set_flagged(true);
+        }
+        if starred {
+            row.set_starred(true);
+        }
+        rows.push(row);
+    }
+
+    json_skip_ws(bytes, &mut pos);
+    if pos != len {
+        return Ok(None);
+    }
+    let column_model = ColumnModel::new(names)?;
+    Grid::with_rows(column_model, rows).map(Some)
+}
+
+#[inline]
+fn parse_json_bool(bytes: &[u8], pos: &mut usize) -> Option<bool> {
+    let rem = &bytes[*pos..];
+    if rem.starts_with(b"true") {
+        *pos += 4;
+        Some(true)
+    } else if rem.starts_with(b"false") {
+        *pos += 5;
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parses one JSON cell value in `parse_proj_grid_fast`. Returns `Ok(None)`
+/// on malformed syntax so the caller can delegate to `parse_proj_grid_dom`.
+#[inline]
+fn parse_json_cell_fast(
+    json: &str,
+    bytes: &[u8],
+    pos: &mut usize,
+    row_idx: usize,
+    col_name: &str,
+) -> Result<Option<Cell>, RefineError> {
+    let i = *pos;
+    if i >= bytes.len() {
+        return Ok(None);
+    }
+    match bytes[i] {
+        b'"' => {
+            let s = match json_scan_str(json, bytes, pos) {
+                Some(JsonStrTok::Plain(raw)) => {
+                    if raw.len() > MAX_PROJECT_CELL_TEXT_BYTES {
+                        return Err(archive_err(format!(
+                            "grid.json: row {row_idx} column {col_name:?}: string of {} bytes exceeds the {MAX_PROJECT_CELL_TEXT_BYTES}-byte cell text budget",
+                            raw.len()
+                        )));
+                    }
+                    raw.to_owned()
+                }
+                Some(JsonStrTok::Escaped(open, close)) => {
+                    let Ok(unesc) = serde_json::from_str::<String>(&json[open..=close]) else {
+                        return Ok(None);
+                    };
+                    if unesc.len() > MAX_PROJECT_CELL_TEXT_BYTES {
+                        return Err(archive_err(format!(
+                            "grid.json: row {row_idx} column {col_name:?}: string of {} bytes exceeds the {MAX_PROJECT_CELL_TEXT_BYTES}-byte cell text budget",
+                            unesc.len()
+                        )));
+                    }
+                    unesc
+                }
+                None => return Ok(None),
+            };
+            Ok(Some(Cell::new(export_str_to_val(s))))
+        }
+        b'n' => {
+            if bytes[i..].starts_with(b"null") {
+                *pos = i + 4;
+                Ok(Some(Cell::null()))
+            } else {
+                Ok(None)
+            }
+        }
+        b't' => {
+            if bytes[i..].starts_with(b"true") {
+                *pos = i + 4;
+                Ok(Some(Cell::new(CellValue::Boolean(true))))
+            } else {
+                Ok(None)
+            }
+        }
+        b'f' => {
+            if bytes[i..].starts_with(b"false") {
+                *pos = i + 5;
+                Ok(Some(Cell::new(CellValue::Boolean(false))))
+            } else {
+                Ok(None)
+            }
+        }
+        b'-' | b'0'..=b'9' => match json_scan_num(json, bytes, pos) {
+            Some(Ok(n)) => Ok(Some(Cell::new(CellValue::Number(n)))),
+            Some(Err(())) => Err(archive_err(format!(
+                "grid.json: row {row_idx} column {col_name:?}: number is not representable as f64"
+            ))),
+            None => Ok(None),
+        },
+        b'{' => {
+            let Some(end) = json_scan_obj_end(bytes, i) else {
+                return Ok(None);
+            };
+            let Ok(obj_val) = serde_json::from_str::<serde_json::Value>(&json[i..end]) else {
+                return Ok(None);
+            };
+            *pos = end;
+            let cell = parse_project_cell(&obj_val, row_idx, col_name)?;
+            Ok(Some(cell))
+        }
+        b'[' => Err(archive_err(format!(
+            "grid.json: row {row_idx} column {col_name:?}: array cell value"
+        ))),
+        _ => Ok(None),
+    }
 }
 
 /// Parses the `grid.json` entry of a project archive back into a
@@ -3442,11 +5110,23 @@ pub fn parse_project_grid_json(json: &str) -> Result<Grid, RefineError> {
     if json.len() > MAX_IMPORT_BYTES {
         return Err(limit_exceeded("input byte", MAX_IMPORT_BYTES, json.len()));
     }
+    if let Some(grid) = parse_proj_grid_fast(json)? {
+        return Ok(grid);
+    }
+    parse_proj_grid_dom(json)
+}
+
+/// DOM fallback for `parse_project_grid_json` (handles escaped/duplicate row-0
+/// keys and produces canonical `serde_json` syntax errors). Takes ownership of
+/// cell strings instead of cloning them.
+fn parse_proj_grid_dom(json: &str) -> Result<Grid, RefineError> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|e| archive_err(format!("grid.json: {e}")))?;
-    let arr = value
-        .as_array()
-        .ok_or_else(|| archive_err("grid.json: top level is not an array".to_string()))?;
+    let serde_json::Value::Array(arr) = value else {
+        return Err(archive_err(
+            "grid.json: top level is not an array".to_string(),
+        ));
+    };
     if arr.len() > MAX_IMPORT_ROWS {
         return Err(limit_exceeded("row", MAX_IMPORT_ROWS, arr.len()));
     }
@@ -3480,40 +5160,64 @@ pub fn parse_project_grid_json(json: &str) -> Result<Grid, RefineError> {
             "import exceeds the total cell limit of {MAX_TOTAL_CELLS} (would pad to {total_cells} cells)"
         )));
     }
+    let width = names.len();
     let mut rows: Vec<Row> = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
-        let obj = item
-            .as_object()
-            .ok_or_else(|| archive_err(format!("grid.json: row {i} is not an object")))?;
-        for key in obj.keys() {
-            if !is_reserved_row_key(key) && !column_index.contains_key(key) {
-                return Err(archive_err(format!(
-                    "grid.json: row {i} has unknown column {key:?}"
-                )));
-            }
-        }
-        let mut cells: Vec<Cell> = Vec::with_capacity(names.len());
-        for name in &names {
-            match obj.get(name) {
-                None => cells.push(Cell::new(CellValue::Null)),
-                Some(v) => cells.push(parse_project_cell(v, i, name)?),
-            }
-        }
-        let mut row = Row::new(cells);
-        // Reserved metadata keys read back into the row's flag state.
-        for key in ["flagged", "starred"] {
-            if let Some(v) = obj.get(key) {
-                let Some(b) = v.as_bool() else {
+    for (i, item) in arr.into_iter().enumerate() {
+        let serde_json::Value::Object(obj) = item else {
+            return Err(archive_err(format!("grid.json: row {i} is not an object")));
+        };
+        let mut cells: Vec<Cell> = Vec::with_capacity(width);
+        cells.resize_with(width, Cell::null);
+        let mut flagged = false;
+        let mut starred = false;
+        for (key, val) in obj {
+            if is_reserved_row_key(&key) {
+                let Some(b) = val.as_bool() else {
                     return Err(archive_err(format!(
                         "grid.json: row {i} has non-boolean reserved key {key:?}; columns named \"flagged\"/\"starred\" do not round-trip in the archive row-object shape (rename the column)"
                     )));
                 };
                 if key == "flagged" {
-                    row.set_flagged(b);
+                    flagged = b;
                 } else {
-                    row.set_starred(b);
+                    starred = b;
                 }
+                continue;
             }
+            let Some(&idx) = column_index.get(&key) else {
+                return Err(archive_err(format!(
+                    "grid.json: row {i} has unknown column {key:?}"
+                )));
+            };
+            cells[idx] = match val {
+                serde_json::Value::Null => Cell::null(),
+                serde_json::Value::Bool(b) => Cell::new(CellValue::Boolean(b)),
+                serde_json::Value::Number(n) => {
+                    let f = n.as_f64().ok_or_else(|| {
+                        archive_err(format!(
+                            "grid.json: row {i} column {key:?}: number is not representable as f64"
+                        ))
+                    })?;
+                    Cell::new(CellValue::Number(f))
+                }
+                serde_json::Value::String(s) => {
+                    if s.len() > MAX_PROJECT_CELL_TEXT_BYTES {
+                        return Err(archive_err(format!(
+                            "grid.json: row {i} column {key:?}: string of {} bytes exceeds the {MAX_PROJECT_CELL_TEXT_BYTES}-byte cell text budget",
+                            s.len()
+                        )));
+                    }
+                    Cell::new(export_str_to_val(s))
+                }
+                other => parse_project_cell(&other, i, &key)?,
+            };
+        }
+        let mut row = Row::new(cells);
+        if flagged {
+            row.set_flagged(true);
+        }
+        if starred {
+            row.set_starred(true);
         }
         rows.push(row);
     }
@@ -3597,10 +5301,7 @@ fn parse_export_value(v: &serde_json::Value, ctx: &str) -> Result<CellValue, Ref
             // canonical ISO-8601 UTC string parses as a date, anything
             // else as a plain string — the same choice the OPFS history
             // parser in refiners-web makes for this shape.
-            match CellValue::date(s) {
-                Ok(date) => Ok(date),
-                Err(_) => Ok(CellValue::String(s.clone())),
-            }
+            Ok(export_str_to_val(s.clone()))
         }
         serde_json::Value::Object(obj) => match obj.get("error") {
             Some(serde_json::Value::String(msg)) => {
@@ -3721,7 +5422,7 @@ fn history_err(msg: String) -> RefineError {
 }
 
 /// Error helper for field-shape failures inside `history.json`.
-fn history_invalid(what: &str) -> RefineError {
+fn hist_inv(what: &str) -> RefineError {
     history_err(format!("invalid history: {what}"))
 }
 
@@ -3730,7 +5431,7 @@ fn history_as_object<'a>(
     what: &str,
 ) -> Result<&'a serde_json::Map<String, serde_json::Value>, RefineError> {
     v.as_object()
-        .ok_or_else(|| history_invalid(&format!("{what} is not an object")))
+        .ok_or_else(|| hist_inv(&format!("{what} is not an object")))
 }
 
 fn history_get<'a>(
@@ -3738,7 +5439,7 @@ fn history_get<'a>(
     key: &str,
 ) -> Result<&'a serde_json::Value, RefineError> {
     obj.get(key)
-        .ok_or_else(|| history_invalid(&format!("missing field '{key}'")))
+        .ok_or_else(|| hist_inv(&format!("missing field '{key}'")))
 }
 
 fn history_get_usize(
@@ -3748,7 +5449,7 @@ fn history_get_usize(
     history_get(obj, key)?
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
-        .ok_or_else(|| history_invalid(&format!("field '{key}' is not a non-negative integer")))
+        .ok_or_else(|| hist_inv(&format!("field '{key}' is not a non-negative integer")))
 }
 
 /// Reads a boolean history field.
@@ -3758,7 +5459,7 @@ fn history_get_bool(
 ) -> Result<bool, RefineError> {
     history_get(obj, key)?
         .as_bool()
-        .ok_or_else(|| history_invalid(&format!("field '{key}' is not a boolean")))
+        .ok_or_else(|| hist_inv(&format!("field '{key}' is not a boolean")))
 }
 
 /// Parses an optional parallel boolean array of an operation entry
@@ -3775,9 +5476,9 @@ fn parse_optional_flag_array(
     };
     let arr = v
         .as_array()
-        .ok_or_else(|| history_invalid(&format!("'{key}' is not an array")))?;
+        .ok_or_else(|| hist_inv(&format!("'{key}' is not an array")))?;
     if arr.len() != expected_len {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "'{key}' has {} entries, expected {expected_len} (one per appended row)",
             arr.len()
         )));
@@ -3785,7 +5486,7 @@ fn parse_optional_flag_array(
     let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
         out.push(item.as_bool().ok_or_else(|| {
-            history_invalid(&format!("'{key}' entry {i} is not a boolean"))
+            hist_inv(&format!("'{key}' entry {i} is not a boolean"))
         })?);
     }
     Ok(Some(out))
@@ -3797,7 +5498,7 @@ fn history_get_str<'a>(
 ) -> Result<&'a str, RefineError> {
     history_get(obj, key)?
         .as_str()
-        .ok_or_else(|| history_invalid(&format!("field '{key}' is not a string")))
+        .ok_or_else(|| hist_inv(&format!("field '{key}' is not a string")))
 }
 
 /// Checks a row index against the parse-time row bound: the loaded
@@ -3812,7 +5513,7 @@ fn history_get_str<'a>(
 /// and reverts every operation against the actual grid states.
 fn history_check_row(row: usize, row_bound: usize) -> Result<(), RefineError> {
     if row >= row_bound {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "row index {row} out of bounds for {row_bound} rows"
         )));
     }
@@ -3854,7 +5555,7 @@ fn history_appended_rows(v: &serde_json::Value) -> usize {
 /// necessarily valid against the *final* grid.
 fn history_check_column(col: usize) -> Result<(), RefineError> {
     if col >= MAX_COLUMNS {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "column index {col} exceeds the {MAX_COLUMNS}-column budget"
         )));
     }
@@ -3865,7 +5566,7 @@ fn history_check_column(col: usize) -> Result<(), RefineError> {
 /// text budget.
 fn history_check_text(text: &str, what: &str) -> Result<(), RefineError> {
     if text.len() > MAX_PROJECT_CELL_TEXT_BYTES {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "{what} of {} bytes exceeds the {MAX_PROJECT_CELL_TEXT_BYTES}-byte budget",
             text.len()
         )));
@@ -3881,7 +5582,7 @@ fn history_parse_recon(v: &serde_json::Value) -> Result<Option<Recon>, RefineErr
         serde_json::Value::Null => Ok(None),
         other => Recon::from_json(other)
             .map(Some)
-            .map_err(|e| history_invalid(&format!("invalid recon JSON: {e}"))),
+            .map_err(|e| hist_inv(&format!("invalid recon JSON: {e}"))),
     }
 }
 
@@ -3909,14 +5610,14 @@ fn history_parse_optional_ext_data(
         Some(v) => {
             if let Some(entries) = v.get("entries").and_then(|e| e.as_array()) {
                 if entries.len() > 1000 {
-                    return Err(history_invalid(&format!(
+                    return Err(hist_inv(&format!(
                         "'{key}.entries' exceeds the 1000 entry budget"
                     )));
                 }
             }
             CellExtData::from_json(v)
                 .map(Some)
-                .map_err(|e| history_invalid(&format!("invalid ext data JSON: {e}")))
+                .map_err(|e| hist_inv(&format!("invalid ext data JSON: {e}")))
         }
     }
 }
@@ -3928,11 +5629,11 @@ fn parse_project_cell_changes(
 ) -> Result<Vec<CellChange>, RefineError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| history_invalid("'changes' is not an array"))?;
+        .ok_or_else(|| hist_inv("'changes' is not an array"))?;
     // A mass edit touches each row at most once in practice; the cap
     // bounds the work for malicious input.
     if arr.len() > row_bound {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "{} cell changes exceed the {row_bound} row budget",
             arr.len()
         )));
@@ -3970,9 +5671,9 @@ fn parse_project_recon_changes(
 ) -> Result<Vec<ReconChange>, RefineError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| history_invalid("'changes' is not an array"))?;
+        .ok_or_else(|| hist_inv("'changes' is not an array"))?;
     if arr.len() > row_bound {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "{} recon changes exceed the {row_bound} row budget",
             arr.len()
         )));
@@ -3996,9 +5697,9 @@ fn parse_project_recon_changes(
 fn parse_project_values(v: &serde_json::Value, row_bound: usize) -> Result<Vec<CellValue>, RefineError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| history_invalid("'values' is not an array"))?;
+        .ok_or_else(|| hist_inv("'values' is not an array"))?;
     if arr.len() > row_bound {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "{} values exceed the {row_bound} row budget",
             arr.len()
         )));
@@ -4014,12 +5715,12 @@ fn parse_project_extend_properties(
 ) -> Result<Vec<DataExtProperty>, RefineError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| history_invalid("'properties' is not an array"))?;
+        .ok_or_else(|| hist_inv("'properties' is not an array"))?;
     if arr.is_empty() {
-        return Err(history_invalid("'properties' must not be empty"));
+        return Err(hist_inv("'properties' must not be empty"));
     }
     if arr.len() > MAX_COLUMNS {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "{} properties exceed the {MAX_COLUMNS}-column budget",
             arr.len()
         )));
@@ -4055,9 +5756,9 @@ fn parse_project_extend_rows(
 ) -> Result<Vec<Vec<CellValue>>, RefineError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| history_invalid("'fetched_rows' is not an array"))?;
+        .ok_or_else(|| hist_inv("'fetched_rows' is not an array"))?;
     if arr.len() > row_bound {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "{} fetched rows exceed the {row_bound} row budget",
             arr.len()
         )));
@@ -4066,9 +5767,9 @@ fn parse_project_extend_rows(
         .map(|row| {
             let row_arr = row
                 .as_array()
-                .ok_or_else(|| history_invalid("'fetched_rows' entry is not an array"))?;
+                .ok_or_else(|| hist_inv("'fetched_rows' entry is not an array"))?;
             if row_arr.len() != property_count {
-                return Err(history_invalid(&format!(
+                return Err(hist_inv(&format!(
                     "fetched row has {} values, expected {property_count}",
                     row_arr.len()
                 )));
@@ -4085,9 +5786,9 @@ fn parse_project_extend_rows(
 fn parse_project_old_column_names(v: &serde_json::Value) -> Result<Vec<String>, RefineError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| history_invalid("'old_column_names' is not an array"))?;
+        .ok_or_else(|| hist_inv("'old_column_names' is not an array"))?;
     if arr.len() > MAX_COLUMNS {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "{} column names exceed the {MAX_COLUMNS}-column budget",
             arr.len()
         )));
@@ -4096,7 +5797,7 @@ fn parse_project_old_column_names(v: &serde_json::Value) -> Result<Vec<String>, 
         .map(|n| {
             let s = n
                 .as_str()
-                .ok_or_else(|| history_invalid("'old_column_names' entry is not a string"))?;
+                .ok_or_else(|| hist_inv("'old_column_names' entry is not a string"))?;
             history_check_text(s, "column name")?;
             Ok(s.to_string())
         })
@@ -4120,9 +5821,9 @@ fn parse_project_optional_old_ext_data_rows(
         Some(v) => {
             let arr = v
                 .as_array()
-                .ok_or_else(|| history_invalid("'old_ext_data' is not an array"))?;
+                .ok_or_else(|| hist_inv("'old_ext_data' is not an array"))?;
             if arr.len() > row_bound {
-                return Err(history_invalid(&format!(
+                return Err(hist_inv(&format!(
                     "'old_ext_data' has {} rows, exceeding the {row_bound} row budget",
                     arr.len()
                 )));
@@ -4133,7 +5834,7 @@ fn parse_project_optional_old_ext_data_rows(
                     rows.push(None);
                 } else {
                     let ext = CellExtData::from_json(entry).map_err(|e| {
-                        history_invalid(&format!("'old_ext_data' row {i}: {e}"))
+                        hist_inv(&format!("'old_ext_data' row {i}: {e}"))
                     })?;
                     rows.push(Some(ext));
                 }
@@ -4148,7 +5849,7 @@ fn parse_project_optional_old_ext_data_rows(
 /// cannot bypass the operation budget.
 fn spend_operation_budget(budget: &mut usize) -> Result<(), RefineError> {
     if *budget == 0 {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "operation count exceeds the {MAX_PROJECT_HISTORY_OPS}-operation budget"
         )));
     }
@@ -4166,9 +5867,9 @@ fn spend_operation_budget(budget: &mut usize) -> Result<(), RefineError> {
 /// row-less grid therefore does not round-trip).
 fn parse_project_old_grid(v: &serde_json::Value) -> Result<Grid, RefineError> {
     let json = serde_json::to_string(v)
-        .map_err(|e| history_invalid(&format!("old_grid is not serializable: {e}")))?;
+        .map_err(|e| hist_inv(&format!("old_grid is not serializable: {e}")))?;
     parse_project_grid_json(&json)
-        .map_err(|e| history_invalid(&format!("invalid old_grid: {e}")))
+        .map_err(|e| hist_inv(&format!("invalid old_grid: {e}")))
 }
 
 /// Parses one operation object (the shape written by refiners-export's
@@ -4221,9 +5922,9 @@ fn parse_project_operation(
         "mass_rename_column" => {
             let arr = history_get(obj, "changes")?
                 .as_array()
-                .ok_or_else(|| history_invalid("'changes' is not an array"))?;
+                .ok_or_else(|| hist_inv("'changes' is not an array"))?;
             if arr.len() > MAX_COLUMNS {
-                return Err(history_invalid(&format!(
+                return Err(hist_inv(&format!(
                     "{} renames exceed the {MAX_COLUMNS}-column budget",
                     arr.len()
                 )));
@@ -4302,12 +6003,12 @@ fn parse_project_operation(
             // here, the same gap as the append_rows cells.
             let cols_arr = history_get(obj, "cols")?
                 .as_array()
-                .ok_or_else(|| history_invalid("'cols' is not an array"))?;
+                .ok_or_else(|| hist_inv("'cols' is not an array"))?;
             if cols_arr.is_empty() {
-                return Err(history_invalid("'cols' must not be empty"));
+                return Err(hist_inv("'cols' must not be empty"));
             }
             if cols_arr.len() > MAX_COLUMNS {
-                return Err(history_invalid(&format!(
+                return Err(hist_inv(&format!(
                     "{} removed columns exceed the {MAX_COLUMNS}-column budget",
                     cols_arr.len()
                 )));
@@ -4318,7 +6019,7 @@ fn parse_project_operation(
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok())
                     .ok_or_else(|| {
-                        history_invalid(&format!("'cols' entry {i} is not a non-negative integer"))
+                        hist_inv(&format!("'cols' entry {i} is not a non-negative integer"))
                     })?;
                 history_check_column(index)?;
                 cols.push(index);
@@ -4328,16 +6029,16 @@ fn parse_project_operation(
             // is rejected here rather than at replay time.
             for pair in cols.windows(2) {
                 if pair[0] >= pair[1] {
-                    return Err(history_invalid(
+                    return Err(hist_inv(
                         "'cols' must be strictly ascending and deduplicated",
                     ));
                 }
             }
             let removed_arr = history_get(obj, "removed")?
                 .as_array()
-                .ok_or_else(|| history_invalid("'removed' is not an array"))?;
+                .ok_or_else(|| hist_inv("'removed' is not an array"))?;
             if removed_arr.len() != cols.len() {
-                return Err(history_invalid(&format!(
+                return Err(hist_inv(&format!(
                     "'removed' has {} entries, expected {} (one per entry of 'cols')",
                     removed_arr.len(),
                     cols.len()
@@ -4350,7 +6051,7 @@ fn parse_project_operation(
                 let index = history_get_usize(entry, "index")?;
                 history_check_column(index)?;
                 if index != cols[i] {
-                    return Err(history_invalid(&format!(
+                    return Err(hist_inv(&format!(
                         "'removed' entry {i} has index {index}, expected {} (parallel to 'cols')",
                         cols[i]
                     )));
@@ -4360,17 +6061,17 @@ fn parse_project_operation(
                 let cells_arr = history_get(entry, "cells")?
                     .as_array()
                     .ok_or_else(|| {
-                        history_invalid(&format!("'removed' entry {i} 'cells' is not an array"))
+                        hist_inv(&format!("'removed' entry {i} 'cells' is not an array"))
                     })?;
                 if cells_arr.len() > row_bound {
-                    return Err(history_invalid(&format!(
+                    return Err(hist_inv(&format!(
                         "'removed' entry {i} has {} cells, exceeding the {row_bound} row budget",
                         cells_arr.len()
                     )));
                 }
                 total_cells += cells_arr.len() as u64;
                 if total_cells > MAX_TOTAL_CELLS {
-                    return Err(history_invalid(&format!(
+                    return Err(hist_inv(&format!(
                         "removed columns exceed the total cell limit of {MAX_TOTAL_CELLS}"
                     )));
                 }
@@ -4457,15 +6158,15 @@ fn parse_project_operation(
             // archive_exporter; absent in older archives.
             let prior_row_count = history_get_usize(obj, "prior_row_count")?;
             if prior_row_count > MAX_HISTORY_ROW_INDEX {
-                return Err(history_invalid(&format!(
+                return Err(hist_inv(&format!(
                     "prior_row_count {prior_row_count} exceeds the {MAX_HISTORY_ROW_INDEX} row sanity cap"
                 )));
             }
             let arr = history_get(obj, "rows")?
                 .as_array()
-                .ok_or_else(|| history_invalid("'rows' is not an array"))?;
+                .ok_or_else(|| hist_inv("'rows' is not an array"))?;
             if arr.len() > MAX_IMPORT_ROWS {
-                return Err(history_invalid(&format!(
+                return Err(hist_inv(&format!(
                     "{} appended rows exceed the {MAX_IMPORT_ROWS} row budget",
                     arr.len()
                 )));
@@ -4475,17 +6176,17 @@ fn parse_project_operation(
             let mut total_cells: u64 = 0;
             for (i, item) in arr.iter().enumerate() {
                 let cells = item.as_array().ok_or_else(|| {
-                    history_invalid(&format!("'rows' entry {i} is not an array"))
+                    hist_inv(&format!("'rows' entry {i} is not an array"))
                 })?;
                 if cells.len() != width {
-                    return Err(history_invalid(&format!(
+                    return Err(hist_inv(&format!(
                         "'rows' entry {i} has {} cells, expected {width}",
                         cells.len()
                     )));
                 }
                 total_cells += cells.len() as u64;
                 if total_cells > MAX_TOTAL_CELLS {
-                    return Err(history_invalid(&format!(
+                    return Err(hist_inv(&format!(
                         "appended rows exceed the total cell limit of {MAX_TOTAL_CELLS}"
                     )));
                 }
@@ -4519,9 +6220,9 @@ fn parse_project_operation(
             // It is not flattened for OpenRefine export compatibility.
             let arr = history_get(obj, "operations")?
                 .as_array()
-                .ok_or_else(|| history_invalid("'operations' is not an array"))?;
+                .ok_or_else(|| hist_inv("'operations' is not an array"))?;
             if arr.is_empty() {
-                return Err(history_invalid("'operations' must not be empty"));
+                return Err(hist_inv("'operations' must not be empty"));
             }
             let mut operations = Vec::with_capacity(arr.len());
             for item in arr {
@@ -4536,10 +6237,10 @@ fn parse_project_operation(
                     | Operation::SetRecon { .. }
                     | Operation::MassSetRecon { .. } => {}
                     Operation::Batch { .. } => {
-                        return Err(history_invalid("nested batches are not allowed"))
+                        return Err(hist_inv("nested batches are not allowed"))
                     }
                     other => {
-                        return Err(history_invalid(&format!(
+                        return Err(hist_inv(&format!(
                             "batch inner operation is not a value/recon edit: {other:?}"
                         )))
                     }
@@ -4574,14 +6275,14 @@ fn parse_project_operation(
                     value_column_name: value_column_name.to_string(),
                 },
             )
-            .map_err(|e| history_invalid(&format!("invalid transpose_columns_into_rows: {e}")))
+            .map_err(|e| hist_inv(&format!("invalid transpose_columns_into_rows: {e}")))
         }
         "transpose_rows_into_columns" => {
             let column = history_get_usize(obj, "column")?;
             let row_count = history_get_usize(obj, "row_count")?;
             let old_grid = parse_project_old_grid(history_get(obj, "old_grid")?)?;
             Operation::transpose_rows_into_columns(&old_grid, TransposeRowsParams { column, row_count })
-                .map_err(|e| history_invalid(&format!("invalid transpose_rows_into_columns: {e}")))
+                .map_err(|e| hist_inv(&format!("invalid transpose_rows_into_columns: {e}")))
         }
         "transpose_columns_into_rows_combined" => {
             // Combined-column mode (#173): a separate operation
@@ -4611,7 +6312,7 @@ fn parse_project_operation(
                 },
             )
             .map_err(|e| {
-                history_invalid(&format!("invalid transpose_columns_into_rows_combined: {e}"))
+                hist_inv(&format!("invalid transpose_columns_into_rows_combined: {e}"))
             })
         }
         "split_multi_valued_cells" => {
@@ -4624,12 +6325,12 @@ fn parse_project_operation(
             let mode = if let Some(sep) = mode_obj.get("separator") {
                 let separator = sep
                     .as_str()
-                    .ok_or_else(|| history_invalid("field 'separator' is not a string"))?;
+                    .ok_or_else(|| hist_inv("field 'separator' is not a string"))?;
                 history_check_text(separator, "separator")?;
                 let regex = match mode_obj.get("regex") {
                     Some(v) => v
                         .as_bool()
-                        .ok_or_else(|| history_invalid("field 'regex' is not a boolean"))?,
+                        .ok_or_else(|| hist_inv("field 'regex' is not a boolean"))?,
                     None => false,
                 };
                 SplitMode::Separator {
@@ -4639,9 +6340,9 @@ fn parse_project_operation(
             } else if let Some(lengths) = mode_obj.get("lengths") {
                 let arr = lengths
                     .as_array()
-                    .ok_or_else(|| history_invalid("field 'lengths' is not an array"))?;
+                    .ok_or_else(|| hist_inv("field 'lengths' is not an array"))?;
                 if arr.len() > MAX_COLUMNS {
-                    return Err(history_invalid(&format!(
+                    return Err(hist_inv(&format!(
                         "{} field lengths exceed the {MAX_COLUMNS}-column budget",
                         arr.len()
                     )));
@@ -4652,13 +6353,13 @@ fn parse_project_operation(
                         .as_u64()
                         .and_then(|n| usize::try_from(n).ok())
                         .ok_or_else(|| {
-                            history_invalid("field 'lengths' entry is not a non-negative integer")
+                            hist_inv("field 'lengths' entry is not a non-negative integer")
                         })?;
                     field_lengths.push(n);
                 }
                 SplitMode::Lengths { field_lengths }
             } else {
-                return Err(history_invalid("mode must have 'separator' or 'lengths'"));
+                return Err(hist_inv("mode must have 'separator' or 'lengths'"));
             };
             let old_grid = parse_project_old_grid(history_get(obj, "old_grid")?)?;
             Operation::split_multi_valued_cells(
@@ -4669,7 +6370,7 @@ fn parse_project_operation(
                     mode,
                 },
             )
-            .map_err(|e| history_invalid(&format!("invalid split_multi_valued_cells: {e}")))
+            .map_err(|e| hist_inv(&format!("invalid split_multi_valued_cells: {e}")))
         }
         "blank_down" | "fill_down" => {
             // Shape: {"op": "blank_down"|"fill_down", "column": name,
@@ -4718,9 +6419,9 @@ fn parse_project_operation(
                     separator: separator.to_string(),
                 },
             )
-            .map_err(|e| history_invalid(&format!("invalid join_multi_valued_cells: {e}")))
+            .map_err(|e| hist_inv(&format!("invalid join_multi_valued_cells: {e}")))
         }
-        other => Err(history_invalid(&format!("unknown operation '{other}'"))),
+        other => Err(hist_inv(&format!("unknown operation '{other}'"))),
     }
 }
 
@@ -4734,9 +6435,9 @@ fn parse_project_old_cells(
 ) -> Result<Vec<Cell>, RefineError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| history_invalid("'old_cells' is not an array"))?;
+        .ok_or_else(|| hist_inv("'old_cells' is not an array"))?;
     if arr.len() > row_bound {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "{} old cells exceed the {row_bound} row budget",
             arr.len()
         )));
@@ -4769,9 +6470,9 @@ fn parse_project_row_flag_changes(
 ) -> Result<Vec<RowFlagChange>, RefineError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| history_invalid("'changes' is not an array"))?;
+        .ok_or_else(|| hist_inv("'changes' is not an array"))?;
     if arr.len() > row_bound {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "{} row flag changes exceed the {row_bound} row budget",
             arr.len()
         )));
@@ -4799,9 +6500,9 @@ fn parse_project_history_branch(
 ) -> Result<Vec<Operation>, RefineError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| history_invalid("history branch is not an array"))?;
+        .ok_or_else(|| hist_inv("history branch is not an array"))?;
     if arr.len() > MAX_PROJECT_HISTORY_OPS {
-        return Err(history_invalid(&format!(
+        return Err(hist_inv(&format!(
             "{} operations exceed the {MAX_PROJECT_HISTORY_OPS}-operation budget",
             arr.len()
         )));
@@ -4809,6 +6510,787 @@ fn parse_project_history_branch(
     arr.iter()
         .map(|op| parse_project_operation(op, grid, row_bound, budget))
         .collect()
+}
+
+/// Parses a single bare cell value (`null`, `bool`, `number`, `string`) in the
+/// fast history parser. Returns `Ok(None)` for objects/arrays/syntax errors so
+/// the caller delegates to the DOM parser.
+#[inline]
+fn parse_hist_val_fast(
+    json: &str,
+    bytes: &[u8],
+    pos: &mut usize,
+    ctx: &str,
+) -> Result<Option<CellValue>, RefineError> {
+    let i = *pos;
+    if i >= bytes.len() {
+        return Ok(None);
+    }
+    match bytes[i] {
+        b'"' => {
+            let s = match json_scan_str(json, bytes, pos) {
+                Some(JsonStrTok::Plain(raw)) => {
+                    if raw.len() > MAX_PROJECT_CELL_TEXT_BYTES {
+                        return Err(archive_err(format!(
+                            "{ctx}: string of {} bytes exceeds the {MAX_PROJECT_CELL_TEXT_BYTES}-byte cell text budget",
+                            raw.len()
+                        )));
+                    }
+                    raw.to_owned()
+                }
+                Some(JsonStrTok::Escaped(open, close)) => {
+                    let Ok(unesc) = serde_json::from_str::<String>(&json[open..=close]) else {
+                        return Ok(None);
+                    };
+                    if unesc.len() > MAX_PROJECT_CELL_TEXT_BYTES {
+                        return Err(archive_err(format!(
+                            "{ctx}: string of {} bytes exceeds the {MAX_PROJECT_CELL_TEXT_BYTES}-byte cell text budget",
+                            unesc.len()
+                        )));
+                    }
+                    unesc
+                }
+                None => return Ok(None),
+            };
+            Ok(Some(export_str_to_val(s)))
+        }
+        b'n' => {
+            if bytes[i..].starts_with(b"null") {
+                *pos = i + 4;
+                Ok(Some(CellValue::Null))
+            } else {
+                Ok(None)
+            }
+        }
+        b't' => {
+            if bytes[i..].starts_with(b"true") {
+                *pos = i + 4;
+                Ok(Some(CellValue::Boolean(true)))
+            } else {
+                Ok(None)
+            }
+        }
+        b'f' => {
+            if bytes[i..].starts_with(b"false") {
+                *pos = i + 5;
+                Ok(Some(CellValue::Boolean(false)))
+            } else {
+                Ok(None)
+            }
+        }
+        b'-' | b'0'..=b'9' => match json_scan_num(json, bytes, pos) {
+            Some(Ok(n)) => Ok(Some(CellValue::Number(n))),
+            Some(Err(())) => Err(archive_err(format!(
+                "{ctx}: number is not representable as f64"
+            ))),
+            None => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Parses a JSON string token into an owned `String`, delegating to `Ok(None)`
+/// on malformed syntax.
+#[inline]
+fn parse_hist_str_fast(json: &str, bytes: &[u8], pos: &mut usize) -> Option<String> {
+    match json_scan_str(json, bytes, pos) {
+        Some(JsonStrTok::Plain(raw)) => Some(raw.to_owned()),
+        Some(JsonStrTok::Escaped(open, close)) => serde_json::from_str::<String>(&json[open..=close]).ok(),
+        None => None,
+    }
+}
+
+/// Fast single-pass streaming parser for a `mass_edit` `changes` array when
+/// entries contain only `row`, `old`, and `new` (no `old_recon`/`old_ext_data`
+/// or object/array values). Returns `Ok(None)` on anything else (including
+/// `row >= row_bound`, since a later `append_rows` op could widen `row_bound`).
+fn parse_hist_mass_edit_changes_fast(
+    json: &str,
+    bytes: &[u8],
+    pos: &mut usize,
+    row_bound: usize,
+) -> Result<Option<Vec<CellChange>>, RefineError> {
+    let len = bytes.len();
+    json_skip_ws(bytes, pos);
+    if *pos >= len || bytes[*pos] != b'[' {
+        return Ok(None);
+    }
+    *pos += 1;
+    json_skip_ws(bytes, pos);
+    if *pos >= len {
+        return Ok(None);
+    }
+    if bytes[*pos] == b']' {
+        *pos += 1;
+        return Ok(Some(Vec::new()));
+    }
+
+    let mut changes: Vec<CellChange> = Vec::new();
+    let mut est_reserved = false;
+    loop {
+        if changes.len() >= row_bound {
+            // Delegate so append_rows row_bound widening / exact error applies.
+            return Ok(None);
+        }
+        let item_start = *pos;
+        if bytes[*pos] != b'{' {
+            return Ok(None);
+        }
+        *pos += 1;
+
+        // Ultra-fast path for pretty-printed archive_exporter output:
+        //   {
+        //     "row": N,
+        //     "old": V,
+        //     "new": V
+        //   }
+        let (row, old, new) = if *pos < len && bytes[*pos] == b'\n' {
+            let mut p = *pos + 1;
+            let mut fast_ok = false;
+            let mut r_val = 0usize;
+            let mut o_val = CellValue::Null;
+            let mut n_val = CellValue::Null;
+            if bytes[p..].starts_with(b"          \"row\": ") {
+                p += 17;
+                if let Some(r) = json_scan_usize(bytes, &mut p) {
+                    if bytes[p..].starts_with(b",\n          \"old\": ") {
+                        p += 19;
+                        if let Some(o) = parse_hist_val_fast(
+                            json,
+                            bytes,
+                            &mut p,
+                            "history.json: mass_edit change 'old'",
+                        )? {
+                            if bytes[p..].starts_with(b",\n          \"new\": ") {
+                                p += 19;
+                                if let Some(n) = parse_hist_val_fast(
+                                    json,
+                                    bytes,
+                                    &mut p,
+                                    "history.json: mass_edit change 'new'",
+                                )? {
+                                    if bytes[p..].starts_with(b"\n        }") {
+                                        p += 10;
+                                        *pos = p;
+                                        r_val = r;
+                                        o_val = o;
+                                        n_val = n;
+                                        fast_ok = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if fast_ok {
+                if r_val >= row_bound {
+                    return Ok(None);
+                }
+                (r_val, o_val, n_val)
+            } else {
+                // Fall back to general single-entry key loop from `{` + 1.
+                let Some(parsed) = parse_hist_cell_change_general(json, bytes, pos, row_bound)?
+                else {
+                    return Ok(None);
+                };
+                parsed
+            }
+        } else {
+            let Some(parsed) = parse_hist_cell_change_general(json, bytes, pos, row_bound)? else {
+                return Ok(None);
+            };
+            parsed
+        };
+
+        if !est_reserved && changes.is_empty() {
+            let entry_bytes = (*pos).saturating_sub(item_start).max(16);
+            let remaining = len.saturating_sub(*pos);
+            let est = (remaining / entry_bytes).saturating_add(1).min(row_bound);
+            changes.reserve(est);
+            est_reserved = true;
+        }
+        changes.push(CellChange {
+            row,
+            old,
+            new,
+            old_recon: None,
+            old_ext_data: None,
+        });
+
+        if bytes[*pos..].starts_with(b",\n        ") {
+            *pos += 10;
+            continue;
+        }
+        json_skip_ws(bytes, pos);
+        if *pos >= len {
+            return Ok(None);
+        }
+        match bytes[*pos] {
+            b',' => {
+                *pos += 1;
+                json_skip_ws(bytes, pos);
+                if *pos >= len {
+                    return Ok(None);
+                }
+            }
+            b']' => {
+                *pos += 1;
+                break;
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(changes))
+}
+
+fn parse_hist_cell_change_general(
+    json: &str,
+    bytes: &[u8],
+    pos: &mut usize,
+    row_bound: usize,
+) -> Result<Option<(usize, CellValue, CellValue)>, RefineError> {
+    let len = bytes.len();
+    let mut row: Option<usize> = None;
+    let mut old: Option<CellValue> = None;
+    let mut new: Option<CellValue> = None;
+    loop {
+        json_skip_ws(bytes, pos);
+        let Some(JsonStrTok::Plain(k)) = json_scan_str(json, bytes, pos) else {
+            return Ok(None);
+        };
+        json_skip_ws(bytes, pos);
+        if *pos >= len || bytes[*pos] != b':' {
+            return Ok(None);
+        }
+        *pos += 1;
+        json_skip_ws(bytes, pos);
+        match k {
+            "row" if row.is_none() => {
+                let Some(r) = json_scan_usize(bytes, pos) else {
+                    return Ok(None);
+                };
+                if r >= row_bound {
+                    return Ok(None);
+                }
+                row = Some(r);
+            }
+            "old" if old.is_none() => {
+                let Some(v) = parse_hist_val_fast(
+                    json,
+                    bytes,
+                    pos,
+                    "history.json: mass_edit change 'old'",
+                )?
+                else {
+                    return Ok(None);
+                };
+                old = Some(v);
+            }
+            "new" if new.is_none() => {
+                let Some(v) = parse_hist_val_fast(
+                    json,
+                    bytes,
+                    pos,
+                    "history.json: mass_edit change 'new'",
+                )?
+                else {
+                    return Ok(None);
+                };
+                new = Some(v);
+            }
+            _ => return Ok(None),
+        }
+        json_skip_ws(bytes, pos);
+        if *pos >= len {
+            return Ok(None);
+        }
+        match bytes[*pos] {
+            b',' => *pos += 1,
+            b'}' => {
+                *pos += 1;
+                break;
+            }
+            _ => return Ok(None),
+        }
+    }
+    let (Some(r), Some(o), Some(n)) = (row, old, new) else {
+        return Ok(None);
+    };
+    Ok(Some((r, o, n)))
+}
+
+fn parse_hist_flag_changes_fast(
+    json: &str,
+    bytes: &[u8],
+    pos: &mut usize,
+    row_bound: usize,
+) -> Result<Option<Vec<RowFlagChange>>, RefineError> {
+    let len = bytes.len();
+    json_skip_ws(bytes, pos);
+    if *pos >= len || bytes[*pos] != b'[' {
+        return Ok(None);
+    }
+    *pos += 1;
+    json_skip_ws(bytes, pos);
+    if *pos >= len {
+        return Ok(None);
+    }
+    if bytes[*pos] == b']' {
+        *pos += 1;
+        return Ok(Some(Vec::new()));
+    }
+    let mut changes: Vec<RowFlagChange> = Vec::new();
+    loop {
+        if changes.len() >= row_bound || bytes[*pos] != b'{' {
+            return Ok(None);
+        }
+        *pos += 1;
+        let mut row: Option<usize> = None;
+        let mut old: Option<bool> = None;
+        let mut new: Option<bool> = None;
+        loop {
+            json_skip_ws(bytes, pos);
+            let Some(JsonStrTok::Plain(k)) = json_scan_str(json, bytes, pos) else {
+                return Ok(None);
+            };
+            json_skip_ws(bytes, pos);
+            if *pos >= len || bytes[*pos] != b':' {
+                return Ok(None);
+            }
+            *pos += 1;
+            json_skip_ws(bytes, pos);
+            match k {
+                "row" if row.is_none() => {
+                    let Some(r) = json_scan_usize(bytes, pos) else {
+                        return Ok(None);
+                    };
+                    if r >= row_bound {
+                        return Ok(None);
+                    }
+                    row = Some(r);
+                }
+                "old" if old.is_none() => {
+                    let Some(b) = parse_json_bool(bytes, pos) else {
+                        return Ok(None);
+                    };
+                    old = Some(b);
+                }
+                "new" if new.is_none() => {
+                    let Some(b) = parse_json_bool(bytes, pos) else {
+                        return Ok(None);
+                    };
+                    new = Some(b);
+                }
+                _ => return Ok(None),
+            }
+            json_skip_ws(bytes, pos);
+            if *pos >= len {
+                return Ok(None);
+            }
+            match bytes[*pos] {
+                b',' => *pos += 1,
+                b'}' => {
+                    *pos += 1;
+                    break;
+                }
+                _ => return Ok(None),
+            }
+        }
+        let (Some(r), Some(o), Some(n)) = (row, old, new) else {
+            return Ok(None);
+        };
+        changes.push(RowFlagChange {
+            row: r,
+            old: o,
+            new: n,
+        });
+        json_skip_ws(bytes, pos);
+        if *pos >= len {
+            return Ok(None);
+        }
+        match bytes[*pos] {
+            b',' => {
+                *pos += 1;
+                json_skip_ws(bytes, pos);
+                if *pos >= len {
+                    return Ok(None);
+                }
+            }
+            b']' => {
+                *pos += 1;
+                break;
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(changes))
+}
+
+fn parse_hist_branch_fast(
+    json: &str,
+    bytes: &[u8],
+    pos: &mut usize,
+    row_bound: usize,
+) -> Result<Option<Vec<Operation>>, RefineError> {
+    let len = bytes.len();
+    json_skip_ws(bytes, pos);
+    if *pos >= len || bytes[*pos] != b'[' {
+        return Ok(None);
+    }
+    *pos += 1;
+    json_skip_ws(bytes, pos);
+    if *pos >= len {
+        return Ok(None);
+    }
+    if bytes[*pos] == b']' {
+        *pos += 1;
+        return Ok(Some(Vec::new()));
+    }
+    let mut ops: Vec<Operation> = Vec::new();
+    loop {
+        if ops.len() >= MAX_PROJECT_HISTORY_OPS || bytes[*pos] != b'{' {
+            return Ok(None);
+        }
+        *pos += 1;
+        json_skip_ws(bytes, pos);
+        let Some(JsonStrTok::Plain("op")) = json_scan_str(json, bytes, pos) else {
+            return Ok(None);
+        };
+        json_skip_ws(bytes, pos);
+        if *pos >= len || bytes[*pos] != b':' {
+            return Ok(None);
+        }
+        *pos += 1;
+        json_skip_ws(bytes, pos);
+        let Some(JsonStrTok::Plain(op_name)) = json_scan_str(json, bytes, pos) else {
+            return Ok(None);
+        };
+        let op = match op_name {
+            "mass_edit" => {
+                let mut col: Option<usize> = None;
+                let mut changes: Option<Vec<CellChange>> = None;
+                loop {
+                    json_skip_ws(bytes, pos);
+                    if *pos >= len {
+                        return Ok(None);
+                    }
+                    match bytes[*pos] {
+                        b',' => *pos += 1,
+                        b'}' => {
+                            *pos += 1;
+                            break;
+                        }
+                        _ => return Ok(None),
+                    }
+                    json_skip_ws(bytes, pos);
+                    let Some(JsonStrTok::Plain(k)) = json_scan_str(json, bytes, pos) else {
+                        return Ok(None);
+                    };
+                    json_skip_ws(bytes, pos);
+                    if *pos >= len || bytes[*pos] != b':' {
+                        return Ok(None);
+                    }
+                    *pos += 1;
+                    json_skip_ws(bytes, pos);
+                    match k {
+                        "col" if col.is_none() => {
+                            let Some(c) = json_scan_usize(bytes, pos) else {
+                                return Ok(None);
+                            };
+                            history_check_column(c)?;
+                            col = Some(c);
+                        }
+                        "changes" if changes.is_none() => {
+                            let Some(ch) =
+                                parse_hist_mass_edit_changes_fast(json, bytes, pos, row_bound)?
+                            else {
+                                return Ok(None);
+                            };
+                            changes = Some(ch);
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                let (Some(col), Some(changes)) = (col, changes) else {
+                    return Ok(None);
+                };
+                Operation::MassEdit { col, changes }
+            }
+            "flag_rows" | "star_rows" => {
+                let mut changes: Option<Vec<RowFlagChange>> = None;
+                loop {
+                    json_skip_ws(bytes, pos);
+                    if *pos >= len {
+                        return Ok(None);
+                    }
+                    match bytes[*pos] {
+                        b',' => *pos += 1,
+                        b'}' => {
+                            *pos += 1;
+                            break;
+                        }
+                        _ => return Ok(None),
+                    }
+                    json_skip_ws(bytes, pos);
+                    let Some(JsonStrTok::Plain(k)) = json_scan_str(json, bytes, pos) else {
+                        return Ok(None);
+                    };
+                    json_skip_ws(bytes, pos);
+                    if *pos >= len || bytes[*pos] != b':' {
+                        return Ok(None);
+                    }
+                    *pos += 1;
+                    json_skip_ws(bytes, pos);
+                    match k {
+                        "changes" if changes.is_none() => {
+                            let Some(ch) =
+                                parse_hist_flag_changes_fast(json, bytes, pos, row_bound)?
+                            else {
+                                return Ok(None);
+                            };
+                            changes = Some(ch);
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                let Some(changes) = changes else {
+                    return Ok(None);
+                };
+                if op_name == "flag_rows" {
+                    Operation::FlagRows { changes }
+                } else {
+                    Operation::StarRows { changes }
+                }
+            }
+            "set_cell" => {
+                let mut row: Option<usize> = None;
+                let mut col: Option<usize> = None;
+                let mut old: Option<CellValue> = None;
+                let mut new: Option<CellValue> = None;
+                loop {
+                    json_skip_ws(bytes, pos);
+                    if *pos >= len {
+                        return Ok(None);
+                    }
+                    match bytes[*pos] {
+                        b',' => *pos += 1,
+                        b'}' => {
+                            *pos += 1;
+                            break;
+                        }
+                        _ => return Ok(None),
+                    }
+                    json_skip_ws(bytes, pos);
+                    let Some(JsonStrTok::Plain(k)) = json_scan_str(json, bytes, pos) else {
+                        return Ok(None);
+                    };
+                    json_skip_ws(bytes, pos);
+                    if *pos >= len || bytes[*pos] != b':' {
+                        return Ok(None);
+                    }
+                    *pos += 1;
+                    json_skip_ws(bytes, pos);
+                    match k {
+                        "row" if row.is_none() => {
+                            let Some(r) = json_scan_usize(bytes, pos) else {
+                                return Ok(None);
+                            };
+                            if r >= row_bound {
+                                return Ok(None);
+                            }
+                            row = Some(r);
+                        }
+                        "col" if col.is_none() => {
+                            let Some(c) = json_scan_usize(bytes, pos) else {
+                                return Ok(None);
+                            };
+                            history_check_column(c)?;
+                            col = Some(c);
+                        }
+                        "old" if old.is_none() => {
+                            let Some(v) =
+                                parse_hist_val_fast(json, bytes, pos, "history.json: set_cell 'old'")?
+                            else {
+                                return Ok(None);
+                            };
+                            old = Some(v);
+                        }
+                        "new" if new.is_none() => {
+                            let Some(v) =
+                                parse_hist_val_fast(json, bytes, pos, "history.json: set_cell 'new'")?
+                            else {
+                                return Ok(None);
+                            };
+                            new = Some(v);
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                let (Some(row), Some(col), Some(old), Some(new)) = (row, col, old, new) else {
+                    return Ok(None);
+                };
+                Operation::SetCell {
+                    row,
+                    col,
+                    old,
+                    new,
+                    old_recon: None,
+                    old_ext_data: None,
+                }
+            }
+            "rename_column" => {
+                let mut index: Option<usize> = None;
+                let mut old: Option<String> = None;
+                let mut new: Option<String> = None;
+                loop {
+                    json_skip_ws(bytes, pos);
+                    if *pos >= len {
+                        return Ok(None);
+                    }
+                    match bytes[*pos] {
+                        b',' => *pos += 1,
+                        b'}' => {
+                            *pos += 1;
+                            break;
+                        }
+                        _ => return Ok(None),
+                    }
+                    json_skip_ws(bytes, pos);
+                    let Some(JsonStrTok::Plain(k)) = json_scan_str(json, bytes, pos) else {
+                        return Ok(None);
+                    };
+                    json_skip_ws(bytes, pos);
+                    if *pos >= len || bytes[*pos] != b':' {
+                        return Ok(None);
+                    }
+                    *pos += 1;
+                    json_skip_ws(bytes, pos);
+                    match k {
+                        "index" if index.is_none() => {
+                            let Some(idx) = json_scan_usize(bytes, pos) else {
+                                return Ok(None);
+                            };
+                            history_check_column(idx)?;
+                            index = Some(idx);
+                        }
+                        "old" if old.is_none() => {
+                            let Some(s) = parse_hist_str_fast(json, bytes, pos) else {
+                                return Ok(None);
+                            };
+                            history_check_text(&s, "column name")?;
+                            old = Some(s);
+                        }
+                        "new" if new.is_none() => {
+                            let Some(s) = parse_hist_str_fast(json, bytes, pos) else {
+                                return Ok(None);
+                            };
+                            history_check_text(&s, "column name")?;
+                            new = Some(s);
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                let (Some(index), Some(old), Some(new)) = (index, old, new) else {
+                    return Ok(None);
+                };
+                Operation::RenameColumn { index, old, new }
+            }
+            _ => return Ok(None),
+        };
+        ops.push(op);
+        json_skip_ws(bytes, pos);
+        if *pos >= len {
+            return Ok(None);
+        }
+        match bytes[*pos] {
+            b',' => {
+                *pos += 1;
+                json_skip_ws(bytes, pos);
+                if *pos >= len {
+                    return Ok(None);
+                }
+            }
+            b']' => {
+                *pos += 1;
+                break;
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(ops))
+}
+
+/// Fast single-pass streaming parser for `history.json`, avoiding
+/// `serde_json::Value` DOM allocation for the common `mass_edit` / `flag_rows` /
+/// `star_rows` / `set_cell` / `rename_column` histories emitted by
+/// `refiners-export`. Returns `Ok(None)` to fall back to the DOM parser for
+/// complex operations (`append_rows`, `batch`, recon/ext_data, error objects),
+/// duplicate/unknown keys, potential `append_rows` row-bound widening, or
+/// syntax errors.
+fn parse_proj_history_fast(
+    json: &str,
+    grid: &Grid,
+) -> Result<Option<ProjectHistoryLog>, RefineError> {
+    let bytes = json.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    json_skip_ws(bytes, &mut pos);
+    if pos >= len || bytes[pos] != b'{' {
+        return Ok(None);
+    }
+    pos += 1;
+    let row_bound = grid.len().min(MAX_HISTORY_ROW_INDEX);
+    let mut past: Option<Vec<Operation>> = None;
+    let mut future: Option<Vec<Operation>> = None;
+    loop {
+        json_skip_ws(bytes, &mut pos);
+        let Some(JsonStrTok::Plain(k)) = json_scan_str(json, bytes, &mut pos) else {
+            return Ok(None);
+        };
+        json_skip_ws(bytes, &mut pos);
+        if pos >= len || bytes[pos] != b':' {
+            return Ok(None);
+        }
+        pos += 1;
+        match k {
+            "past" if past.is_none() => {
+                let Some(branch) = parse_hist_branch_fast(json, bytes, &mut pos, row_bound)?
+                else {
+                    return Ok(None);
+                };
+                past = Some(branch);
+            }
+            "future" if future.is_none() => {
+                let Some(branch) = parse_hist_branch_fast(json, bytes, &mut pos, row_bound)?
+                else {
+                    return Ok(None);
+                };
+                future = Some(branch);
+            }
+            _ => return Ok(None),
+        }
+        json_skip_ws(bytes, &mut pos);
+        if pos >= len {
+            return Ok(None);
+        }
+        match bytes[pos] {
+            b',' => pos += 1,
+            b'}' => {
+                pos += 1;
+                break;
+            }
+            _ => return Ok(None),
+        }
+    }
+    json_skip_ws(bytes, &mut pos);
+    if pos != len {
+        return Ok(None);
+    }
+    let (Some(past), Some(future)) = (past, future) else {
+        return Ok(None);
+    };
+    Ok(Some(ProjectHistoryLog { past, future }))
 }
 
 /// Parses a project archive's `history.json` into operations,
@@ -4829,6 +7311,9 @@ pub fn parse_project_history_json(
 ) -> Result<ProjectHistoryLog, RefineError> {
     if json.len() > MAX_IMPORT_BYTES {
         return Err(limit_exceeded("input byte", MAX_IMPORT_BYTES, json.len()));
+    }
+    if let Some(log) = parse_proj_history_fast(json, grid)? {
+        return Ok(log);
     }
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|e| history_err(e.to_string()))?;
@@ -4871,6 +7356,9 @@ pub fn restore_project_history(
     grid: &Grid,
     log: &ProjectHistoryLog,
 ) -> Result<History, RefineError> {
+    if log.past.is_empty() && log.future.is_empty() {
+        return Ok(History::new());
+    }
     let mut scratch = grid.clone();
     // 1. Rewind the past branch to the original grid state.
     for op in log.past.iter().rev() {
@@ -4901,13 +7389,89 @@ pub fn restore_project_history(
     Ok(history)
 }
 
+/// Returns true when `op` only validates/mutates grid shape, column names,
+/// row flags, or overwrites cells without inspecting existing cell values.
+#[inline]
+fn is_value_independent_history_op(op: &Operation) -> bool {
+    matches!(
+        op,
+        Operation::MassEdit { .. }
+            | Operation::FlagRows { .. }
+            | Operation::StarRows { .. }
+            | Operation::SetCell { .. }
+            | Operation::RenameColumn { .. }
+    )
+}
+
+/// Owned counterpart of [`restore_project_history`] that moves operations into
+/// the rebuilt [`History`] instead of cloning large `MassEdit` change vectors,
+/// and avoids cloning existing cell `String` payloads when every operation is
+/// value-independent (preserving `column_model`, row count, and flag/star
+/// bits so all stale-state and bounds checks run identically).
+fn restore_project_history_owned(
+    grid: &Grid,
+    log: ProjectHistoryLog,
+) -> Result<History, RefineError> {
+    if log.past.is_empty() && log.future.is_empty() {
+        return Ok(History::new());
+    }
+    let all_independent = log.past.iter().all(is_value_independent_history_op)
+        && log.future.iter().all(is_value_independent_history_op);
+    let mut scratch = if all_independent {
+        let width = grid.column_model().len();
+        let src_rows = grid.rows();
+        let mut rows = Vec::with_capacity(src_rows.len());
+        for src in src_rows {
+            let mut r = Row::new(vec![Cell::null(); width]);
+            if src.flagged() {
+                r.set_flagged(true);
+            }
+            if src.starred() {
+                r.set_starred(true);
+            }
+            rows.push(r);
+        }
+        Grid::with_rows(grid.column_model().clone(), rows)?
+    } else {
+        grid.clone()
+    };
+    // 1. Rewind the past branch to the original grid state.
+    for op in log.past.iter().rev() {
+        op.revert(&mut scratch)
+            .map_err(|e| history_err(format!("rewinding a past operation failed: {e}")))?;
+    }
+    // 2. Replay the past branch forward onto the undo branch (moving each op).
+    let mut history = History::new();
+    for op in log.past {
+        history
+            .execute(op, &mut scratch)
+            .map_err(|e| history_err(format!("replaying a past operation failed: {e}")))?;
+    }
+    // 3. Re-apply the future branch in its original application order.
+    let future_len = log.future.len();
+    for op in log.future.into_iter().rev() {
+        history
+            .execute(op, &mut scratch)
+            .map_err(|e| history_err(format!("replaying a future operation failed: {e}")))?;
+    }
+    // 4. Undo them back onto the redo branch, in serialized order.
+    for _ in 0..future_len {
+        if !history.undo(&mut scratch) {
+            return Err(history_err(
+                "restoring the redo branch failed (an operation revert was rejected)".to_string(),
+            ));
+        }
+    }
+    Ok(history)
+}
+
 /// Parses and restores a project archive's `history.json` against the
 /// loaded `grid` in one call — the exact counterpart of refiners-web's
 /// `history_json::load_history`, so the OPFS load path can delegate to
 /// this parser (mapping [`RefineError`] to its error string).
 pub fn load_project_history(json: &str, grid: &Grid) -> Result<History, RefineError> {
     let log = parse_project_history_json(json, grid)?;
-    restore_project_history(grid, &log)
+    restore_project_history_owned(grid, log)
 }
 
 /// Applies an exported operation history to `grid` (#655) —
@@ -4935,14 +7499,6 @@ pub fn apply_operation_history(json: &str, grid: &mut Grid) -> Result<History, R
     Ok(history)
 }
 
-/// Finds an entry's text content by path in extracted archive entries.
-fn find_project_entry<'a>(entries: &'a [(String, String)], path: &str) -> Option<&'a str> {
-    entries
-        .iter()
-        .find(|(name, _)| name == path)
-        .map(|(_, content)| content.as_str())
-}
-
 /// Re-imports a project archive (`.tar.gz` as produced by
 /// refiners-export's `export_project_archive`): extracts `grid.json`,
 /// `history.json` and the optional `ext_data.json`, parses the grid,
@@ -4957,20 +7513,643 @@ fn find_project_entry<'a>(entries: &'a [(String, String)], path: &str) -> Option
 /// history). Errors are [`RefineError::CsvParse`] with an
 /// `Archive parse error:` prefix.
 pub fn import_project_archive(data: &[u8]) -> Result<(Grid, History), RefineError> {
-    let entries = extract_project_archive_entries(data, MAX_IMPORT_BYTES as u64)?;
-    let grid_json = find_project_entry(&entries, PROJECT_ARCHIVE_GRID_JSON).ok_or_else(|| {
-        archive_err(format!("project archive is missing {PROJECT_ARCHIVE_GRID_JSON}"))
-    })?;
+    use std::io::Read;
+    if data.len() > MAX_IMPORT_BYTES {
+        return Err(limit_exceeded("input byte", MAX_IMPORT_BYTES, data.len()));
+    }
+    let decompressed = archive_ungz_bounded(data, MAX_IMPORT_BYTES as u64)?;
+
+    let mut archive = tar::Archive::new(&decompressed[..]);
+    let mut seen = 0usize;
+    let mut grid_str: Option<&str> = None;
+    let mut ext_str: Option<&str> = None;
+    let mut hist_str: Option<&str> = None;
+    let mut grid_fb: Option<String> = None;
+    let mut ext_fb: Option<String> = None;
+    let mut hist_fb: Option<String> = None;
+
+    let entries = archive.entries().map_err(|e| archive_err(e.to_string()))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| archive_err(e.to_string()))?;
+        seen += 1;
+        if seen > MAX_ARCHIVE_ENTRIES {
+            return Err(archive_err(format!(
+                "entry count exceeds the limit of {MAX_ARCHIVE_ENTRIES}"
+            )));
+        }
+        let name = entry
+            .path()
+            .map_err(|e| archive_err(e.to_string()))?
+            .to_string_lossy()
+            .into_owned();
+        if !is_safe_archive_path(&name) {
+            return Err(archive_err(format!("unsafe entry path: {name:?}")));
+        }
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let slot = if name == PROJECT_ARCHIVE_GRID_JSON && grid_str.is_none() && grid_fb.is_none() {
+            Some(0u8)
+        } else if name == PROJECT_ARCHIVE_EXT_DATA_JSON && ext_str.is_none() && ext_fb.is_none() {
+            Some(1u8)
+        } else if name == PROJECT_ARCHIVE_HISTORY_JSON && hist_str.is_none() && hist_fb.is_none() {
+            Some(2u8)
+        } else {
+            None
+        };
+        let Some(slot) = slot else {
+            continue;
+        };
+        let raw_pos = entry.raw_file_position() as usize;
+        let size = entry.size() as usize;
+        if let Some(end) = raw_pos.checked_add(size).filter(|&e| e <= decompressed.len()) {
+            // Non-UTF-8 entries are skipped like binary files.
+            if let Ok(text) = std::str::from_utf8(&decompressed[raw_pos..end]) {
+                match slot {
+                    0 => grid_str = Some(text),
+                    1 => ext_str = Some(text),
+                    _ => hist_str = Some(text),
+                }
+            }
+        } else {
+            let mut buf = Vec::with_capacity(size.min(decompressed.len()));
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| archive_err(format!("entry {name:?}: {e}")))?;
+            if let Ok(text) = String::from_utf8(buf) {
+                match slot {
+                    0 => grid_fb = Some(text),
+                    1 => ext_fb = Some(text),
+                    _ => hist_fb = Some(text),
+                }
+            }
+        }
+    }
+
+    let grid_json = grid_fb
+        .as_deref()
+        .or(grid_str)
+        .ok_or_else(|| archive_err(format!("project archive is missing {PROJECT_ARCHIVE_GRID_JSON}")))?;
     let mut grid = parse_project_grid_json(grid_json)?;
-    if let Some(ext_json) = find_project_entry(&entries, PROJECT_ARCHIVE_EXT_DATA_JSON) {
+
+    if let Some(ext_json) = ext_fb.as_deref().or(ext_str) {
         apply_project_ext_data_json(&mut grid, ext_json)?;
     }
-    let history_json =
-        find_project_entry(&entries, PROJECT_ARCHIVE_HISTORY_JSON).ok_or_else(|| {
+
+    let history_json = hist_fb
+        .as_deref()
+        .or(hist_str)
+        .ok_or_else(|| {
             archive_err(format!("project archive is missing {PROJECT_ARCHIVE_HISTORY_JSON}"))
         })?;
     let history = load_project_history(history_json, &grid)?;
     Ok((grid, history))
+}
+
+// ---------------------------------------------------------------------------
+// PC-Axis (.px) and Wikitext table importers (pure Rust, zero new deps)
+// ---------------------------------------------------------------------------
+
+/// Replaces blank header names with `Column N` and deduplicates repeated
+/// names by appending ` (2)`, ` (3)`, ... so `ColumnModel::new` succeeds.
+fn dedup_import_headers(raw: Vec<String>) -> Vec<String> {
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, name) in raw.into_iter().enumerate() {
+        let trimmed = name.trim();
+        let base = if trimmed.is_empty() {
+            format!("Column {}", idx + 1)
+        } else {
+            trimmed.to_string()
+        };
+        let unique = match seen.get(&base).copied() {
+            None => {
+                seen.insert(base.clone(), 1);
+                base
+            }
+            Some(count) => {
+                let mut n = count + 1;
+                loop {
+                    let candidate = format!("{base} ({n})");
+                    if !seen.contains_key(&candidate) {
+                        seen.insert(base.clone(), n);
+                        seen.insert(candidate.clone(), 1);
+                        break candidate;
+                    }
+                    n += 1;
+                }
+            }
+        };
+        out.push(unique);
+    }
+    out
+}
+
+/// Parses a comma-separated list of optionally quoted PC-Axis strings.
+fn parse_px_string_list(raw: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() || c == ',' {
+            chars.next();
+            continue;
+        }
+        if c == '"' {
+            chars.next();
+            let mut s = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        s.push('"');
+                    } else {
+                        break;
+                    }
+                } else {
+                    s.push(ch);
+                }
+            }
+            items.push(s);
+        } else {
+            let mut s = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch == ',' {
+                    break;
+                }
+                s.push(ch);
+                chars.next();
+            }
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                items.push(trimmed.to_string());
+            }
+        }
+    }
+    items
+}
+
+/// Splits PC-Axis text into `KEYWORD[(arg)]=VALUE` statements, respecting
+/// quoted strings (with doubled `""` escapes) so embedded `;` never split.
+fn split_px_statements(input: &str) -> Vec<&str> {
+    let mut statements = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_quotes = !in_quotes;
+            }
+            b';' if !in_quotes => {
+                let stmt = input[start..i].trim();
+                if !stmt.is_empty() {
+                    statements.push(stmt);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        statements.push(tail);
+    }
+    statements
+}
+
+/// Parses a single PC-Axis `DATA` token into a [`CellValue`].
+fn parse_px_data_token(tok: &str, quoted: bool) -> CellValue {
+    if matches!(tok, ".." | "..." | "." | "-" | ":") {
+        return CellValue::Null;
+    }
+    if !quoted {
+        if let Ok(n) = tok.parse::<f64>() {
+            if n.is_finite() {
+                return CellValue::Number(n);
+            }
+        }
+    }
+    CellValue::String(tok.to_string())
+}
+
+/// Tokenizes the PC-Axis `DATA=` body into `(token, was_quoted)` pairs,
+/// bounded by `max_tokens` so oversized cubes fail fast.
+fn parse_px_data_tokens(raw: &str, max_tokens: usize) -> Result<Vec<(String, bool)>, RefineError> {
+    let mut tokens = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let (tok, quoted) = if c == '"' {
+            chars.next();
+            let mut s = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        s.push('"');
+                    } else {
+                        break;
+                    }
+                } else {
+                    s.push(ch);
+                }
+            }
+            (s, true)
+        } else {
+            let mut s = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() {
+                    break;
+                }
+                s.push(ch);
+                chars.next();
+            }
+            (s, false)
+        };
+        if tokens.len() >= max_tokens {
+            return Err(limit_exceeded("total cells", max_tokens, tokens.len() + 1));
+        }
+        tokens.push((tok, quoted));
+    }
+    Ok(tokens)
+}
+
+/// Computes the checked cartesian-product size of a list of dimension lengths.
+fn checked_product(dims: &[Vec<String>]) -> Result<usize, RefineError> {
+    let mut prod = 1usize;
+    for dim in dims {
+        if dim.is_empty() {
+            return Err(RefineError::CsvParse(
+                "PC-Axis dimension has no values".to_string(),
+            ));
+        }
+        prod = prod.checked_mul(dim.len()).ok_or_else(|| {
+            RefineError::CsvParse("PC-Axis dimension product overflows usize".to_string())
+        })?;
+    }
+    Ok(prod)
+}
+
+/// Imports a pure-Rust bounded PC-Axis (`.px`) statistical cube as a flat
+/// table (`STUB` dimensions as leading columns, `HEADING` cartesian tuples
+/// as value columns). Enforces [`MAX_IMPORT_BYTES`], [`MAX_COLUMNS`],
+/// [`MAX_IMPORT_ROWS`], and [`MAX_TOTAL_CELLS`] before allocating rows.
+pub fn import_pc_axis(input: &str) -> Result<Grid, RefineError> {
+    if input.len() > MAX_IMPORT_BYTES {
+        return Err(limit_exceeded("import bytes", MAX_IMPORT_BYTES, input.len()));
+    }
+    let mut stub_dims: Vec<String> = Vec::new();
+    let mut heading_dims: Vec<String> = Vec::new();
+    let mut values_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut codes_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut data_raw: Option<&str> = None;
+
+    for stmt in split_px_statements(input) {
+        let Some(eq_pos) = stmt.find('=') else {
+            continue;
+        };
+        let lhs = stmt[..eq_pos].trim();
+        let rhs = stmt[eq_pos + 1..].trim();
+
+        let (kw, arg) = if let Some(paren_open) = lhs.find('(') {
+            let kw = lhs[..paren_open].trim().to_ascii_uppercase();
+            let inner = lhs[paren_open + 1..].trim().trim_end_matches(')').trim();
+            let unquoted = inner
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(inner)
+                .replace("\"\"", "\"");
+            (kw, Some(unquoted))
+        } else {
+            (lhs.to_ascii_uppercase(), None)
+        };
+
+        match kw.as_str() {
+            "STUB" if stub_dims.is_empty() => stub_dims = parse_px_string_list(rhs),
+            "HEADING" if heading_dims.is_empty() => heading_dims = parse_px_string_list(rhs),
+            "VALUES" => {
+                if let Some(dim) = arg {
+                    values_map.entry(dim).or_insert_with(|| parse_px_string_list(rhs));
+                }
+            }
+            "CODES" => {
+                if let Some(dim) = arg {
+                    codes_map.entry(dim).or_insert_with(|| parse_px_string_list(rhs));
+                }
+            }
+            "DATA" => data_raw = Some(rhs),
+            _ => {}
+        }
+    }
+
+    let data_str = data_raw.ok_or_else(|| {
+        RefineError::CsvParse("PC-Axis error: missing DATA= section".to_string())
+    })?;
+    if stub_dims.is_empty() && heading_dims.is_empty() {
+        return Err(RefineError::CsvParse(
+            "PC-Axis error: missing STUB/HEADING dimensions".to_string(),
+        ));
+    }
+
+    let lookup_dim = |name: &str| -> Result<Vec<String>, RefineError> {
+        values_map
+            .get(name)
+            .or_else(|| codes_map.get(name))
+            .cloned()
+            .ok_or_else(|| {
+                RefineError::CsvParse(format!(
+                    "PC-Axis error: missing VALUES/CODES for dimension '{name}'"
+                ))
+            })
+    };
+
+    let mut stub_values = Vec::with_capacity(stub_dims.len());
+    for d in &stub_dims {
+        stub_values.push(lookup_dim(d)?);
+    }
+    let mut heading_values = Vec::with_capacity(heading_dims.len());
+    for d in &heading_dims {
+        heading_values.push(lookup_dim(d)?);
+    }
+
+    let row_count = checked_product(&stub_values)?;
+    let value_cols = checked_product(&heading_values)?;
+    let total_cols = stub_dims.len().checked_add(value_cols).ok_or_else(|| {
+        RefineError::CsvParse("PC-Axis column count overflows usize".to_string())
+    })?;
+    if total_cols > MAX_COLUMNS {
+        return Err(limit_exceeded("columns", MAX_COLUMNS, total_cols));
+    }
+    if row_count > MAX_IMPORT_ROWS {
+        return Err(limit_exceeded("rows", MAX_IMPORT_ROWS, row_count));
+    }
+    let total_cells = (row_count as u64)
+        .checked_mul(total_cols as u64)
+        .ok_or_else(|| RefineError::CsvParse("PC-Axis cell count overflows u64".to_string()))?;
+    if total_cells > MAX_TOTAL_CELLS {
+        return Err(limit_exceeded(
+            "total cells",
+            MAX_TOTAL_CELLS as usize,
+            total_cells as usize,
+        ));
+    }
+    let expected_data_points = row_count.checked_mul(value_cols).ok_or_else(|| {
+        RefineError::CsvParse("PC-Axis data point count overflows usize".to_string())
+    })?;
+
+    let tokens = parse_px_data_tokens(data_str, expected_data_points)?;
+    if tokens.len() != expected_data_points {
+        return Err(RefineError::CsvParse(format!(
+            "PC-Axis error: expected {expected_data_points} DATA values, got {}",
+            tokens.len()
+        )));
+    }
+
+    // Build column headers: STUB dimension names + HEADING tuple labels.
+    let mut headers = Vec::with_capacity(total_cols);
+    headers.extend(stub_dims.iter().cloned());
+    if heading_values.is_empty() {
+        headers.push("value".to_string());
+    } else {
+        for h_idx in 0..value_cols {
+            let mut rem = h_idx;
+            let mut parts = vec![String::new(); heading_values.len()];
+            for d in (0..heading_values.len()).rev() {
+                let len = heading_values[d].len();
+                parts[d] = heading_values[d][rem % len].clone();
+                rem /= len;
+            }
+            headers.push(parts.join(" / "));
+        }
+    }
+    let headers = dedup_import_headers(headers);
+    let column_model = ColumnModel::new(headers)?;
+
+    let mut rows = Vec::with_capacity(row_count);
+    for r_idx in 0..row_count {
+        let mut cells = Vec::with_capacity(total_cols);
+        // Stub coordinate labels (row-major).
+        let mut rem = r_idx;
+        let mut stub_labels = vec![String::new(); stub_values.len()];
+        for d in (0..stub_values.len()).rev() {
+            let len = stub_values[d].len();
+            stub_labels[d] = stub_values[d][rem % len].clone();
+            rem /= len;
+        }
+        for label in stub_labels {
+            cells.push(CellValue::String(label));
+        }
+        let base = r_idx * value_cols;
+        for c_idx in 0..value_cols {
+            let (tok, quoted) = &tokens[base + c_idx];
+            cells.push(parse_px_data_token(tok, *quoted));
+        }
+        rows.push(Row::from_values(cells));
+    }
+
+    Grid::with_rows(column_model, rows)
+}
+
+/// Splits a Wikitext cell line on `sep` (`"||"` or `"!!"`), ignoring
+/// occurrences inside `[[...]]` links or `{{...}}` templates.
+fn split_wikitext_inline<'a>(line: &'a str, sep: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let bytes = line.as_bytes();
+    let sep_bytes = sep.as_bytes();
+    let mut link_depth = 0usize;
+    let mut tpl_depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[' {
+            link_depth += 1;
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b']' && bytes[i + 1] == b']' {
+            link_depth = link_depth.saturating_sub(1);
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            tpl_depth += 1;
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'}' && bytes[i + 1] == b'}' {
+            tpl_depth = tpl_depth.saturating_sub(1);
+            i += 2;
+            continue;
+        }
+        if link_depth == 0
+            && tpl_depth == 0
+            && bytes[i..].starts_with(sep_bytes)
+        {
+            parts.push(&line[start..i]);
+            i += sep_bytes.len();
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    parts.push(&line[start..]);
+    parts
+}
+
+/// Strips an optional `attr | ` prefix from a single Wikitext cell while
+/// preserving pipes inside `[[Page|Display]]` and `{{tpl|arg}}`.
+fn strip_wikitext_cell_attrs(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut link_depth = 0usize;
+    let mut tpl_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[' {
+            link_depth += 1;
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b']' && bytes[i + 1] == b']' {
+            link_depth = link_depth.saturating_sub(1);
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            tpl_depth += 1;
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'}' && bytes[i + 1] == b'}' {
+            tpl_depth = tpl_depth.saturating_sub(1);
+            i += 2;
+            continue;
+        }
+        if link_depth == 0 && tpl_depth == 0 && bytes[i] == b'|' {
+            return raw[i + 1..].trim();
+        }
+        i += 1;
+    }
+    raw.trim()
+}
+
+/// Imports the first MediaWiki Wikitext table (`{| ... |}`) from `input`.
+/// Supports captions (`|+`), row separators (`|-`), header cells (`!` / `!!`),
+/// data cells (`|` / `||`), cell attribute stripping, and wikilinks/templates
+/// containing pipes. Enforces [`MAX_IMPORT_BYTES`], [`MAX_COLUMNS`],
+/// [`MAX_IMPORT_ROWS`], and [`MAX_TOTAL_CELLS`].
+pub fn import_wikitext(input: &str) -> Result<Grid, RefineError> {
+    if input.len() > MAX_IMPORT_BYTES {
+        return Err(limit_exceeded("import bytes", MAX_IMPORT_BYTES, input.len()));
+    }
+    let mut in_table = false;
+    let mut table_found = false;
+    let mut parsed_rows: Vec<Vec<String>> = Vec::new();
+    let mut current_row: Vec<String> = Vec::new();
+    let mut max_cols = 0usize;
+
+    for raw_line in input.lines() {
+        let line = raw_line.trim();
+        if !in_table {
+            if line.starts_with("{|") {
+                in_table = true;
+                table_found = true;
+            }
+            continue;
+        }
+        if line.starts_with("|}") {
+            if !current_row.is_empty() {
+                max_cols = max_cols.max(current_row.len());
+                parsed_rows.push(std::mem::take(&mut current_row));
+            }
+            break;
+        }
+        if line.starts_with("|-") {
+            if !current_row.is_empty() {
+                max_cols = max_cols.max(current_row.len());
+                parsed_rows.push(std::mem::take(&mut current_row));
+                if parsed_rows.len() > MAX_IMPORT_ROWS + 1 {
+                    return Err(limit_exceeded(
+                        "rows",
+                        MAX_IMPORT_ROWS,
+                        parsed_rows.len() - 1,
+                    ));
+                }
+            }
+            continue;
+        }
+        if line.starts_with("|+") || line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('!') {
+            for cell in split_wikitext_inline(rest, "!!") {
+                current_row.push(strip_wikitext_cell_attrs(cell).to_string());
+                if current_row.len() > MAX_COLUMNS {
+                    return Err(limit_exceeded("columns", MAX_COLUMNS, current_row.len()));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix('|') {
+            for cell in split_wikitext_inline(rest, "||") {
+                current_row.push(strip_wikitext_cell_attrs(cell).to_string());
+                if current_row.len() > MAX_COLUMNS {
+                    return Err(limit_exceeded("columns", MAX_COLUMNS, current_row.len()));
+                }
+            }
+        } else if let Some(last) = current_row.last_mut() {
+            if !last.is_empty() {
+                last.push('\n');
+            }
+            last.push_str(line);
+        }
+    }
+
+    if !table_found || parsed_rows.is_empty() || max_cols == 0 {
+        return Err(RefineError::CsvParse(
+            "Wikitext error: no table ({| ... |}) with rows found".to_string(),
+        ));
+    }
+
+    let mut header_raw = parsed_rows.remove(0);
+    if header_raw.len() < max_cols {
+        header_raw.resize(max_cols, String::new());
+    }
+    let headers = dedup_import_headers(header_raw);
+
+    let data_row_count = parsed_rows.len();
+    if data_row_count > MAX_IMPORT_ROWS {
+        return Err(limit_exceeded("rows", MAX_IMPORT_ROWS, data_row_count));
+    }
+    let total_cells = (data_row_count as u64).saturating_mul(max_cols as u64);
+    if total_cells > MAX_TOTAL_CELLS {
+        return Err(limit_exceeded(
+            "total cells",
+            MAX_TOTAL_CELLS as usize,
+            total_cells as usize,
+        ));
+    }
+
+    let column_model = ColumnModel::new(headers)?;
+    let mut rows = Vec::with_capacity(data_row_count);
+    for raw_cells in parsed_rows {
+        let mut cells = Vec::with_capacity(max_cols);
+        for c in 0..max_cols {
+            let val = match raw_cells.get(c) {
+                Some(s) if !s.is_empty() => CellValue::String(s.clone()),
+                _ => CellValue::Null,
+            };
+            cells.push(val);
+        }
+        rows.push(Row::from_values(cells));
+    }
+    Grid::with_rows(column_model, rows)
 }
 
 #[cfg(test)]
@@ -5000,8 +8179,9 @@ mod tests {
         assert!(row1.get(2).unwrap().is_blank());
     }
 
+    // quoted fields with embedded commas and newlines
     #[test]
-    fn quoted_fields_with_embedded_commas_and_newlines() {
+    fn quoted_fields_embedded_commas_newlines() {
         let text = "id,quote,note\n1,\"Smith, John\",\"line one\nline two\"\n2,plain,\"a \"\"quoted\"\" word\"\n";
         let grid = import_csv(text, &opts()).unwrap();
         assert_eq!(grid.len(), 2);
@@ -5031,8 +8211,9 @@ mod tests {
         );
     }
 
+    // no header mode names columns and treats first row as data
     #[test]
-    fn no_header_mode_names_columns_and_treats_first_row_as_data() {
+    fn no_hdr_mode_names_cols_treats_first_row() {
         let options = CsvOptions {
             has_header: false,
             ..opts()
@@ -5049,8 +8230,9 @@ mod tests {
         );
     }
 
+    // no header mode pads ragged rows to max width
     #[test]
-    fn no_header_mode_pads_ragged_rows_to_max_width() {
+    fn no_hdr_mode_pads_ragged_rows_max_width() {
         let options = CsvOptions {
             has_header: false,
             ..opts()
@@ -5079,8 +8261,9 @@ mod tests {
         );
     }
 
+    // non finite and padded numbers stay strings
     #[test]
-    fn non_finite_and_padded_numbers_stay_strings() {
+    fn non_finite_and_padded_nums_stay_txts() {
         let grid = import_csv("n\nNaN\ninf\n 1.5\n1e3\n.5\n", &opts()).unwrap();
         let col = |i: usize| grid.row(i).unwrap().get(0).unwrap().value().clone();
         assert_eq!(col(0), CellValue::string("NaN"));
@@ -5212,8 +8395,9 @@ mod tests {
         assert_eq!(grid.len(), 1);
     }
 
+    // header row selection errors and max rows interaction
     #[test]
-    fn header_row_selection_errors_and_max_rows_interaction() {
+    fn hdr_row_sel_errs_max_rows_interaction() {
         // Beyond the input's records.
         let options = CsvOptions {
             header_row: Some(5),
@@ -5254,8 +8438,9 @@ mod tests {
         assert_eq!(grid.column_model().len(), 2);
     }
 
+    // csv single quoted sample is never misdetected
     #[test]
-    fn csv_single_quoted_sample_is_never_misdetected() {
+    fn csv_single_quoted_sample_never() {
         // #4899 verify-first: the core importer has no format or
         // delimiter detection — the delimiter is an explicit option —
         // so a single-quoted sample cannot be misdetected as TSV
@@ -5280,8 +8465,9 @@ mod tests {
         );
     }
 
+    // skip data rows skips records from the top
     #[test]
-    fn skip_data_rows_skips_records_from_the_top() {
+    fn skip_data_rows_skips_recs_from_the_top() {
         // #705 relay: master's "Skip Data Rows" (ignoreLines) — N
         // records are discarded from the top before parsing, so the
         // header comes after them.
@@ -5352,8 +8538,9 @@ mod tests {
         assert_eq!(grid.len(), 1);
     }
 
+    // header only input yields empty grid with columns
     #[test]
-    fn header_only_input_yields_empty_grid_with_columns() {
+    fn hdr_only_input_yields_emp_grid_with_cols() {
         let grid = import_csv("a,b,c\n", &opts()).unwrap();
         assert_eq!(grid.len(), 0);
         assert_eq!(grid.column_model().len(), 3);
@@ -5376,8 +8563,9 @@ mod tests {
 
     // ----- import budgets (resource-exhaustion guards) ----------------
 
+    // oversized header is rejected before padding
     #[test]
-    fn oversized_header_is_rejected_before_padding() {
+    fn oversized_hdr_is_rej_pre_padding() {
         // A header with more fields than MAX_COLUMNS.
         let header = (0..=MAX_COLUMNS)
             .map(|i| format!("c{i}"))
@@ -5388,8 +8576,9 @@ mod tests {
         assert!(matches!(err, RefineError::CsvParse(_)), "{err:?}");
     }
 
+    // quadratic ragged input is rejected before any row is built
     #[test]
-    fn quadratic_ragged_input_is_rejected_before_any_row_is_built() {
+    fn quadratic_ragged_input_rej_pre_any_row() {
         // The amplification case: a wide header followed by many
         // one-field rows would pad to width * rows cells. The
         // total-cell budget must fire before any grid allocation.
@@ -5473,8 +8662,9 @@ mod tests {
         assert_eq!(row1.get(2).unwrap().value(), &CellValue::string("Paris"));
     }
 
+    // json nested objects flatten with path columns
     #[test]
-    fn json_nested_objects_flatten_with_path_columns() {
+    fn json_nested_objects_flatten_path_cols() {
         let grid = import_json(r#"{"a":{"b":{"c":1}}}"#, &JsonOptions::default()).unwrap();
         assert_eq!(grid.column_model().names(), &["a/b/c".to_string()]);
         assert_eq!(grid.len(), 1);
@@ -5520,8 +8710,9 @@ mod tests {
         );
     }
 
+    // json max depth renders deeper objects as text
     #[test]
-    fn json_max_depth_renders_deeper_objects_as_text() {
+    fn json_max_depth_renders_deeper_objects() {
         let options = JsonOptions {
             max_depth: 1,
             ..JsonOptions::default()
@@ -5578,8 +8769,9 @@ mod tests {
         ));
     }
 
+    // json scalar rows use the anonymous column
     #[test]
-    fn json_scalar_rows_use_the_anonymous_column() {
+    fn json_scalar_rows_use_the_anonymous_col() {
         let grid = import_json(r#"["a","b"]"#, &JsonOptions::default()).unwrap();
         assert_eq!(grid.column_model().names(), &["_".to_string()]);
         assert_eq!(grid.len(), 2);
@@ -5627,8 +8819,9 @@ mod tests {
         );
     }
 
+    // json malformed and hostile input is rejected
     #[test]
-    fn json_malformed_and_hostile_input_is_rejected() {
+    fn json_malformed_and_hostile_input_is_rej() {
         // Malformed JSON.
         assert!(matches!(
             import_json("{not json", &JsonOptions::default()).unwrap_err(),
@@ -5706,8 +8899,9 @@ mod tests {
         assert_eq!(row1.get(1).unwrap().value(), &CellValue::Null);
     }
 
+    // xml distinct child tags make the root the row
     #[test]
-    fn xml_distinct_child_tags_make_the_root_the_row() {
+    fn xml_distinct_child_tags_make_root_row() {
         let grid = import_xml(
             "<person><name>Alice</name><age>30</age></person>",
             &XmlOptions::default(),
@@ -5720,8 +8914,9 @@ mod tests {
         assert_eq!(grid.len(), 1);
     }
 
+    // xml record element overrides the heuristic
     #[test]
-    fn xml_record_element_overrides_the_heuristic() {
+    fn xml_rec_element_ovr_the_heuristic() {
         let options = XmlOptions {
             record_element: Some("item".to_string()),
             ..XmlOptions::default()
@@ -5798,8 +8993,9 @@ mod tests {
         assert_eq!(row.get(1).unwrap().value(), &CellValue::string("A"));
     }
 
+    // xml nested elements flatten with path columns
     #[test]
-    fn xml_nested_elements_flatten_with_path_columns() {
+    fn xml_nested_elements_flatten_path_cols() {
         let grid = import_xml(
             "<row><address><city>Paris</city></address></row>",
             &XmlOptions::default(),
@@ -5850,8 +9046,9 @@ mod tests {
         );
     }
 
+    // xml malformed dtd and empty input are rejected
     #[test]
-    fn xml_malformed_dtd_and_empty_input_are_rejected() {
+    fn xml_malformed_dtd_and_emp_input_are_rej() {
         // Mismatched tags.
         assert!(matches!(
             import_xml("<r><a></r>", &XmlOptions::default()).unwrap_err(),
@@ -5965,8 +9162,9 @@ mod tests {
         assert_eq!(row1.get(2).unwrap().value(), &CellValue::Null);
     }
 
+    // fixed width long lines residual ignored or captured
     #[test]
-    fn fixed_width_long_lines_residual_ignored_or_captured() {
+    fn fixed_width_long_lines_residual_ignored() {
         // Default: residual text past the last column is ignored.
         let grid = import_fixed_width("abcdefgh\n", &fw(&[3, 2])).unwrap();
         assert_eq!(grid.column_model().len(), 2);
@@ -6044,8 +9242,9 @@ mod tests {
         assert_eq!(grid.column_model().len(), 2);
     }
 
+    // fixed width zero width column yields null
     #[test]
-    fn fixed_width_zero_width_column_yields_null() {
+    fn fixed_width_zero_width_col_yields_null() {
         let grid = import_fixed_width("abcd\n", &fw(&[2, 0, 2])).unwrap();
         let row = grid.row(0).unwrap();
         assert_eq!(row.get(0).unwrap().value(), &CellValue::string("ab"));
@@ -6122,8 +9321,9 @@ mod tests {
         );
     }
 
+    // multi file mixed formats and column reconciliation
     #[test]
-    fn multi_file_mixed_formats_and_column_reconciliation() {
+    fn multi_file_mixed_fmts_and_col_recon() {
         let files = [
             (
                 "a.csv",
@@ -6588,8 +9788,9 @@ mod tests {
         );
     }
 
+    // xls header names are trimmed and generated for blanks
     #[test]
-    fn xls_header_names_are_trimmed_and_generated_for_blanks() {
+    fn xls_hdr_names_trimmed_generated_blanks() {
         use calamine::Data;
         assert_eq!(xls_header_name(&Data::Empty, 0, false), "Column 1");
         // Header names are always trimmed, even with trim_strings
@@ -6605,8 +9806,9 @@ mod tests {
         );
     }
 
+    // xls rows to grid headers types and blank names
     #[test]
-    fn xls_rows_to_grid_headers_types_and_blank_names() {
+    fn xls_rows_grid_hdrs_types_blank_names() {
         let header = [s("Name"), s("Age"), calamine::Data::Empty];
         let alice = [s("Alice"), calamine::Data::Float(30.0), calamine::Data::Bool(true)];
         let bob = [s("Bob"), calamine::Data::Int(25), calamine::Data::Empty];
@@ -6626,8 +9828,9 @@ mod tests {
         assert_eq!(row1.get(2).unwrap().value(), &CellValue::Null);
     }
 
+    // xls rows to grid header rows and generated names
     #[test]
-    fn xls_rows_to_grid_header_rows_and_generated_names() {
+    fn xls_rows_grid_hdr_rows_generated_names() {
         let r0 = [s("h1"), s("h2")];
         let r1 = [s("skip"), s("me")];
         let r2 = [s("a"), calamine::Data::Int(1)];
@@ -6661,8 +9864,9 @@ mod tests {
         assert_eq!(grid.len(), 3);
     }
 
+    // xls rows to grid skips empty rows and applies max rows
     #[test]
-    fn xls_rows_to_grid_skips_empty_rows_and_applies_max_rows() {
+    fn xls_rows_grid_skips_emp_rows_applies_max() {
         let header = [s("A")];
         let full = [calamine::Data::Int(1)];
         let empty = [calamine::Data::Empty];
@@ -6699,8 +9903,9 @@ mod tests {
         );
     }
 
+    // xls rows to grid enforces budgets before building
     #[test]
-    fn xls_rows_to_grid_enforces_budgets_before_building() {
+    fn xls_rows_grid_enforces_budgets_pre() {
         let row = [calamine::Data::Int(1)];
         // Column budget: checked from the width alone.
         let rows: Vec<&[calamine::Data]> = vec![&row[..]];
@@ -6784,8 +9989,9 @@ mod tests {
         assert_eq!(row1.get(3).unwrap().value(), &CellValue::Null);
     }
 
+    // import xls maps iso date cells to strings
     #[test]
-    fn import_xls_maps_iso_date_cells_to_strings() {
+    fn imp_xls_maps_iso_date_cells_to_txts() {
         // t="d" cells carry ISO 8601 text and map to strings; the
         // serial-date path to CellValue::Date is covered by unit
         // tests (it needs number-format styles to trigger).
@@ -6876,8 +10082,9 @@ mod tests {
         }
     }
 
+    // import xls rejects malformed and empty input
     #[test]
-    fn import_xls_rejects_malformed_and_empty_input() {
+    fn imp_xls_rej_malformed_and_emp_input() {
         // Not a spreadsheet at all: no format auto-detects.
         let err = import_xls(b"this is not a spreadsheet", &XlsOptions::default()).unwrap_err();
         match err {
@@ -7525,6 +10732,37 @@ mod tests {
         }
     }
 
+    // extended archive codecs return actionable guidance
+    #[test]
+    fn imp_arch_ext_codec_err_guidance() {
+        for path in [
+            "dump.tar.xz",
+            "dir/data.XZ",
+            "archive.txz",
+            "data.csv.lzma",
+            "data.tar.lzma",
+            "data.tlz",
+            "bundle.7z",
+        ] {
+            let msg = unsupported_archive_codec_msg(path).expect(path);
+            assert!(msg.contains(".tar.zst"), "{msg}");
+            assert!(msg.contains(".tar.gz"), "{msg}");
+            assert!(msg.contains(".zip"), "{msg}");
+            assert!(msg.contains("LZMA/XZ/7z"), "{msg}");
+        }
+        assert!(unsupported_archive_codec_msg("data.csv").is_none());
+        assert!(unsupported_archive_codec_msg("data.tar.zst").is_none());
+
+        let err = import_zst(b"", "data.csv.xz", &ArchiveOptions::default()).unwrap_err();
+        match err {
+            RefineError::CsvParse(msg) => {
+                assert!(msg.contains("Archive parse error"), "{msg}");
+                assert!(msg.contains(".tar.zst"), "{msg}");
+            }
+            other => panic!("expected CsvParse, got {other:?}"),
+        }
+    }
+
     // ----- RDF importer -----------------------------------------------------
 
     fn rdf_opts(format: RdfFormat) -> RdfOptions {
@@ -7534,8 +10772,9 @@ mod tests {
         }
     }
 
+    // rdf ntriples basic subject grouping and columns
     #[test]
-    fn rdf_ntriples_basic_subject_grouping_and_columns() {
+    fn rdf_ntriples_basic_subject_grouping_cols() {
         let text = "<http://ex/a> <http://ex/name> \"Alice\" .\n\
                     <http://ex/a> <http://ex/age> \"30\" .\n\
                     <http://ex/b> <http://ex/name> \"Bob\" .\n";
@@ -7568,8 +10807,9 @@ mod tests {
         assert_eq!(row1.get(2).unwrap().value(), &CellValue::Null);
     }
 
+    // rdf turtle prefixes and named node objects
     #[test]
-    fn rdf_turtle_prefixes_and_named_node_objects() {
+    fn rdf_turtle_prefixes_named_node_objects() {
         // Default options are Turtle.
         let text = "@prefix ex: <http://ex/> .\n\
                     ex:a ex:name \"Alice\" .\n\
@@ -7641,8 +10881,9 @@ mod tests {
         assert_eq!(row2.get(2).unwrap().value(), &CellValue::string("Ali"));
     }
 
+    // rdf interleaved subjects emit grouped rows
     #[test]
-    fn rdf_interleaved_subjects_emit_grouped_rows() {
+    fn rdf_interleaved_subjects_emit_grouped() {
         // Triple order is a, b, a; OpenRefine groups all of a's rows
         // before b's (its LinkedHashMap subjectToRows), so the second
         // row belongs to a, not b.
@@ -7760,8 +11001,9 @@ mod tests {
         }
     }
 
+    // rdf empty input yields subject column only
     #[test]
-    fn rdf_empty_input_yields_subject_column_only() {
+    fn rdf_emp_input_yields_subject_col_only() {
         let grid = import_rdf("", &RdfOptions::default()).unwrap();
         assert_eq!(grid.column_model().names(), &["subject".to_string()]);
         assert_eq!(grid.len(), 0);
@@ -7971,8 +11213,9 @@ mod tests {
         assert_eq!(row1.get(3).unwrap().value(), &CellValue::number(-7.0));
     }
 
+    // sql insert without schema generates columns
     #[test]
-    fn sql_insert_without_schema_generates_columns() {
+    fn sql_insert_wo_schema_gen_cols() {
         // No CREATE TABLE and no column list: Column 1..N are
         // generated from the first tuple (CSV no-header convention).
         let text = "INSERT INTO t VALUES (1, 'x');\nINSERT INTO t VALUES (2, 'y');\n";
@@ -8238,8 +11481,9 @@ mod tests {
         assert_eq!(entries[2].1, "[[null]]");
     }
 
+    // project archive extraction handles multi member gzip
     #[test]
-    fn project_archive_extraction_handles_multi_member_gzip() {
+    fn proj_arch_extraction_hnd_multi_member() {
         let data = tar_gz_store_multi_member(&[
             ("grid.json", "[{\"a\": 1}]"),
             ("history.json", "{\"past\": [], \"future\": []}"),
@@ -8254,8 +11498,9 @@ mod tests {
         assert_eq!(entries[2].1, "[[null]]");
     }
 
+    // project archive extraction enforces safety budgets
     #[test]
-    fn project_archive_extraction_enforces_safety_budgets() {
+    fn proj_arch_extraction_enforces_safety() {
         // Path traversal is rejected.
         let data = tar_gz_store(&[("../evil.json", "{}")]);
         let err = extract_project_archive_entries(&data, MAX_IMPORT_BYTES as u64).unwrap_err();
@@ -8291,8 +11536,9 @@ mod tests {
         assert!(matches!(err, RefineError::CsvParse(_)));
     }
 
+    // project grid json parses types and column order
     #[test]
-    fn project_grid_json_parses_types_and_column_order() {
+    fn proj_grid_json_parse_types_and_col_order() {
         let json = r#"[{"city": "Paris", "age": 30, "ok": true, "nil": null}, {"city": "Lyon", "age": 25.5, "ok": false, "nil": null}]"#;
         let grid = parse_project_grid_json(json).unwrap();
         // Columns come from the first row's keys, in document order.
@@ -8317,8 +11563,9 @@ mod tests {
         assert_eq!(row1.get(2).unwrap().value(), &CellValue::boolean(false));
     }
 
+    // project grid json parses recon errors dates and missing keys
     #[test]
-    fn project_grid_json_parses_recon_errors_dates_and_missing_keys() {
+    fn proj_grid_json_parse_recon_errs_dates() {
         use crate::recon::{ReconCandidate, ReconJudgment};
 
         let recon = Recon {
@@ -8381,8 +11628,9 @@ mod tests {
         assert_eq!(row1.get(3).unwrap().value(), &CellValue::Null);
     }
 
+    // project grid json rejects malformed input
     #[test]
-    fn project_grid_json_rejects_malformed_input() {
+    fn proj_grid_json_rej_malformed_input() {
         // Not an array / not JSON.
         assert!(parse_project_grid_json("{}").is_err());
         assert!(parse_project_grid_json("not json").is_err());
@@ -8463,8 +11711,9 @@ mod tests {
         .unwrap()
     }
 
+    // project history json parses all operation types
     #[test]
-    fn project_history_json_parses_all_operation_types() {
+    fn proj_hist_json_parse_all_op_types() {
         let grid = project_test_grid();
         let json = serde_json::json!({
             "past": [
@@ -8582,8 +11831,9 @@ mod tests {
         }
     }
 
+    // project history json rejects malformed input
     #[test]
-    fn project_history_json_rejects_malformed_input() {
+    fn proj_hist_json_rej_malformed_input() {
         let column_model = ColumnModel::new(vec!["a".to_string()]).unwrap();
         let grid = Grid::with_rows(
             column_model,
@@ -8629,8 +11879,9 @@ mod tests {
         );
     }
 
+    // project history data extend parse bounds are loud
     #[test]
-    fn project_history_data_extend_parse_bounds_are_loud() {
+    fn proj_hist_data_extend_parse_bounds_loud() {
         let grid = project_test_grid();
         // An old_ext_data cell carrying more entries than the
         // cell-ext budget is rejected at parse time, not deferred to
@@ -8651,7 +11902,7 @@ mod tests {
             "future": []
         });
         let err = parse_project_history_json(&json.to_string(), &grid).unwrap_err();
-        // history_invalid wraps field failures in CsvParse; the
+        // hist_inv wraps field failures in CsvParse; the
         // inner cell-ext message survives the wrapping.
         assert!(
             matches!(&err, RefineError::CsvParse(msg) if msg.contains("entry budget")),
@@ -8718,8 +11969,9 @@ mod tests {
         }
     }
 
+    // project history parses the down flag and join operations
     #[test]
-    fn project_history_parses_the_down_flag_and_join_operations() {
+    fn proj_hist_parse_down_flag_join_ops() {
         let grid = project_test_grid();
         // blank_down / fill_down with the shared cell shapes (value
         // wrapper, bare value, error object) plus an "e" ext-data key.
@@ -8824,8 +12076,9 @@ mod tests {
         assert!(parse_project_history_json(&bad.to_string(), &grid).is_err());
     }
 
+    // import csv bytes with progress decodes and reports
     #[test]
-    fn import_csv_bytes_with_progress_decodes_and_reports() {
+    fn imp_csv_bytes_progress_decodes_reports() {
         // windows-1252 bytes with an explicit label: decoding happens
         // first, then the progress-aware parse reports per record.
         let text = "a,b\n1,x\n2,y\n";
@@ -8958,8 +12211,9 @@ mod tests {
         );
     }
 
+    // import project archive round trip preserves row flags
     #[test]
-    fn import_project_archive_round_trip_preserves_row_flags() {
+    fn imp_proj_arch_rt_keep_row_flags() {
         // End-to-end: grid.json reserved keys + history append_rows
         // flag arrays, through parse, restore-replay, and undo/redo.
         // The fixture mirrors what the emitter writes: grid.json is
@@ -9063,8 +12317,9 @@ mod tests {
         assert!(import_project_archive(b"not a gzip").is_err());
     }
 
+    // project history json parses mass rename column
     #[test]
-    fn project_history_json_parses_mass_rename_column() {
+    fn proj_hist_json_parse_mass_rename_col() {
         let grid = project_test_grid();
         let json = serde_json::json!({
             "past": [
@@ -9176,8 +12431,9 @@ mod tests {
         assert!(parse_project_history_json(&bad, &grid).is_err());
     }
 
+    // project history json parses remove columns
     #[test]
-    fn project_history_json_parses_remove_columns() {
+    fn proj_hist_json_parse_remove_cols() {
         let grid = project_test_grid();
         // A recon-carrying captured cell uses the append_rows cell
         // wrapper shape ({"v": value, "r": recon}).
@@ -9226,8 +12482,9 @@ mod tests {
         }
     }
 
+    // project history json remove columns rejects malformed
     #[test]
-    fn project_history_json_remove_columns_rejects_malformed() {
+    fn proj_hist_json_remove_cols_rej_malformed() {
         let grid = project_test_grid();
         let parse = |op: serde_json::Value| {
             let json = serde_json::json!({"past": [op], "future": []}).to_string();
@@ -9271,8 +12528,9 @@ mod tests {
             "removed": good_removed()})).is_err());
     }
 
+    // project history remove columns restore replays exactly
     #[test]
-    fn project_history_remove_columns_restore_replays_exactly() {
+    fn proj_hist_remove_cols_restore_replays() {
         // Hand-written emitter-shape JSON must parse and replay to the same
         // history as the in-memory operation.
         let grid0 = project_test_grid();
@@ -9297,8 +12555,9 @@ mod tests {
         assert!(restored.future().is_empty());
     }
 
+    // project history round trip with append rows in both branches
     #[test]
-    fn project_history_round_trip_with_append_rows_in_both_branches() {
+    fn proj_hist_rt_append_rows_both_branches() {
         // The scenario the append-aware row bound exists for: a
         // future-branch edit targets a row that only a future-branch
         // append added, so its row index is beyond the loaded grid's
@@ -9384,8 +12643,9 @@ mod tests {
         );
     }
 
+    // import csv with progress reports per record
     #[test]
-    fn import_csv_with_progress_reports_per_record() {
+    fn imp_csv_with_progress_reports_per_rec() {
         let text = "a,b\n1,2\n3,4\n";
         let mut seen: Vec<Progress> = Vec::new();
         {
@@ -9414,8 +12674,9 @@ mod tests {
         assert_eq!(seen2.len(), 3);
     }
 
+    // import multiple with progress reports per file
     #[test]
-    fn import_multiple_with_progress_reports_per_file() {
+    fn imp_multi_with_progress_reports_per_file() {
         let files: Vec<(&str, &str, ImportFormat)> = vec![
             ("one.csv", "a\n1\n", ImportFormat::Csv(CsvOptions::default())),
             ("two.csv", "a\n2\n", ImportFormat::Csv(CsvOptions::default())),
@@ -9437,8 +12698,9 @@ mod tests {
         );
     }
 
+    // project history json parses batch round trip
     #[test]
-    fn project_history_json_parses_batch_round_trip() {
+    fn project_history_json_parses_batch_rt() {
         let mut grid = project_test_grid();
         let original = grid.clone();
         let op1 = Operation::set_cell(&grid, 0, 1, CellValue::number(10.0)).unwrap();
@@ -9509,8 +12771,9 @@ mod tests {
         assert!(parse_project_history_json(&json, &grid).is_err());
     }
 
+    // project history json counts batch inner ops against the budget
     #[test]
-    fn project_history_json_counts_batch_inner_ops_against_the_budget() {
+    fn proj_hist_json_cnts_batch_inner_ops() {
         let grid = project_test_grid();
         // A branch of 2 top-level ops where the first is a batch with
         // MAX_PROJECT_HISTORY_OPS inner ops: the batch wrapper plus
@@ -9532,8 +12795,9 @@ mod tests {
         assert!(err.to_string().contains("operation budget"), "{err}");
     }
 
+    // apply operation history reexecutes the past branch
     #[test]
-    fn apply_operation_history_reexecutes_the_past_branch() {
+    fn apply_op_hist_reexecutes_the_past_branch() {
         // #655: apply an exported history to a fresh target grid.
         let mut source = project_test_grid();
         let mut source_history = History::new();
@@ -9570,8 +12834,9 @@ mod tests {
         assert_eq!(target, project_test_grid());
     }
 
+    // apply operation history rejects out of bounds ops
     #[test]
-    fn apply_operation_history_rejects_out_of_bounds_ops() {
+    fn apply_operation_history_rejects_oob_ops() {
         let mut target = project_test_grid();
         let before = target.clone();
         // Row 5 does not exist in the 2-row target: parsing fails
@@ -9596,8 +12861,9 @@ mod tests {
         ])
     }
 
+    // history json parses transpose columns into rows
     #[test]
-    fn history_json_parses_transpose_columns_into_rows() {
+    fn hist_json_parse_xpose_cols_into_rows() {
         let grid = project_test_grid();
         let json = serde_json::json!({
             "past": [{
@@ -9639,8 +12905,9 @@ mod tests {
         assert_eq!(g, original);
     }
 
+    // history json parses transpose rows into columns
     #[test]
-    fn history_json_parses_transpose_rows_into_columns() {
+    fn hist_json_parse_xpose_rows_into_cols() {
         let grid = project_test_grid();
         let json = serde_json::json!({
             "past": [{
@@ -9678,8 +12945,9 @@ mod tests {
         assert_eq!(g, original);
     }
 
+    // history json rejects malformed transpose ops
     #[test]
-    fn history_json_rejects_malformed_transpose_ops() {
+    fn hist_json_rej_malformed_xpose_ops() {
         let grid = project_test_grid();
         let mut cases: Vec<serde_json::Value> = Vec::new();
         // Missing old_grid.
@@ -9726,8 +12994,9 @@ mod tests {
         }
     }
 
+    // history json parses transpose columns into rows combined
     #[test]
-    fn history_json_parses_transpose_columns_into_rows_combined() {
+    fn hist_json_parse_xpose_cols_rows_comb() {
         let grid = project_test_grid();
         let json = serde_json::json!({
             "past": [{
@@ -9793,8 +13062,9 @@ mod tests {
         assert!(parse_project_history_json(&bad, &grid).is_err());
     }
 
+    // history json parses split multi valued cells
     #[test]
-    fn history_json_parses_split_multi_valued_cells() {
+    fn history_json_parses_split_mv_cells() {
         let grid = project_test_grid();
         // old_grid: columns [key, val], rows ("r1", "a,b") and
         // (null, null) — the second row is the reuse candidate.
@@ -9906,8 +13176,9 @@ mod tests {
         bytes
     }
 
+    // marc iso2709 projects records to tag subfield columns
     #[test]
-    fn marc_iso2709_projects_records_to_tag_subfield_columns() {
+    fn marc_iso2709_projs_recs_tag_subfield() {
         let record = marc_test_record(vec![
             marcrs::Field::control("001", "ocm123"),
             marcrs::Field::data("245", '1', '0')
@@ -9938,8 +13209,9 @@ mod tests {
         );
     }
 
+    // marc late columns pad earlier rows with null
     #[test]
-    fn marc_late_columns_pad_earlier_rows_with_null() {
+    fn marc_late_cols_pad_earlier_rows_null() {
         let r1 = marc_test_record(vec![
             marcrs::Field::control("001", "n1"),
             marcrs::Field::data("245", '1', '0').with('a', "First"),
@@ -9963,8 +13235,9 @@ mod tests {
         );
     }
 
+    // marc repeated fields join with configurable separator
     #[test]
-    fn marc_repeated_fields_join_with_configurable_separator() {
+    fn marc_repeated_fields_join_configurable() {
         let record = marc_test_record(vec![
             marcrs::Field::data("650", ' ', ' ').with('a', "Art"),
             marcrs::Field::data("650", ' ', ' ').with('a', "History"),
@@ -10066,8 +13339,9 @@ mod tests {
         );
     }
 
+    // marc xml and json formats project the same shape
     #[test]
-    fn marc_xml_and_json_formats_project_the_same_shape() {
+    fn marc_xml_json_fmts_proj_same_shape() {
         let record = marc_test_record(vec![
             marcrs::Field::control("001", "ocm123"),
             marcrs::Field::data("245", '1', '0').with('a', "Title"),
@@ -10103,8 +13377,9 @@ mod tests {
         );
     }
 
+    // marc import format dispatch and archive detection
     #[test]
-    fn marc_import_format_dispatch_and_archive_detection() {
+    fn marc_imp_fmt_dispatch_and_arch_detection() {
         let record = marc_test_record(vec![marcrs::Field::control("001", "n1")]);
         let xml = marcrs::marcxml::write_record(&record);
 
@@ -10163,8 +13438,9 @@ mod tests {
         );
     }
 
+    // marc gzipped iso2709 input is decompressed
     #[test]
-    fn marc_gzipped_iso2709_input_is_decompressed() {
+    fn marc_gzipped_iso2709_input_decompressed() {
         let record = marc_test_record(vec![
             marcrs::Field::control("001", "n1"),
             marcrs::Field::data("245", '1', '0').with('a', "Title"),
@@ -10223,8 +13499,9 @@ mod tests {
         0x74, 0x68, 0x6f, 0x72, 0x1e, 0x1d,
     ];
 
+    // marc zstd compressed iso2709 input is decompressed
     #[test]
-    fn marc_zstd_compressed_iso2709_input_is_decompressed() {
+    fn marc_zstd_compressed_iso2709_input() {
         // Magic sniffing: the frame is zstd, the plain record is not.
         assert!(marcrs::compress::is_zstd(&ZSTD_COMPRESSED_MARC));
         assert!(!marcrs::compress::is_zstd(&PLAIN_ISO2709_MARC));
@@ -10294,8 +13571,9 @@ mod tests {
 
     // ----- MARC-in-JSON depth pre-scan (stack-overflow guard) --------
 
+    // marcjson max depth counts brackets outside strings only
     #[test]
-    fn marcjson_max_depth_counts_brackets_outside_strings_only() {
+    fn marcjson_max_depth_cnts_brackets_outside() {
         // Plain nesting.
         assert_eq!(marcjson_max_depth("[]"), 1);
         assert_eq!(marcjson_max_depth("[[[]]]"), 3);
@@ -10312,8 +13590,9 @@ mod tests {
         assert_eq!(marcjson_max_depth(""), 0);
     }
 
+    // import marc rejects excessively nested marcjson
     #[test]
-    fn import_marc_rejects_excessively_nested_marcjson() {
+    fn imp_marc_rej_excessively_nested_marcjson() {
         // 200 levels of array nesting: the pre-scan rejects loudly
         // before marcrs's recursive reader can overflow the stack.
         let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
@@ -10351,8 +13630,9 @@ mod tests {
         );
     }
 
+    // import marc marcjson brackets inside strings do not trip the pre scan
     #[test]
-    fn import_marc_marcjson_brackets_inside_strings_do_not_trip_the_pre_scan() {
+    fn imp_marc_marcjson_brackets_inside_txts() {
         // A valid MARC-in-JSON record whose subfield value is 200
         // brackets: the scanner ignores string contents, so the import
         // succeeds exactly as it would without the pre-scan.
@@ -10379,8 +13659,9 @@ mod tests {
 
     // ----- reserved row keys: flagged / starred ------------------------
 
+    // grid json reserved flag keys read back into rows
     #[test]
-    fn grid_json_reserved_flag_keys_read_back_into_rows() {
+    fn grid_json_reserved_flag_keys_read_back() {
         // The exporter emits "flagged"/"starred" only when true; the
         // keys are metadata, never columns — including in later rows
         // (exempt from the unknown-column check).
@@ -10406,8 +13687,9 @@ mod tests {
         );
     }
 
+    // grid json unflagged input parses exactly as before
     #[test]
-    fn grid_json_unflagged_input_parses_exactly_as_before() {
+    fn grid_json_unflagged_input_parse_exactly() {
         // Byte-identity principle: without the reserved keys the parse
         // is unchanged (columns, values, null padding).
         let json = serde_json::json!([{"a": "x", "b": 1}, {"a": "y"}]).to_string();
@@ -10419,8 +13701,9 @@ mod tests {
         assert_eq!(grid.row(1).unwrap().get(1).unwrap().value(), &CellValue::Null);
     }
 
+    // grid json reserved key collision is rejected
     #[test]
-    fn grid_json_reserved_key_collision_is_rejected() {
+    fn grid_json_reserved_key_collision_is_rej() {
         // A column literally named "flagged"/"starred" does not
         // round-trip in the row-object shape (ruling: reserve on
         // parse): a non-boolean value under the reserved key is the
@@ -10439,8 +13722,9 @@ mod tests {
         ));
     }
 
+    // transpose old grid reserved keys round trip
     #[test]
-    fn transpose_old_grid_reserved_keys_round_trip() {
+    fn transpose_old_grid_reserved_keys_rt() {
         // parse_project_old_grid delegates to parse_project_grid_json,
         // so reserved keys work inside operation old_grids too.
         let grid = project_test_grid();
@@ -10476,8 +13760,9 @@ mod tests {
         assert!(g.row(0).unwrap().flagged());
     }
 
+    // history json append rows carries row flags
     #[test]
-    fn history_json_append_rows_carries_row_flags() {
+    fn hist_json_append_rows_carries_row_flags() {
         let grid = project_test_grid();
         // Optional parallel flag arrays (skip-when-none convention).
         let json = serde_json::json!({
@@ -10531,8 +13816,9 @@ mod tests {
         }
     }
 
+    // history json append rows parses the emitter cell shape
     #[test]
-    fn history_json_append_rows_parses_the_emitter_cell_shape() {
+    fn hist_json_append_rows_parse_emitter_cell() {
         // Round-trip audit fix: refiners-export's append_rows emission
         // wraps EVERY cell as {"v": <value>} (adding "r" when the cell
         // carries recon), unlike grid.json's bare-value cells. The
@@ -10620,8 +13906,9 @@ mod tests {
         data
     }
 
+    // decode import bytes bom wins over sniffing and labels
     #[test]
-    fn decode_import_bytes_bom_wins_over_sniffing_and_labels() {
+    fn decode_imp_bytes_bom_wins_over_sniffing() {
         // UTF-16LE BOM + ASCII content: sniffing alone never guesses
         // UTF-16; the BOM decides.
         let data = utf16_fixture("name,city", [0xFF, 0xFE], true);
@@ -10697,8 +13984,9 @@ mod tests {
         );
     }
 
+    // decode import bytes auto detects representative samples
     #[test]
-    fn decode_import_bytes_auto_detects_representative_samples() {
+    fn decode_imp_bytes_auto_detects_repr() {
         // Empty and pure-ASCII inputs decode identically under any
         // guess.
         assert_eq!(decode_import_bytes(b"", &EncodingOption::Auto).unwrap(), "");
@@ -10791,8 +14079,9 @@ mod tests {
         );
     }
 
+    // detect encoding names the encoding auto decode uses
     #[test]
-    fn detect_encoding_names_the_encoding_auto_decode_uses() {
+    fn detect_enc_names_enc_auto_decode_uses() {
         // Consistency contract for the UI: the displayed name is a
         // valid encoding_rs label, and decoding with it reproduces
         // exactly what the Auto path decodes. This deliberately does
@@ -10827,5 +14116,754 @@ mod tests {
                 "detected name {name:?} inconsistent with the Auto decode"
             );
         }
+    }
+
+    fn make_px_vals(prefix: &str, count: usize) -> String {
+        (0..count)
+            .map(|i| format!("\"{prefix}{i}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn pc_axis_expands_stub_and_heading_cube() {
+        let px = concat!(
+            "STUB=\"region\",\"sector\";\n",
+            "HEADING=\"year\",\"metric\";\n",
+            "VALUES(\"region\")=\"North\",\"South\";\n",
+            "VALUES(\"sector\")=\"Agri\",\"Tech\";\n",
+            "VALUES(\"year\")=\"2020\",\"2021\";\n",
+            "VALUES(\"metric\")=\"pop\",\"gdp\";\n",
+            "DATA=1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16;\n",
+        );
+        let grid = import_pc_axis(px).unwrap();
+        assert_eq!(
+            grid.column_model().names(),
+            &[
+                "region".to_string(),
+                "sector".to_string(),
+                "2020 / pop".to_string(),
+                "2020 / gdp".to_string(),
+                "2021 / pop".to_string(),
+                "2021 / gdp".to_string(),
+            ]
+        );
+        assert_eq!(grid.len(), 4);
+        let r0 = grid.row(0).unwrap();
+        assert_eq!(r0.get(0).unwrap().value(), &CellValue::string("North"));
+        assert_eq!(r0.get(1).unwrap().value(), &CellValue::string("Agri"));
+        assert_eq!(r0.get(2).unwrap().value(), &CellValue::number(1.0));
+        assert_eq!(r0.get(5).unwrap().value(), &CellValue::number(4.0));
+        let r3 = grid.row(3).unwrap();
+        assert_eq!(r3.get(0).unwrap().value(), &CellValue::string("South"));
+        assert_eq!(r3.get(1).unwrap().value(), &CellValue::string("Tech"));
+        assert_eq!(r3.get(2).unwrap().value(), &CellValue::number(13.0));
+        assert_eq!(r3.get(5).unwrap().value(), &CellValue::number(16.0));
+    }
+
+    // pc axis falls back to codes handles escapes and dedups headers
+    #[test]
+    fn pc_axis_falls_back_codes_hnd_escapes() {
+        let px = concat!(
+            "STUB=\"B\";\n",
+            "HEADING=\"metric\";\n",
+            "CODES(\"B\")=\"row;\"\"1\"\"\",\"row2\";\n",
+            "VALUES(\"metric\")=\"B\",\"B\";\n",
+            "DATA=\"42\" 42 \"say \"\"hi\"\";ok\" ..;\n",
+        );
+        let grid = import_pc_axis(px).unwrap();
+        assert_eq!(
+            grid.column_model().names(),
+            &["B".to_string(), "B (2)".to_string(), "B (3)".to_string()]
+        );
+        assert_eq!(grid.len(), 2);
+        let r0 = grid.row(0).unwrap();
+        assert_eq!(r0.get(0).unwrap().value(), &CellValue::string("row;\"1\""));
+        assert_eq!(r0.get(1).unwrap().value(), &CellValue::string("42"));
+        assert_eq!(r0.get(2).unwrap().value(), &CellValue::number(42.0));
+        let r1 = grid.row(1).unwrap();
+        assert_eq!(r1.get(0).unwrap().value(), &CellValue::string("row2"));
+        assert_eq!(
+            r1.get(1).unwrap().value(),
+            &CellValue::string("say \"hi\";ok")
+        );
+        assert_eq!(r1.get(2).unwrap().value(), &CellValue::Null);
+    }
+
+    // pc axis maps missing tokens and distinguishes finite floats
+    #[test]
+    fn pc_axis_maps_miss_tokens_distinguishes() {
+        let px = format!(
+            "STUB=\"k\";\nVALUES(\"k\")={};\nDATA=.. ... . - : \"..\" \"-\" \":\" 0 -3.5 1.25e2 NaN inf abc;\n",
+            make_px_vals("u", 14)
+        );
+        let grid = import_pc_axis(&px).unwrap();
+        assert_eq!(
+            grid.column_model().names(),
+            &["k".to_string(), "value".to_string()]
+        );
+        assert_eq!(grid.len(), 14);
+        for i in 0..8 {
+            assert_eq!(
+                grid.row(i).unwrap().get(1).unwrap().value(),
+                &CellValue::Null,
+                "row {i} missing token should be null"
+            );
+        }
+        assert_eq!(
+            grid.row(8).unwrap().get(1).unwrap().value(),
+            &CellValue::number(0.0)
+        );
+        assert_eq!(
+            grid.row(9).unwrap().get(1).unwrap().value(),
+            &CellValue::number(-3.5)
+        );
+        assert_eq!(
+            grid.row(10).unwrap().get(1).unwrap().value(),
+            &CellValue::number(125.0)
+        );
+        assert_eq!(
+            grid.row(11).unwrap().get(1).unwrap().value(),
+            &CellValue::string("NaN")
+        );
+        assert_eq!(
+            grid.row(12).unwrap().get(1).unwrap().value(),
+            &CellValue::string("inf")
+        );
+        assert_eq!(
+            grid.row(13).unwrap().get(1).unwrap().value(),
+            &CellValue::string("abc")
+        );
+    }
+
+    // pc axis errors on missing sections mismatch and budgets
+    #[test]
+    fn pc_axis_errs_miss_sections_mismatch() {
+        let err = import_pc_axis("STUB=\"x\"; VALUES(\"x\")=\"a\";").unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("missing DATA=")),
+            "unexpected: {err:?}"
+        );
+
+        let err = import_pc_axis("DATA=1 2;").unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("missing STUB/HEADING")),
+            "unexpected: {err:?}"
+        );
+
+        let err = import_pc_axis("STUB=\"x\"; DATA=1;").unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("missing VALUES/CODES")),
+            "unexpected: {err:?}"
+        );
+
+        let err = import_pc_axis("STUB=\"x\"; VALUES(\"x\")=\"a\",\"b\"; DATA=1;").unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("expected 2 DATA values, got 1")),
+            "unexpected: {err:?}"
+        );
+
+        let err =
+            import_pc_axis("STUB=\"x\"; VALUES(\"x\")=\"a\",\"b\"; DATA=1 2 3;").unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("total cells limit of 2")),
+            "unexpected: {err:?}"
+        );
+
+        let err = parse_px_data_tokens("1 2 3", 2).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("total cells limit of 2")),
+            "unexpected: {err:?}"
+        );
+
+        let too_many_cols = format!(
+            "HEADING=\"a\",\"b\"; VALUES(\"a\")={}; VALUES(\"b\")={}; DATA=0;",
+            make_px_vals("a", 101),
+            make_px_vals("b", 100)
+        );
+        let err = import_pc_axis(&too_many_cols).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("columns limit")),
+            "unexpected: {err:?}"
+        );
+
+        let too_many_rows = format!(
+            "STUB=\"r1\",\"r2\"; VALUES(\"r1\")={}; VALUES(\"r2\")={}; DATA=0;",
+            make_px_vals("x", 1001),
+            make_px_vals("y", 1000)
+        );
+        let err = import_pc_axis(&too_many_rows).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("rows limit")),
+            "unexpected: {err:?}"
+        );
+
+        let too_many_cells = format!(
+            "STUB=\"r1\",\"r2\"; HEADING=\"c1\",\"c2\"; VALUES(\"r1\")={}; VALUES(\"r2\")={}; VALUES(\"c1\")={}; VALUES(\"c2\")={}; DATA=0;",
+            make_px_vals("r", 500),
+            make_px_vals("s", 500),
+            make_px_vals("c", 100),
+            make_px_vals("d", 50)
+        );
+        let err = import_pc_axis(&too_many_cells).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("total cells limit")),
+            "unexpected: {err:?}"
+        );
+    }
+
+    // wikitext parses caption headers rows and multiline cells
+    #[test]
+    fn wikitext_parse_caption_hdrs_rows() {
+        let wt = concat!(
+            "Intro prose before table.\n",
+            "{| class=\"wikitable\"\n",
+            "|+ Team Roster\n",
+            "! Name !! Role\n",
+            "|-\n",
+            "| Alice\n",
+            "| Engineer\n",
+            "line two\n",
+            "|-\n",
+            "| Bob || Analyst\n",
+            "|}\n",
+            "Trailing prose.\n",
+        );
+        let grid = import_wikitext(wt).unwrap();
+        assert_eq!(
+            grid.column_model().names(),
+            &["Name".to_string(), "Role".to_string()]
+        );
+        assert_eq!(grid.len(), 2);
+        let r0 = grid.row(0).unwrap();
+        assert_eq!(r0.get(0).unwrap().value(), &CellValue::string("Alice"));
+        assert_eq!(
+            r0.get(1).unwrap().value(),
+            &CellValue::string("Engineer\nline two")
+        );
+        let r1 = grid.row(1).unwrap();
+        assert_eq!(r1.get(0).unwrap().value(), &CellValue::string("Bob"));
+        assert_eq!(r1.get(1).unwrap().value(), &CellValue::string("Analyst"));
+    }
+
+    // wikitext strips attrs and preserves link and template pipes
+    #[test]
+    fn wikitext_strips_attrs_keep_link_tmpl() {
+        let wt = concat!(
+            "{|\n",
+            "! scope=\"col\" | [[Header|H]] !! {{tpl|a|b}}\n",
+            "|-\n",
+            "| style=\"color:red\" | [[Paris|City of Light]] || {{cite|web|url=x}}\n",
+            "|}\n",
+        );
+        let grid = import_wikitext(wt).unwrap();
+        assert_eq!(
+            grid.column_model().names(),
+            &["[[Header|H]]".to_string(), "{{tpl|a|b}}".to_string()]
+        );
+        assert_eq!(grid.len(), 1);
+        let r0 = grid.row(0).unwrap();
+        assert_eq!(
+            r0.get(0).unwrap().value(),
+            &CellValue::string("[[Paris|City of Light]]")
+        );
+        assert_eq!(
+            r0.get(1).unwrap().value(),
+            &CellValue::string("{{cite|web|url=x}}")
+        );
+
+        assert_eq!(
+            split_wikitext_inline("[[A||B]] || {{T||U}} || C", "||"),
+            vec!["[[A||B]] ", " {{T||U}} ", " C"]
+        );
+        assert_eq!(
+            strip_wikitext_cell_attrs(" class=\"num\" | {{val|1}}"),
+            "{{val|1}}"
+        );
+        assert_eq!(
+            strip_wikitext_cell_attrs(" [[Page|Display]]"),
+            "[[Page|Display]]"
+        );
+    }
+
+    // wikitext pads ragged rows dedups headers and nulls empty cells
+    #[test]
+    fn wikitext_pads_ragged_rows_dedups_hdrs() {
+        let wt = concat!(
+            "{|\n",
+            "! Name !! !! Name\n",
+            "|-\n",
+            "| Alice || || note || extra\n",
+            "|-\n",
+            "| Bob\n",
+            "|}\n",
+        );
+        let grid = import_wikitext(wt).unwrap();
+        assert_eq!(
+            grid.column_model().names(),
+            &[
+                "Name".to_string(),
+                "Column 2".to_string(),
+                "Name (2)".to_string(),
+                "Column 4".to_string(),
+            ]
+        );
+        assert_eq!(grid.len(), 2);
+        let r0 = grid.row(0).unwrap();
+        assert_eq!(r0.get(0).unwrap().value(), &CellValue::string("Alice"));
+        assert_eq!(r0.get(1).unwrap().value(), &CellValue::Null);
+        assert_eq!(r0.get(2).unwrap().value(), &CellValue::string("note"));
+        assert_eq!(r0.get(3).unwrap().value(), &CellValue::string("extra"));
+        let r1 = grid.row(1).unwrap();
+        assert_eq!(r1.get(0).unwrap().value(), &CellValue::string("Bob"));
+        assert_eq!(r1.get(1).unwrap().value(), &CellValue::Null);
+        assert_eq!(r1.get(2).unwrap().value(), &CellValue::Null);
+        assert_eq!(r1.get(3).unwrap().value(), &CellValue::Null);
+    }
+
+    // wikitext errors when no table or column budget exceeded
+    #[test]
+    fn wikitext_errs_no_table_or_col_budget() {
+        let err = import_wikitext("just plain text without a table").unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("no table")),
+            "unexpected: {err:?}"
+        );
+
+        let err = import_wikitext("{|\n|+ only caption\n|}\n").unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("no table")),
+            "unexpected: {err:?}"
+        );
+
+        let header = (0..=MAX_COLUMNS)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(" !! ");
+        let wt = format!("{{|\n! {header}\n|}}\n");
+        let err = import_wikitext(&wt).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("columns limit")),
+            "unexpected: {err:?}"
+        );
+    }
+
+    // ----- .zst / .tar.zst archive importer ------------------------------
+
+    /// Builds a valid RFC 8878 zstd frame containing raw (uncompressed)
+    /// blocks so tests stay pure Rust without needing a zstd encoder dep.
+    fn zstd_raw_frame(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 16);
+        // Magic (0xFD2FB528 LE) + Frame_Header_Descriptor (0x00) +
+        // Window_Descriptor (0x50 = 1 MiB window).
+        out.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x50]);
+        let mut pos = 0usize;
+        loop {
+            let end = (pos + 131_072).min(data.len());
+            let chunk = &data[pos..end];
+            pos = end;
+            let last = u32::from(pos >= data.len());
+            let header = ((chunk.len() as u32) << 3) | last;
+            let le = header.to_le_bytes();
+            out.extend_from_slice(&le[..3]);
+            out.extend_from_slice(chunk);
+            if last == 1 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// 22-byte real `zstd -19` frame decompressing to 50,000 `'a'` bytes
+    /// (ratio 2,272.7:1 > MAX_ARCHIVE_COMPRESSION_RATIO = 1,000:1).
+    const ZSTD_BOMB_50K: [u8; 22] = [
+        0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x68, 0x4d, 0x00, 0x00, 0x08, 0x61, 0x01,
+        0x00, 0x4c, 0x43, 0x1d, 0x08, 0x01, 0x99, 0x19, 0x9c, 0x62,
+    ];
+
+    fn tarzst_fixture(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (path, content) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_path(*path).expect("entry path");
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append(&header, content.as_bytes()).expect("append entry");
+        }
+        tar.finish().expect("finish tar");
+        let tar_bytes = tar.into_inner().expect("inner vec");
+        zstd_raw_frame(&tar_bytes)
+    }
+
+    // tarzst imports supported entries and provenance
+    #[test]
+    fn tarzst_imps_supported_entries_provenance() {
+        let data = tarzst_fixture(&[
+            ("a.csv", "name,score\nAlice,10\n"),
+            ("skip.bin", "ignored binary"),
+            ("b.csv", "name,score\nBob,20\n"),
+        ]);
+        let options = ArchiveOptions {
+            add_provenance_column: true,
+            ..ArchiveOptions::default()
+        };
+        let grid = import_archive(&data, ArchiveFormat::TarZst, &options).unwrap();
+        assert_eq!(grid.len(), 2);
+        assert_eq!(
+            grid.column_model().names(),
+            &[
+                "name".to_string(),
+                "score".to_string(),
+                "_source".to_string(),
+            ]
+        );
+        assert_eq!(
+            grid.row(0).unwrap().get(0).unwrap().value(),
+            &CellValue::string("Alice")
+        );
+        assert_eq!(
+            grid.row(0).unwrap().get(2).unwrap().value(),
+            &CellValue::string("a.csv")
+        );
+        assert_eq!(
+            grid.row(1).unwrap().get(0).unwrap().value(),
+            &CellValue::string("Bob")
+        );
+        assert_eq!(
+            grid.row(1).unwrap().get(2).unwrap().value(),
+            &CellValue::string("b.csv")
+        );
+    }
+
+    // tarzst rejects unsafe paths and entry cap
+    #[test]
+    fn tarzst_rej_unsafe_paths_and_entry_cap() {
+        let bad = zstd_raw_frame(&raw_tar("../evil.csv", b"a\n1\n", None));
+        let err = import_archive(&bad, ArchiveFormat::TarZst, &ArchiveOptions::default())
+            .unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("unsafe entry path")),
+            "unexpected: {err:?}"
+        );
+
+        let two = tarzst_fixture(&[("a.csv", "a\n1\n"), ("b.csv", "a\n2\n")]);
+        let options = ArchiveOptions {
+            max_entries: 1,
+            ..ArchiveOptions::default()
+        };
+        let err = import_archive(&two, ArchiveFormat::TarZst, &options).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("entry count exceeds the limit of 1")),
+            "unexpected: {err:?}"
+        );
+    }
+
+    // tarzst enforces byte budget and compression ratio guard
+    #[test]
+    fn tarzst_enforces_byte_budget_compression() {
+        let data = tarzst_fixture(&[("a.csv", "name,note\nAlice,some payload text\n")]);
+        let small_budget = ArchiveOptions {
+            max_total_bytes: 64,
+            ..ArchiveOptions::default()
+        };
+        let err = import_archive(&data, ArchiveFormat::TarZst, &small_budget).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("decompressed size exceeds the byte budget of 64")),
+            "unexpected: {err:?}"
+        );
+
+        let err = import_archive(
+            &ZSTD_BOMB_50K,
+            ArchiveFormat::TarZst,
+            &ArchiveOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("compression ratio exceeds 1000:1")),
+            "unexpected: {err:?}"
+        );
+    }
+
+    // import zst round trips csv and enforces guards
+    #[test]
+    fn imp_zst_round_trips_csv_enforces_guards() {
+        let payload = b"name,age\nAlice,30\nBob,25\n";
+        let compressed = zstd_raw_frame(payload);
+        let options = ArchiveOptions {
+            add_provenance_column: true,
+            ..ArchiveOptions::default()
+        };
+        let grid = import_zst(&compressed, "people.csv", &options).unwrap();
+        assert_eq!(grid.len(), 2);
+        assert_eq!(
+            grid.row(0).unwrap().get(0).unwrap().value(),
+            &CellValue::string("Alice")
+        );
+        assert_eq!(
+            grid.row(0).unwrap().get(2).unwrap().value(),
+            &CellValue::string("people.csv")
+        );
+
+        let err = import_zst(&compressed, "people.bin", &ArchiveOptions::default()).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("unsupported entry format")),
+            "unexpected: {err:?}"
+        );
+        let err = import_zst(&compressed, "../people.csv", &ArchiveOptions::default()).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("unsafe entry path")),
+            "unexpected: {err:?}"
+        );
+        let err = import_zst(
+            &compressed,
+            "people.csv",
+            &ArchiveOptions {
+                max_entries: 0,
+                ..ArchiveOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("entry count exceeds the limit of 0")),
+            "unexpected: {err:?}"
+        );
+        let err = import_zst(b"not a zstd frame", "people.csv", &ArchiveOptions::default())
+            .unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("zstd decompression failed")),
+            "unexpected: {err:?}"
+        );
+        let err = import_zst(&ZSTD_BOMB_50K, "bomb.csv", &ArchiveOptions::default()).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("compression ratio exceeds 1000:1")),
+            "unexpected: {err:?}"
+        );
+    }
+
+    // fast csv header and data paths match quoted crlf unicode and numeric edges
+    #[test]
+    fn csv_fast_hdr_crlf_unicode_nums() {
+        let input = "\r\n\nnom,ville,score,date,note\r\n\
+            1,M\u{00FC}nchen,12.50,2024-01-15,ok\r\n\
+            -0,T\u{014D}ky\u{014D},1e5,2024-02-29,N/A\r\n\
+            +42,Paris,,,-0.0";
+        let g = import_csv(input, &CsvOptions::default()).unwrap();
+        assert_eq!(g.column_model().names(), &["nom", "ville", "score", "date", "note"]);
+        assert_eq!(g.len(), 3);
+        let r0 = g.row(0).unwrap();
+        assert_eq!(r0.get(0).unwrap().value(), &CellValue::number(1.0));
+        assert_eq!(r0.get(1).unwrap().value(), &CellValue::string("M\u{00FC}nchen"));
+        assert_eq!(r0.get(2).unwrap().value(), &CellValue::number(12.5));
+        assert_eq!(r0.get(3).unwrap().value(), &CellValue::string("2024-01-15"));
+        let r1 = g.row(1).unwrap();
+        assert_eq!(r1.get(0).unwrap().value(), &CellValue::number(-0.0));
+        assert!(r1.get(0).unwrap().value().to_string().starts_with('-') || matches!(r1.get(0).unwrap().value(), CellValue::Number(n) if n.is_sign_negative()));
+        assert_eq!(r1.get(2).unwrap().value(), &CellValue::number(1e5));
+        assert_eq!(r1.get(4).unwrap().value(), &CellValue::string("N/A"));
+        let r2 = g.row(2).unwrap();
+        assert_eq!(r2.get(0).unwrap().value(), &CellValue::number(42.0));
+        assert_eq!(r2.get(2).unwrap().value(), &CellValue::Null);
+        assert!(matches!(r2.get(4).unwrap().value(), CellValue::Number(n) if *n == 0.0 && n.is_sign_negative()));
+    }
+
+    // fast csv falls back cleanly on quoted headers quoted rows lone cr and errors
+    #[test]
+    fn csv_fast_fallback_quote_cr_errs() {
+        let qhdr = "\"a,1\",b\n10,hi\n";
+        let g = import_csv(qhdr, &CsvOptions::default()).unwrap();
+        assert_eq!(g.column_model().names(), &["a,1", "b"]);
+        assert_eq!(g.row(0).unwrap().get(0).unwrap().value(), &CellValue::number(10.0));
+
+        let mid = "a,b\n1,plain\n2,\"has,comma\nand nl\"\n3,after\n";
+        let g = import_csv(mid, &CsvOptions::default()).unwrap();
+        assert_eq!(g.len(), 3);
+        assert_eq!(g.row(1).unwrap().get(1).unwrap().value(), &CellValue::string("has,comma\nand nl"));
+        assert_eq!(g.row(2).unwrap().get(0).unwrap().value(), &CellValue::number(3.0));
+
+        let lone_cr = "a,b\r1,2\r3,4";
+        let g = import_csv(lone_cr, &CsvOptions::default()).unwrap();
+        assert_eq!(g.len(), 2);
+
+        assert!(matches!(import_csv("a,,c\n1,2,3\n", &CsvOptions::default()), Err(RefineError::EmptyHeader)));
+        assert!(matches!(import_csv("\r\n\n", &CsvOptions::default()), Err(RefineError::EmptyColumnModel)));
+        assert!(matches!(import_csv("a,b\n1,2\n3,4,5\n", &CsvOptions::default()), Err(RefineError::RowWidthMismatch { row: 1, expected: 2, actual: 3 })));
+    }
+
+    // detect encoding ascii fast path matches auto decode semantics
+    #[test]
+    fn detect_enc_ascii_fast_path() {
+        let sample = b"id,name,score\n1,alice,9.5\n2,bob,8.0\n";
+        assert_eq!(detect_encoding(sample), "UTF-8");
+        let g = import_csv_bytes(sample, &CsvOptions::default()).unwrap();
+        assert_eq!(g.len(), 2);
+        assert_eq!(detect_encoding(b""), "UTF-8");
+    }
+
+    // streaming grid json parser handles escapes order flags wrappers and dates
+    #[test]
+    fn proj_grid_fast_esc_flags_wrap() {
+        let json = r#"[
+            {"a":"line\n1","b":1e3,"c":"2024-02-29T00:00:00Z","flagged":true},
+            {"c":"2023-02-29T00:00:00Z","a":"x\"y","starred":true},
+            {"a":{"error":"bad"},"b":null,"c":{"v":"ok"}}
+        ]"#;
+        let g = parse_project_grid_json(json).unwrap();
+        assert_eq!(g.column_model().names(), &["a", "b", "c"]);
+        assert_eq!(g.len(), 3);
+        let r0 = g.row(0).unwrap();
+        assert!(r0.flagged());
+        assert!(!r0.starred());
+        assert_eq!(r0.get(0).unwrap().value(), &CellValue::string("line\n1"));
+        assert_eq!(r0.get(1).unwrap().value(), &CellValue::number(1000.0));
+        assert_eq!(r0.get(2).unwrap().value(), &CellValue::Date("2024-02-29T00:00:00Z".to_string()));
+        let r1 = g.row(1).unwrap();
+        assert!(r1.starred());
+        assert_eq!(r1.get(0).unwrap().value(), &CellValue::string("x\"y"));
+        assert_eq!(r1.get(1).unwrap().value(), &CellValue::Null);
+        assert_eq!(r1.get(2).unwrap().value(), &CellValue::string("2023-02-29T00:00:00Z"));
+        let r2 = g.row(2).unwrap();
+        assert_eq!(r2.get(0).unwrap().value(), &CellValue::Error("bad".to_string()));
+        assert_eq!(r2.get(2).unwrap().value(), &CellValue::string("ok"));
+    }
+
+    // streaming grid json falls back cleanly on escaped or dup row0 keys and errors
+    #[test]
+    fn proj_grid_fast_fallback_and_errs() {
+        let g = parse_project_grid_json(r#"[{"a\nb":1},{"a\nb":2}]"#).unwrap();
+        assert_eq!(g.column_model().names(), &["a\nb"]);
+        assert_eq!(g.row(1).unwrap().get(0).unwrap().value(), &CellValue::number(2.0));
+
+        let g = parse_project_grid_json(r#"[{"a":1,"a":2}]"#).unwrap();
+        assert_eq!(g.row(0).unwrap().get(0).unwrap().value(), &CellValue::number(2.0));
+
+        assert!(parse_project_grid_json(r#"[{"a":1,"flagged":"yes"}]"#).is_err());
+        assert!(parse_project_grid_json(r#"[{"a":1}, {"a":2, "z":3}]"#).is_err());
+        assert!(parse_project_grid_json(r#"[{"a":1}] trailing"#).is_err());
+        assert!(parse_project_grid_json("[{\"a\":\"bad\nraw\"}]").is_err());
+    }
+
+    // project archive import takes first entry skips non utf8 and empty hist works
+    #[test]
+    fn proj_arch_imp_dup_and_empty_hist() {
+        let mut tar_buf = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_buf);
+            let entries: [(&str, &[u8]); 4] = [
+                ("bin.dat", b"\xFF\xFE\x00"),
+                (PROJECT_ARCHIVE_GRID_JSON, br#"[{"k":"first","n":1}]"#),
+                (PROJECT_ARCHIVE_GRID_JSON, br#"[{"k":"second","n":2}]"#),
+                (PROJECT_ARCHIVE_HISTORY_JSON, br#"{"past":[],"future":[]}"#),
+            ];
+            for (name, bytes) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(bytes.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                b.append_data(&mut hdr, name, bytes).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&tar_buf).unwrap();
+        let gz = enc.finish().unwrap();
+        let (grid, hist) = import_project_archive(&gz).unwrap();
+        assert_eq!(grid.row(0).unwrap().get(0).unwrap().value(), &CellValue::string("first"));
+        assert!(hist.past().is_empty() && hist.future().is_empty());
+    }
+
+    // gzip and zip actual decompressed length enforce compression ratio cap
+    #[test]
+    fn gzip_and_zip_actual_ratio_rejected() {
+        use std::io::Write;
+        let payload = vec![b'a'; 4 * 1024 * 1024];
+
+        // Gzip bomb (best deflate ratio ~1028:1 > 1000:1).
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz_enc.write_all(&payload).unwrap();
+        let gz_bomb = gz_enc.finish().unwrap();
+        let opts = ArchiveOptions::default();
+        for err in [
+            import_archive(&gz_bomb, ArchiveFormat::TarGz, &opts).unwrap_err(),
+            extract_project_archive_entries(&gz_bomb, MAX_IMPORT_BYTES as u64).unwrap_err(),
+            import_project_archive(&gz_bomb).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, RefineError::CsvParse(m) if m.contains("compression ratio exceeds 1000:1")),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // ZIP deflate entry lying about declared uncompressed size (declared=16).
+        let mut def_enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        def_enc.write_all(&payload).unwrap();
+        let compressed = def_enc.finish().unwrap();
+        let name = b"bomb.csv";
+        let crc = crc32(&payload);
+        let mut zip_bytes = Vec::new();
+        let u16le = |out: &mut Vec<u8>, v: u16| out.extend_from_slice(&v.to_le_bytes());
+        let u32le = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        u32le(&mut zip_bytes, 0x0403_4b50);
+        u16le(&mut zip_bytes, 20);
+        u16le(&mut zip_bytes, 0);
+        u16le(&mut zip_bytes, 8); // DEFLATE
+        u16le(&mut zip_bytes, 0);
+        u16le(&mut zip_bytes, 0x21);
+        u32le(&mut zip_bytes, crc);
+        u32le(&mut zip_bytes, compressed.len() as u32);
+        u32le(&mut zip_bytes, 16); // lied declared uncompressed size
+        u16le(&mut zip_bytes, name.len() as u16);
+        u16le(&mut zip_bytes, 0);
+        zip_bytes.extend_from_slice(name);
+        zip_bytes.extend_from_slice(&compressed);
+        let cd_offset = zip_bytes.len() as u32;
+        let mut central = Vec::new();
+        u32le(&mut central, 0x0201_4b50);
+        u16le(&mut central, 20);
+        u16le(&mut central, 20);
+        u16le(&mut central, 0);
+        u16le(&mut central, 8); // DEFLATE
+        u16le(&mut central, 0);
+        u16le(&mut central, 0x21);
+        u32le(&mut central, crc);
+        u32le(&mut central, compressed.len() as u32);
+        u32le(&mut central, 16); // same lie
+        u16le(&mut central, name.len() as u16);
+        u16le(&mut central, 0);
+        u16le(&mut central, 0);
+        u16le(&mut central, 0);
+        u16le(&mut central, 0);
+        u32le(&mut central, 0);
+        u32le(&mut central, 0);
+        central.extend_from_slice(name);
+        let cd_size = central.len() as u32;
+        zip_bytes.extend_from_slice(&central);
+        u32le(&mut zip_bytes, 0x0605_4b50);
+        u16le(&mut zip_bytes, 0);
+        u16le(&mut zip_bytes, 0);
+        u16le(&mut zip_bytes, 1);
+        u16le(&mut zip_bytes, 1);
+        u32le(&mut zip_bytes, cd_size);
+        u32le(&mut zip_bytes, cd_offset);
+        u16le(&mut zip_bytes, 0);
+
+        // Lied declared size: zip reader rejects stream exceeding header size.
+        let err = import_archive(&zip_bytes, ArchiveFormat::Zip, &opts).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("larger than its declared uncompressed size")),
+            "unexpected zip error: {err:?}"
+        );
+
+        // Honest declared size with ratio > 1000:1 hits ratio guard.
+        let payload_len = (payload.len() as u32).to_le_bytes();
+        zip_bytes[22..26].copy_from_slice(&payload_len);
+        zip_bytes[cd_offset as usize + 24..cd_offset as usize + 28].copy_from_slice(&payload_len);
+        let err = import_archive(&zip_bytes, ArchiveFormat::Zip, &opts).unwrap_err();
+        assert!(
+            matches!(&err, RefineError::CsvParse(m) if m.contains("compression ratio exceeds 1000:1")),
+            "unexpected zip ratio error: {err:?}"
+        );
     }
 }

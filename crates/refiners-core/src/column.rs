@@ -18,7 +18,7 @@ impl ColumnModel {
         if names.is_empty() {
             return Err(RefineError::EmptyColumnModel);
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(names.len());
         for name in &names {
             if !seen.insert(name.as_str()) {
                 return Err(RefineError::DuplicateColumnName(name.clone()));
@@ -83,6 +83,9 @@ impl ColumnModel {
                 len: self.names.len(),
             });
         }
+        if self.names[index] == new_name {
+            return Ok(());
+        }
         if self
             .names
             .iter()
@@ -91,7 +94,8 @@ impl ColumnModel {
         {
             return Err(RefineError::DuplicateColumnName(new_name.to_string()));
         }
-        self.names[index] = new_name.to_string();
+        self.names[index].clear();
+        self.names[index].push_str(new_name);
         Ok(())
     }
 
@@ -185,8 +189,17 @@ impl ColumnModel {
         if from == to {
             return Ok(());
         }
-        let name = self.names.remove(from);
-        self.names.insert(to, name);
+        if from < to {
+            if from + 1 == to {
+                self.names.swap(from, to);
+            } else {
+                self.names[from..=to].rotate_left(1);
+            }
+        } else if to + 1 == from {
+            self.names.swap(to, from);
+        } else {
+            self.names[to..=from].rotate_right(1);
+        }
         self.key_column_index = remap_index(self.key_column_index, from, to);
         Ok(())
     }
@@ -245,13 +258,18 @@ mod tests {
 
     #[test]
     fn rename_keeps_names_unique() {
-        let mut m = model(&["a", "b"]);
+        let mut m = model(&["alpha", "beta"]);
         assert_eq!(
-            m.rename(0, "b").unwrap_err(),
-            RefineError::DuplicateColumnName("b".into())
+            m.rename(0, "beta").unwrap_err(),
+            RefineError::DuplicateColumnName("beta".into())
         );
-        m.rename(0, "z").unwrap();
-        assert_eq!(m.names(), &["z".to_string(), "b".to_string()]);
+        let ptr_before = m.names()[0].as_ptr();
+        m.rename(0, "alpha").unwrap();
+        assert_eq!(m.names()[0].as_ptr(), ptr_before);
+        // Renaming to a shorter/same-length string reuses the allocation.
+        m.rename(0, "zeta").unwrap();
+        assert_eq!(m.names()[0].as_ptr(), ptr_before);
+        assert_eq!(m.names(), &["zeta".to_string(), "beta".to_string()]);
     }
 
     #[test]

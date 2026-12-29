@@ -249,8 +249,9 @@ mod tests {
 
     /// Scenario 1: CSV import -> GREL transform (on-error policy) ->
     /// cluster -> merge -> undo/redo -> serialization round-trips.
+    // csv import transform cluster merge round trip
     #[test]
-    fn csv_import_transform_cluster_merge_round_trip() {
+    fn csv_import_transform_cluster_merge_rt() {
         // Import (no number inference: every cell stays a string).
         let csv = "name,city\n\" Alice \",Paris\nalice,Paris\nBob,Lyon\n";
         let options = CsvOptions {
@@ -397,8 +398,9 @@ mod tests {
 
     /// Scenario 3: RDF import -> GREL bracket access on predicate
     /// IRIs -> facet -> serialization round-trip.
+    // rdf import bracket access facet round trip
     #[test]
-    fn rdf_import_bracket_access_facet_round_trip() {
+    fn rdf_import_bracket_access_facet_rt() {
         let ntriples = "<http://ex.org/s1> <http://ex.org/p/name> \"Alice\" .\n\
                         <http://ex.org/s1> <http://ex.org/p/knows> <http://ex.org/s2> .\n\
                         <http://ex.org/s2> <http://ex.org/p/name> \"Bob\" .\n";
@@ -509,8 +511,9 @@ mod tests {
 
     /// Scenario 5: archive import (ZIP, mixed formats) -> multi-file
     /// merge -> GREL transform.
+    // archive import mixed formats merge transform
     #[test]
-    fn archive_import_mixed_formats_merge_transform() {
+    fn arch_imp_mixed_fmts_merge_xform() {
         let bytes = zip_bytes(&[
             ("people.csv", "name,city\nAlice,Paris\n"),
             ("more.json", r#"[{"name": "Bob", "country": "FR"}]"#),
@@ -951,8 +954,9 @@ mod tests {
     /// index-bracket semantics (the `.grel_index` rewrite) through the
     /// public transform API, including the on-error policy capturing
     /// the non-indexable-receiver error (bit-field leak fix).
+    // cross row row at and index semantics transform
     #[test]
-    fn cross_row_row_at_and_index_semantics_transform() {
+    fn cross_row_at_and_idx_semantics_xform() {
         let csv = "name,city\nAlice,Paris\nBob,Lyon\nCarol,Nice\n";
         let options = CsvOptions {
             infer_numbers: false,

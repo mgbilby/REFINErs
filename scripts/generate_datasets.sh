@@ -8,7 +8,7 @@
 #
 # The generator is BYTE-IDENTICAL to the Rust generator in
 # crates/bench/src/datagen.rs, so the REFINErs criterion benches and the
-# OpenRefine HTTP driver (scripts/openrefine_driver.sh) run on exactly
+# OpenRefine HTTP driver (scripts/bench_or.sh) run on exactly
 # the same data. Cross-check both generators with:
 #
 #   cargo run --manifest-path crates/bench/Cargo.toml --bin dump_datasets -- /tmp/rust-data

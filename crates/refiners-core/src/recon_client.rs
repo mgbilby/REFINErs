@@ -1231,8 +1231,9 @@ mod tests {
         );
     }
 
+    // manifest parses minimal example and version default
     #[test]
-    fn manifest_parses_minimal_example_and_version_default() {
+    fn manifest_parse_minimal_example_version() {
         // Spec §3.1 example 1 (VIAF): required fields only, no
         // versions field.
         let value = json!({
@@ -1342,8 +1343,9 @@ mod tests {
         );
     }
 
+    // build query batch applies options and properties
     #[test]
-    fn build_query_batch_applies_options_and_properties() {
+    fn build_query_batch_applies_opts() {
         let g = names_grid(&["Christel Hanewinckel", ""]);
         let options = QueryOptions {
             type_id: Some("DifferentiatedPerson".to_string()),
@@ -1367,8 +1369,9 @@ mod tests {
         );
     }
 
+    // build query batch skips blank cells and property blanks
     #[test]
-    fn build_query_batch_skips_blank_cells_and_property_blanks() {
+    fn build_query_batch_skips_blank_cells() {
         let cm = ColumnModel::new(vec!["name".to_string(), "country".to_string()]).unwrap();
         let rows = vec![
             Row::from_values(vec![CellValue::Null, CellValue::string("DE")]),
@@ -1454,8 +1457,9 @@ mod tests {
         assert_eq!(empty.service, "GND");
     }
 
+    // parse response batch accepts legacy shapes and defaults
     #[test]
-    fn parse_response_batch_accepts_legacy_shapes_and_defaults() {
+    fn parse_resp_batch_accepts_legacy_shapes() {
         // Plain-string types, numeric id, missing score, missing
         // result array.
         let value = json!({
@@ -1505,8 +1509,9 @@ mod tests {
         ));
     }
 
+    // parse response batch caps candidates per query
     #[test]
-    fn parse_response_batch_caps_candidates_per_query() {
+    fn parse_resp_batch_caps_candidates_per() {
         // One candidate over the abuse-guard cap is rejected before
         // the candidate vector is allocated.
         let candidates: Vec<serde_json::Value> = (0..=MAX_RECON_CANDIDATES_PER_QUERY)
@@ -1541,8 +1546,9 @@ mod tests {
         assert_eq!(mock.got.borrow()[0], "https://viaf.org/reconcile");
     }
 
+    // fetch manifest propagates transport and json errors
     #[test]
-    fn fetch_manifest_propagates_transport_and_json_errors() {
+    fn fetch_manifest_propagates_transport_json() {
         struct Failing;
         impl ReconTransport for Failing {
             fn get<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<String, ReconError>> {
@@ -1606,8 +1612,9 @@ mod tests {
         assert_eq!(sent, expected);
     }
 
+    // reconcile column sorts rows and ignores foreign keys
     #[test]
-    fn reconcile_column_sorts_rows_and_ignores_foreign_keys() {
+    fn reconcile_col_sorts_rows_ignores_foreign() {
         let manifest = ServiceManifest::from_json(
             &json!({"name": "S", "identifierSpace": "a", "schemaSpace": "b"}),
             "https://x",
@@ -1627,8 +1634,9 @@ mod tests {
         assert_eq!(rows, vec![2, 10]);
     }
 
+    // reconcile column rejects responses with more queries than requested
     #[test]
-    fn reconcile_column_rejects_responses_with_more_queries_than_requested() {
+    fn reconcile_col_rej_resps_more_queries() {
         // A response cannot legitimately contain more query entries
         // than the request batch: it is rejected rather than
         // amplified into per-entry recon states.
@@ -1715,8 +1723,9 @@ mod tests {
         );
     }
 
+    // parse extend response defaults missing to null
     #[test]
-    fn parse_extend_response_defaults_missing_to_null() {
+    fn parse_extend_resp_dfls_miss_to_null() {
         let ids = vec!["Q1".to_string(), "Q2".to_string()];
         // Q2 is absent from rows; Q1 lacks the second property.
         let value = json!({"rows": {"Q1": {"variantName": [{"str": "x"}]}}});
@@ -1821,8 +1830,9 @@ mod tests {
         );
     }
 
+    // extend column without matches makes no request
     #[test]
-    fn extend_column_without_matches_makes_no_request() {
+    fn extend_col_wo_match_makes_no_req() {
         let manifest = ServiceManifest::from_json(
             &json!({"name": "S", "identifierSpace": "a", "schemaSpace": "b"}),
             "https://x",
@@ -1913,8 +1923,9 @@ mod tests {
         }
     }
 
+    // manifest validate accepts usable and rejects unusable values
     #[test]
-    fn manifest_validate_accepts_usable_and_rejects_unusable_values() {
+    fn manifest_vld_accepts_usable_rej_unusable() {
         assert!(bare_manifest("https://x", "S").validate().is_ok());
         // Non-URL endpoint.
         let mut m = bare_manifest("ftp://x", "S");
@@ -1980,8 +1991,9 @@ mod tests {
         }
     }
 
+    // manifest ensure version names the declared versions
     #[test]
-    fn manifest_ensure_version_names_the_declared_versions() {
+    fn manifest_ensure_version_names_declared() {
         let mut m = bare_manifest("https://x", "S");
         // No versions declared: only 0.1 is supported (spec §3.1).
         assert!(m.ensure_version("0.1").is_ok());
@@ -1995,8 +2007,9 @@ mod tests {
         assert!(m.ensure_version("0.1").is_ok());
     }
 
+    // fetch manifest rejects structurally invalid manifests
     #[test]
-    fn fetch_manifest_rejects_structurally_invalid_manifests() {
+    fn fetch_manifest_rej_structurally_inv() {
         // Empty name passes from_json (presence/type only) but fails
         // the client-side validation.
         let mock = MockTransport::new(
@@ -2018,8 +2031,9 @@ mod tests {
         ));
     }
 
+    // fetch manifest rejects disallowed endpoints before fetching
     #[test]
-    fn fetch_manifest_rejects_disallowed_endpoints_before_fetching() {
+    fn fetch_manifest_rej_disallowed_endpoints() {
         // The endpoint is validated before the GET: a disallowed URL
         // never reaches the transport.
         let mock = MockTransport::new("{}", "");
@@ -2035,8 +2049,9 @@ mod tests {
         assert!(mock.got.borrow().is_empty(), "no GET was made");
     }
 
+    // v02 requests forward custom headers and manage content type
     #[test]
-    fn v02_requests_forward_custom_headers_and_manage_content_type() {
+    fn v02_reqs_forward_custom_hdrs_manage() {
         type RecordedRequest = (String, Vec<(String, String)>, Option<String>);
 
         struct HeaderTransport {
@@ -2135,8 +2150,9 @@ mod tests {
         assert!(error.to_string().contains("managed"));
     }
 
+    // reconcile and extend errors carry the endpoint
     #[test]
-    fn reconcile_and_extend_errors_carry_the_endpoint() {
+    fn reconcile_and_extend_errs_carry_the_ep() {
         struct Failing;
         impl ReconTransport for Failing {
             fn get<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<String, ReconError>> {

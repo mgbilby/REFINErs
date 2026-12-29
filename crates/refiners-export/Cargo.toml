@@ -1,6 +1,6 @@
 [package]
 name = "refiners-export"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
@@ -14,7 +14,11 @@ categories = ["encoding", "parsing", "text-processing"]
 # build and test from the root with `cargo test -p refiners-export`.
 
 [dependencies]
-refiners-core = { version = "0.1.0", path = "../refiners-core" }
+refiners-core = { version = "0.2.0", path = "../refiners-core" }
+# Legacy Excel `.xls` (BIFF8) OLE2/CFB container writer. Pure Rust, zero
+# `unsafe`, wasm32-clean (depends only on `fnv`, `uuid`, and `web-time`),
+# and already present in the workspace `Cargo.lock` via `calamine`.
+cfb = "0.17"
 csv = "1"
 flate2 = "1"
 # MARC export writers (ISO 2709, UNIMARC, Aleph sequential). Pure Rust,

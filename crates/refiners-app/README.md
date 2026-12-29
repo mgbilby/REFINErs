@@ -219,7 +219,7 @@ tools.
 Host unit tests and wasm32 checks do not prove actual browser OPFS/VFS,
 service-worker, CORS, or DuckDB behavior. Chrome 159 development smoke covered
 those paths, including JSON/DuckDB checkpoints, vendored loading, configured and
-default imports, Records workflows, offline behavior, and scoped exports. The
-owner-run release pass must still build the bundle and repeat the target-browser
+default imports, Records workflows, offline behavior, and scoped exports. A
+release pass must still build the bundle and repeat the target-browser
 matrix before running the benchmark plan. No benchmark result is citable without
 its commit SHA.

@@ -42,8 +42,10 @@
 use crate::cell::Cell;
 use crate::error::RefineError;
 use crate::grid::Grid;
+use crate::row::Row;
 use crate::transforms::unique_column_name;
 use crate::value::CellValue;
+use std::fmt::Write;
 
 /// Parameters for [`split_column`].
 #[derive(Clone, Debug)]
@@ -145,7 +147,7 @@ pub fn split_column(
         ));
     }
 
-    let source_name = grid.column_model().name(params.column)?.to_string();
+    let source_name = grid.column_model().name(params.column)?;
     let rows = grid.rows();
 
     // Effective cap: caller-specified or default 64, hard-clamped to 1024.
@@ -158,59 +160,55 @@ pub fn split_column(
         .unwrap_or(DEFAULT_MAX_COLUMNS)
         .min(HARD_MAX_COLUMNS);
 
-    // Step 1: split every row's cell value, tracking max part count.
-    // Parts are truncated to `cap` during collection — we never
-    // materialize more than `cap` parts per row.
-    let mut all_parts: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+    let delim = params.delimiter.as_str();
+    let delim_len = delim.len();
+    let mut scratch = String::new();
+
+    // Step 1: count the maximum number of split parts across all rows (capped
+    // at `cap`) without allocating any intermediate part vectors or strings.
     let mut max_parts: usize = 0;
-
-    for row in rows {
-        let cell = row.get(params.column).expect("row width invariant");
-        let text = match cell.value() {
-            CellValue::Null => {
-                all_parts.push(Vec::new());
-                continue;
-            }
-            CellValue::Error(e) => {
-                // Error cells produce a single part containing the error
-                // message, so the error remains visible after splitting.
-                let parts = vec![e.clone()];
-                max_parts = max_parts.max(1);
-                all_parts.push(parts);
-                continue;
-            }
-            other => other.to_string(),
-        };
-
-        // Collect at most `cap` parts — stop splitting early once we
-        // hit the cap (cumulative in-loop check).
-        let mut parts: Vec<String> = Vec::new();
-        let mut remainder = text.as_str();
-        loop {
-            if parts.len() >= cap {
+    if cap > 0 {
+        for row in rows {
+            if max_parts >= cap {
                 break;
             }
-            match remainder.find(&params.delimiter) {
-                Some(pos) => {
-                    parts.push(remainder[..pos].to_string());
-                    remainder = &remainder[pos + params.delimiter.len()..];
+            let cell = row.get(params.column).expect("row width invariant");
+            let text: &str = match cell.value() {
+                CellValue::Null => continue,
+                CellValue::Error(_) => {
+                    max_parts = max_parts.max(1);
+                    continue;
                 }
-                None => {
-                    parts.push(remainder.to_string());
-                    break;
+                CellValue::String(s) => s.as_str(),
+                CellValue::Date(d) => d.as_str(),
+                other => {
+                    scratch.clear();
+                    let _ = write!(&mut scratch, "{other}");
+                    scratch.as_str()
+                }
+            };
+
+            let mut count = 1usize;
+            let mut remainder = text;
+            while count < cap {
+                match remainder.find(delim) {
+                    Some(pos) => {
+                        count += 1;
+                        remainder = &remainder[pos + delim_len..];
+                    }
+                    None => break,
                 }
             }
+            max_parts = max_parts.max(count);
         }
-        max_parts = max_parts.max(parts.len());
-        all_parts.push(parts);
     }
 
     // Cap at the effective maximum.
     let out_count = max_parts.min(cap);
 
     if out_count == 0 {
-        // Nothing to split — all cells were null. Return the grid as-is
-        // (or with the source column removed if requested).
+        // Nothing to split — all cells were null (or cap was 0). Return the
+        // grid as-is (or with the source column removed if requested).
         if params.remove_original {
             let mut result = grid.clone();
             result.remove_column(params.column)?;
@@ -219,48 +217,95 @@ pub fn split_column(
         return Ok(grid.clone());
     }
 
-    // Step 2: compute output column names.
-    let mut new_names: Vec<String> = Vec::with_capacity(out_count);
-    let mut taken: Vec<String> = grid.column_model().names().to_vec();
+    // Step 2: compute the output column model (preserving key_column_index).
+    let mut out_cm = grid.column_model().clone();
     for i in 0..out_count {
         let base = match &params.column_name_prefix {
             Some(prefix) => format!("{}{}", prefix, i + 1),
             None => format!("{}_{}", source_name, i + 1),
         };
-        let name = unique_column_name(&base, &taken);
-        taken.push(name.clone());
-        new_names.push(name);
+        let name = unique_column_name(&base, out_cm.names());
+        out_cm.insert_column(params.column + 1 + i, &name)?;
     }
-
-    // Step 3: build the result grid.
-    let mut result = grid.clone();
-
-    // Insert new columns after the source column.
-    for (offset, name) in new_names.iter().enumerate() {
-        let insert_at = params.column + 1 + offset;
-        let cells: Vec<Cell> = all_parts
-            .iter()
-            .map(|parts| {
-                if offset < parts.len() {
-                    let part = &parts[offset];
-                    if params.guess_cell_type {
-                        Cell::new(guess_type(part))
-                    } else {
-                        Cell::new(CellValue::String(part.clone()))
-                    }
-                } else {
-                    Cell::null()
-                }
-            })
-            .collect();
-        result.insert_column_cells(insert_at, name, cells)?;
-    }
-
-    // Step 4: remove the source column if requested.
     if params.remove_original {
-        result.remove_column(params.column)?;
+        out_cm.remove_column(params.column)?;
     }
 
+    // Step 3: build output rows directly into pre-sized cell buffers in a
+    // single pass (avoids O(out_count^2 * rows) repeated insert_column_cells).
+    let keep_original = usize::from(!params.remove_original);
+    let new_width = width + out_count - usize::from(params.remove_original);
+    let prefix_end = params.column + keep_original;
+    let mut out_rows: Vec<Row> = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        let src_cells = row.cells();
+        let mut new_cells: Vec<Cell> = Vec::with_capacity(new_width);
+
+        // Columns before the source column (and the source column itself if kept).
+        new_cells.extend(src_cells[..prefix_end].iter().cloned());
+
+        // Split parts written directly into destination slots.
+        let mut written = 0usize;
+        match src_cells[params.column].value() {
+            CellValue::Null => {}
+            CellValue::Error(e) => {
+                // Error cells produce a single part containing the error
+                // message, so the error remains visible after splitting.
+                let val = if params.guess_cell_type {
+                    guess_type(e)
+                } else {
+                    CellValue::String(e.clone())
+                };
+                new_cells.push(Cell::new(val));
+                written = 1;
+            }
+            other => {
+                let text: &str = match other {
+                    CellValue::String(s) => s.as_str(),
+                    CellValue::Date(d) => d.as_str(),
+                    _ => {
+                        scratch.clear();
+                        let _ = write!(&mut scratch, "{other}");
+                        scratch.as_str()
+                    }
+                };
+                let mut remainder = text;
+                while written < out_count {
+                    let (part, next) = match remainder.find(delim) {
+                        Some(pos) => (&remainder[..pos], Some(&remainder[pos + delim_len..])),
+                        None => (remainder, None),
+                    };
+                    let val = if params.guess_cell_type {
+                        guess_type(part)
+                    } else {
+                        CellValue::String(part.to_string())
+                    };
+                    new_cells.push(Cell::new(val));
+                    written += 1;
+                    match next {
+                        Some(rest) => remainder = rest,
+                        None => break,
+                    }
+                }
+            }
+        }
+        // Pad remaining split slots with null cells.
+        for _ in written..out_count {
+            new_cells.push(Cell::null());
+        }
+
+        // Columns after the source column.
+        new_cells.extend(src_cells[params.column + 1..].iter().cloned());
+
+        let mut new_row = Row::new(new_cells);
+        new_row.set_flagged(row.flagged());
+        new_row.set_starred(row.starred());
+        out_rows.push(new_row);
+    }
+
+    let mut result = Grid::with_rows(out_cm, out_rows)?;
+    result.set_mode(grid.mode());
     Ok(result)
 }
 
@@ -448,8 +493,9 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // split no delimiter in value produces one column
     #[test]
-    fn split_no_delimiter_in_value_produces_one_column() {
+    fn split_no_delim_in_val_out_one_col() {
         let grid = make_grid(
             &["data"],
             vec![vec![CellValue::string("hello")]],
@@ -486,8 +532,9 @@ mod tests {
         assert_eq!(result.column_model().len(), 4); // data, data_1, data_1 2, data_2
     }
 
+    // split all null column with remove original
     #[test]
-    fn split_all_null_column_with_remove_original() {
+    fn split_all_null_col_with_remove_orig() {
         let grid = make_grid(
             &["a", "b"],
             vec![vec![CellValue::string("x"), CellValue::Null]],

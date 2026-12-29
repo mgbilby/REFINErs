@@ -10,3 +10,7 @@ repository = "https://github.com/mgbilby/REFINErs"
 [profile.release]
 opt-level = "s"
 lto = true
+
+# Optimize the pure-Rust core data and GREL engine for throughput.
+[profile.release.package.refiners-core]
+opt-level = 3

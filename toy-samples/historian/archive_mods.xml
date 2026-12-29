@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<modsCollection xmlns="http://www.loc.gov/mods/v3">
+  <mods>
+    <titleInfo><title>Harbor Navigation Charter of 1648</title></titleInfo>
+    <name><namePart type="family">Westport</namePart><namePart type="given">Council</namePart></name>
+    <originInfo><dateIssued>1648</dateIssued></originInfo>
+    <relatedItem type="host">
+      <titleInfo><title>Maritime Chronicles</title></titleInfo>
+      <part>
+        <detail type="volume"><number>1</number></detail>
+        <detail type="issue"><number>2</number></detail>
+        <extent unit="page"><start>14</start><end>29</end></extent>
+      </part>
+    </relatedItem>
+    <identifier type="doi">https://doi.org/10.5555/demo.hist.001</identifier>
+  </mods>
+  <mods>
+    <titleInfo><title>Parish Registers of the Eighteenth Century</title></titleInfo>
+    <name><namePart type="family">Bell</namePart><namePart type="given">Clara</namePart></name>
+    <originInfo><dateIssued>1891</dateIssued></originInfo>
+    <identifier type="doi">https://doi.org/10.5555/demo.hist.002</identifier>
+  </mods>
+</modsCollection>

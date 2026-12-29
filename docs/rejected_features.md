@@ -64,6 +64,27 @@ under [Deferred (not rejected)](#deferred-not-rejected).
 - **Rationale:** REFINErs may emulate observable workflows, layout patterns, and standard
   terminology, but must remain clearly independent and properly attributed.
 
+### 10. Cloud object stores, cloud warehouses, and JVM/Python connector runtimes
+- **Status:** Partially updated (2026-12-29): **opt-in local and remote SQL database connectors**
+  (DuckDB, SQLite, PostgreSQL, MariaDB/MySQL via pure-Rust drivers or DuckDB's native/scanner
+  paths) are **approved** behind explicit opt-in Cargo feature flags and connection settings.
+  **Google OAuth / Google Sheets API** (§1), **JVM/Python runtimes** (§2, i.e., no JDBC JVM
+  bridge), and the cloud storage/warehouse ecosystems below remain **rejected**.
+
+| App / Project | Category |
+|---|---|
+| AWS S3 / R2 / MinIO | Object storage |
+| BigQuery | Cloud warehouse |
+| Snowflake | Cloud warehouse |
+| Databricks | Cloud lakehouse |
+| Azure Blob / GCS | Object storage |
+| JDBC (JVM runtime) | JVM database bridge *(replaced by opt-in pure-Rust/DuckDB DB connectors)* |
+| Apache Spark | JVM compute engine |
+| PyIceberg | Python Iceberg client |
+| Salesforce / SaaS APIs | Proprietary connectors |
+| AWS Glue | Cloud catalog service |
+| Iceberg REST Catalog / Unity Catalog (OSS) | External catalog services |
+
 ---
 
 ## Deferred (not rejected)
@@ -73,13 +94,14 @@ milestone or awaiting separate design/ruling/benchmarking:
 
 - Browser Import panel UI wiring for non-Turtle RDF syntaxes (N-Triples, RDF/XML, JSON-LD);
   CSV, TSV, JSON, NDJSON, XML, RDF/Turtle, fixed-width, SQL dump, MARC, spreadsheet
-  (`.xlsx`/`.xls`/`.xlsm`/`.xlsb`/`.ods`), and archive (`.zip`/`.tar.gz`) are wired.
+  (`.xlsx`/`.xls`/`.xlsm`/`.xlsb`/`.ods`), and archive (`.zip`/`.tar.gz`/`.tar.zst`/`.zst`) are wired.
 - Arbitrary DuckDB SQL write-back to the undoable grid (beyond existing 100K-capped structured
-  helpers).
+  helpers and R/W `Terminal` drawer `sql!`).
+- Opt-in local/remote SQL DB read/write connectors (DuckDB, SQLite, PostgreSQL, MariaDB/MySQL),
+  multi-table traversal, PK/FK integrity evaluation, cross-table transforms, and table-by-table
+  format conversion *(approved 2026-12-29; scheduled separately)*.
+- Legacy binary `.xls` (BIFF8) writer *(approved 2026-12-29; scheduled separately)* and
+  scatterplot PNG export.
 - Full extension/plugin host and Wikibase schema alignment/upload.
-- Legacy binary `.xls` (BIFF8) writer, scatterplot PNG export, PC-Axis/Wikitext importers,
-  and browser JDBC/database importers.
-- OpenRefine 3.10 archive codecs (`XZ`, `LZMA`, `7zip`, `ZStandard`, `.Z`).
-- Stacked multi-facet sidebar, inline cell-level reconciliation candidate choosers, and
-  additional core facet engines wired into the browser panel.
+- OpenRefine 3.10 archive codecs (`XZ`, `LZMA`, `7zip`, `.Z`).
 - Track A (`unkernel`) spike (scheduled after Track B benchmarking).

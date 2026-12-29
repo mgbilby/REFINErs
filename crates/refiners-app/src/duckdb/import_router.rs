@@ -119,6 +119,22 @@ pub enum ImportPath {
 /// semantics.
 pub const ENGINE_IMPORT_MIN_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Row-count threshold matching `state::IMPORT_ROW_BUDGET` (`500_000`).
+/// Once `DataBackend::DuckDb` keeps DuckDB-originated tables resident
+/// without round-tripping through Rust `Grid`, browser CSV/TSV/JSON/NDJSON
+/// imports at or above this row count (and all Parquet files regardless
+/// of size) should stay in DuckDB C++ WASM (`GROUP BY`, `ORDER BY ...
+/// LIMIT`, `COPY TO`).
+#[allow(dead_code)]
+pub const ENGINE_IMPORT_MIN_ROWS: usize = 500_000;
+
+/// Candidate byte threshold (2 MiB) for lowering browser routing once
+/// the zero-copy `DataBackend::DuckDb` path avoids Rust↔JS↔Worker
+/// full-grid serialization. Kept separate from [`ENGINE_IMPORT_MIN_BYTES`]
+/// until Track B benchmarks validate switching the default route.
+#[allow(dead_code)]
+pub const ENGINE_IMPORT_ZERO_COPY_MIN_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Routes an import given its metadata.
 ///
 /// Pure and host-testable; encodes the arbitration documented in
@@ -150,6 +166,25 @@ pub fn route_import(
     }
 }
 
+/// Returns `true` when an import should stay inside DuckDB C++ WASM
+/// without materializing a Rust `Grid` under the zero-copy
+/// `DataBackend::DuckDb` policy: browser-sourced engine-capable files
+/// whose size meets [`ENGINE_IMPORT_ZERO_COPY_MIN_BYTES`] or whose
+/// known row count meets [`ENGINE_IMPORT_MIN_ROWS`].
+#[allow(dead_code)]
+pub fn prefers_zero_copy_engine(
+    format: ImportFileFormat,
+    size_bytes: u64,
+    known_rows: Option<usize>,
+    source: ImportSourceKind,
+) -> bool {
+    if !matches!(source, ImportSourceKind::Browser) || !format.has_engine_path() {
+        return false;
+    }
+    size_bytes >= ENGINE_IMPORT_ZERO_COPY_MIN_BYTES
+        || known_rows.is_some_and(|rows| rows >= ENGINE_IMPORT_MIN_ROWS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,8 +208,9 @@ mod tests {
         }
     }
 
+    // browser formats without engine path route to rust
     #[test]
-    fn browser_formats_without_engine_path_route_to_rust() {
+    fn browser_fmts_wo_engine_path_route_rust() {
         for format in [
             ImportFileFormat::Xml,
             ImportFileFormat::FixedWidth,
@@ -192,8 +228,9 @@ mod tests {
         }
     }
 
+    // browser engine capable formats route by size
     #[test]
-    fn browser_engine_capable_formats_route_by_size() {
+    fn browser_engine_capable_fmts_route_size() {
         for format in [
             ImportFileFormat::Csv,
             ImportFileFormat::Tsv,

@@ -17,10 +17,11 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
 use crate::export_view::ExportPanel;
+use crate::replace_view::ReplacePanel;
 use crate::state;
 use crate::state::RESPONSIVE_STYLE;
 use crate::terminal_view::TerminalPanel;
-use crate::views::{FacetPanel, GridView};
+use crate::views::{ExtraFacetCard, FacetPanel, GridView};
 
 const HEADER_STYLE: &str = "";
 const MAIN_STYLE: &str = "display: flex; gap: 14px; padding: 12px 14px; align-items: flex-start;";
@@ -33,20 +34,89 @@ const BUTTON_STYLE: &str = "font-size: 0.9rem; padding: 3px 10px;";
 // with macOS materials — 7px radius, translucent fill + backdrop blur, hairline
 // border, system font stack. Theme vars flip colors for dark and system-dark;
 // hover/active rules live in state::THEME_STYLE.
-const APP_BUTTON_STYLE: &str = "appearance: none; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif; font-size: 0.9rem; line-height: 1.4; padding: 1px 6px; border: 1px solid var(--btn-border, rgba(0,0,0,0.14)); border-radius: var(--btn-radius, 7px); background: var(--btn-bg, rgba(255,255,255,0.75)); backdrop-filter: var(--btn-blur, blur(20px) saturate(180%)); color: var(--btn-fg, #1d1d1f); cursor: pointer; white-space: nowrap;";
+const APP_BUTTON_STYLE: &str = "appearance: none; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif; font-size: 0.9rem; line-height: 1.4; padding: 2px 8px; border: 1px solid var(--btn-border, rgba(29,29,31,0.52)); border-radius: var(--btn-radius, 7px); background: var(--btn-bg, rgba(255,255,255,0.88)); backdrop-filter: var(--btn-blur, blur(20px) saturate(180%)); color: var(--btn-fg, #1d1d1f); cursor: pointer; white-space: nowrap;";
 const STATUS_OK_STYLE: &str = "color: #067d06;";
 const STATUS_ERR_STYLE: &str = "color: #b00020;";
 const HINT_STYLE: &str = "font-size: 0.8rem; color: var(--muted);";
 const PROFILE_CELL_STYLE: &str =
-    "padding: 2px 8px; border-bottom: 1px solid var(--profile-cell-border, #eee); font-size: 0.78rem; white-space: nowrap;";
+    "padding: 3px 8px; border-bottom: 1px solid var(--border-hairline, var(--profile-cell-border, #e5e8ec)); font-size: 0.78rem; white-space: nowrap; font-variant-numeric: tabular-nums;";
 const PROFILE_HEAD_STYLE: &str =
-    "padding: 2px 8px; border-bottom: 2px solid #ddd; font-size: 0.78rem; text-align: left; color: #444;";
+    "padding: 4px 8px; border-bottom: 2px solid var(--table-head-border, #c5cdd6); background: var(--table-head-bg, #eef2f6); font-size: 0.78rem; text-align: left; color: var(--muted); font-weight: 600;";
 /// Global keyboard focus indicator (injected as a <style> element at
 /// the app root). #1a5fb4 on the white page background clears the WCAG
 /// AA 3:1 non-text contrast bar — host-tested in state.rs
 /// (`focus_indicator_color_meets_non_text_contrast`).
 const FOCUS_STYLE: &str =
     ":focus-visible { outline: 2px solid #1a5fb4; outline-offset: 1px; }";
+
+/// Moves focus to the DOM element with `id`, if present.
+fn focus_element_by_id(id: &str) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = el.focus();
+    }
+}
+
+/// ArrowLeft/ArrowRight/Home/End keyboard navigation for `role="tablist"` bars.
+fn handle_tablist_keydown(evt: KeyboardEvent) {
+    let key = evt.key();
+    let delta: Option<isize> = match key {
+        Key::ArrowRight => Some(1),
+        Key::ArrowLeft => Some(-1),
+        Key::Home => Some(isize::MIN),
+        Key::End => Some(isize::MAX),
+        _ => None,
+    };
+    let Some(delta) = delta else {
+        return;
+    };
+    if evt.is_composing() {
+        return;
+    }
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let Some(active) = doc.active_element() else {
+        return;
+    };
+    let Ok(Some(tablist)) = active.closest("[role=\"tablist\"]") else {
+        return;
+    };
+    let Ok(tabs) = tablist.query_selector_all("[role=\"tab\"]:not([disabled])") else {
+        return;
+    };
+    let len = tabs.length() as usize;
+    if len < 2 {
+        return;
+    }
+    let mut cur = None;
+    for i in 0..len {
+        if tabs.item(i as u32).is_some_and(|n| active.is_same_node(Some(&n))) {
+            cur = Some(i);
+            break;
+        }
+    }
+    let Some(cur) = cur else {
+        return;
+    };
+    let next = match delta {
+        isize::MIN => 0,
+        isize::MAX => len - 1,
+        1 => (cur + 1) % len,
+        _ => (cur + len - 1) % len,
+    };
+    if let Some(target) = tabs
+        .item(next as u32)
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        evt.prevent_default();
+        let _ = target.focus();
+        target.click();
+    }
+}
 
 /// One settings-document mutation awaiting the app's single writer.
 /// Storage-format updates also carry their completion status targets.
@@ -55,7 +125,7 @@ struct SettingsUpdate {
     status: Option<(Signal<String>, Signal<bool>, String)>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct SettingsSender {
     sender: Signal<futures::channel::mpsc::UnboundedSender<SettingsUpdate>>,
     revisions: Signal<BTreeMap<String, u64>>,
@@ -76,7 +146,7 @@ fn queue_settings_update(
     drop(revisions);
     sender
         .sender
-        .read()
+        .peek()
         .unbounded_send(SettingsUpdate { entries, status })
         .map_err(|e| format!("settings writer is unavailable: {e}"))
 }
@@ -126,21 +196,129 @@ pub(crate) fn column_options(column_names: &[String], selected: usize) -> Vec<El
         .collect()
 }
 
+/// Increments a monotonic revision signal without subscribing the caller.
+fn bump_rev(mut sig: Signal<u64>) {
+    let next = (*sig.peek()).wrapping_add(1);
+    sig.set(next);
+}
+
+/// Applies full-column transformed values as one undoable `Operation::MassEdit`
+/// and bumps `grid_data_rev` only when at least one cell changed.
+fn apply_col_values_undoable(
+    mut grid: Signal<Grid>,
+    mut history: Signal<History>,
+    grid_data_rev: Signal<u64>,
+    col: usize,
+    new_vals: Vec<refiners_core::CellValue>,
+) -> Result<usize, refiners_core::RefineError> {
+    let indexed: Vec<(usize, refiners_core::CellValue)> = new_vals.into_iter().enumerate().collect();
+    let applied = {
+        let mut g = grid.write();
+        let mut h = history.write();
+        h.exec_mass_edit(&mut g, col, indexed)?
+    };
+    if applied > 0 {
+        bump_rev(grid_data_rev);
+    }
+    Ok(applied)
+}
+
+/// Computes which `(data, schema, marks)` revision flags are affected by `ops`.
+fn revs_for_ops<'a>(ops: impl Iterator<Item = &'a refiners_core::Operation>) -> (bool, bool, bool) {
+    let (mut data, mut schema, mut marks) = (false, false, false);
+    for op in ops {
+        match op {
+            refiners_core::Operation::RenameColumn { .. }
+            | refiners_core::Operation::MassRenameColumn { .. } => schema = true,
+            refiners_core::Operation::FlagRows { .. }
+            | refiners_core::Operation::StarRows { .. } => marks = true,
+            _ => {
+                data = true;
+                schema = true;
+                marks = true;
+            }
+        }
+    }
+    (data, schema, marks)
+}
+
+/// Applies precomputed `(data, schema, marks)` revision bumps.
+fn apply_rev_bumps(
+    (data, schema, marks): (bool, bool, bool),
+    grid_data_rev: Signal<u64>,
+    grid_schema_rev: Signal<u64>,
+    grid_row_mark_rev: Signal<u64>,
+) {
+    if data {
+        bump_rev(grid_data_rev);
+    }
+    if schema {
+        bump_rev(grid_schema_rev);
+    }
+    if marks {
+        bump_rev(grid_row_mark_rev);
+    }
+}
+
+/// Bumps only the revision signals affected by the given history operations
+/// so undoing/redoing renames or row flags never triggers full-grid facet scans.
+fn bump_revs_for_ops<'a>(
+    ops: impl Iterator<Item = &'a refiners_core::Operation>,
+    grid_data_rev: Signal<u64>,
+    grid_schema_rev: Signal<u64>,
+    grid_row_mark_rev: Signal<u64>,
+) {
+    apply_rev_bumps(
+        revs_for_ops(ops),
+        grid_data_rev,
+        grid_schema_rev,
+        grid_row_mark_rev,
+    );
+}
+
+/// Updates status text and only flips `sts_err` when the error flag actually changes.
+fn set_sts(mut sts: Signal<String>, mut sts_err: Signal<bool>, msg: String, is_err: bool) {
+    sts.set(msg);
+    if *sts_err.peek() != is_err {
+        sts_err.set(is_err);
+    }
+}
+
+/// Switches presentation grouping mode without bumping data/schema/mark revisions.
+fn set_grid_mode(
+    mut grid: Signal<Grid>,
+    mut grid_mode: Signal<refiners_core::GridMode>,
+    next: refiners_core::GridMode,
+) {
+    if grid.peek().mode() != next {
+        grid.write().set_mode(next);
+    }
+    if *grid_mode.peek() != next {
+        grid_mode.set(next);
+    }
+}
+
 /// Bundle of the signals a grid load must reset, so the load paths
 /// (OPFS, file picker, file-input fallback, project panel, import)
 /// share one implementation instead of duplicating the selector-reset
 /// block. All fields are `Copy` signals, so the bundle is constructed
 /// once per render and moved into any number of handlers.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct LoadTargets {
     grid: Signal<Grid>,
+    grid_mode: Signal<refiners_core::GridMode>,
+    grid_data_rev: Signal<u64>,
+    grid_schema_rev: Signal<u64>,
+    grid_row_mark_rev: Signal<u64>,
     history: Signal<History>,
     history_io_open: Signal<bool>,
     history_io_text: Signal<String>,
     history_io_status: Signal<String>,
     history_io_status_is_error: Signal<bool>,
     facet_col: Signal<usize>,
+    text_facet_open: Signal<bool>,
     view_state: Signal<state::GridViewState>,
+    extra_facets: Signal<Vec<state::FacetConfig>>,
     facet_label_input: Signal<String>,
     facet_value_labels: Signal<BTreeMap<String, refiners_core::facet::FacetValueLabels>>,
     transform_col: Signal<usize>,
@@ -163,6 +341,7 @@ struct LoadTargets {
     sql_status: Signal<String>,
     last_persisted_json: Signal<String>,
     last_expression: Signal<Option<(String, String)>>,
+    home_open: Signal<bool>,
 }
 
 /// Applies a loaded/imported grid + history and resets every column/row
@@ -179,14 +358,23 @@ fn apply_loaded_grid(
     // `Signal` is `Copy` but its setters take `&mut self`; work on a
     // mutable local copy so they are callable through the shared ref.
     let mut t = *targets;
+    let next_mode = grid_value.mode();
     t.grid.set(grid_value);
+    if *t.grid_mode.peek() != next_mode {
+        t.grid_mode.set(next_mode);
+    }
+    bump_rev(t.grid_data_rev);
+    bump_rev(t.grid_schema_rev);
+    bump_rev(t.grid_row_mark_rev);
     t.history.set(history_value);
     t.history_io_open.set(false);
     t.history_io_text.set(String::new());
     t.history_io_status.set(String::new());
     t.history_io_status_is_error.set(false);
     t.facet_col.set(0);
+    t.text_facet_open.set(false);
     t.view_state.set(state::GridViewState::default());
+    t.extra_facets.set(Vec::new());
     // #1011: facet names belong to the previous grid's columns.
     t.facet_label_input.set(String::new());
     t.facet_value_labels.set(BTreeMap::new());
@@ -213,6 +401,8 @@ fn apply_loaded_grid(
     t.last_persisted_json.set(persisted_json);
     // The last-evaluated expression belongs to the previous grid.
     t.last_expression.set(None);
+    // Loading/importing any dataset exits the Home Screen into the workspace.
+    t.home_open.set(false);
 }
 
 /// Human-readable text for a JavaScript error value.
@@ -298,6 +488,310 @@ async fn scroll_row_into_view(row: usize) {
 #[cfg(not(target_arch = "wasm32"))]
 async fn scroll_row_into_view(_row: usize) {}
 
+/// Maps a [`state::MainTab`] to its compact URL-hash token.
+fn main_tab_hash(tab: state::MainTab) -> &'static str {
+    match tab {
+        state::MainTab::Data => "data",
+        state::MainTab::Transform => "transform",
+        state::MainTab::Search => "search",
+        state::MainTab::Reconcile => "reconcile",
+        state::MainTab::Protect => "protect",
+        state::MainTab::Import => "import",
+        state::MainTab::Export => "export",
+        state::MainTab::Sql => "sql",
+        state::MainTab::Ai => "ai",
+    }
+}
+
+/// Parses a URL-hash token back into a [`state::MainTab`].
+fn main_tab_from_hash(raw: &str) -> Option<state::MainTab> {
+    match raw {
+        "data" => Some(state::MainTab::Data),
+        "transform" => Some(state::MainTab::Transform),
+        "search" => Some(state::MainTab::Search),
+        "reconcile" => Some(state::MainTab::Reconcile),
+        "protect" => Some(state::MainTab::Protect),
+        "import" => Some(state::MainTab::Import),
+        "export" => Some(state::MainTab::Export),
+        "sql" => Some(state::MainTab::Sql),
+        "ai" => Some(state::MainTab::Ai),
+        _ => None,
+    }
+}
+
+/// Safely reads `window.location.hash` without requiring extra `web-sys` features.
+#[cfg(target_arch = "wasm32")]
+fn read_loc_hash() -> Option<String> {
+    let win = web_sys::window()?;
+    let loc = js_sys::Reflect::get(&win, &wasm_bindgen::JsValue::from_str("location")).ok()?;
+    js_sys::Reflect::get(&loc, &wasm_bindgen::JsValue::from_str("hash"))
+        .ok()?
+        .as_string()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_loc_hash() -> Option<String> {
+    None
+}
+
+/// Updates the URL hash fragment (via `history.replaceState` when available)
+/// and returns the resulting full URL string for clipboard copying.
+#[cfg(target_arch = "wasm32")]
+fn write_loc_hash(hash: &str) -> Result<String, String> {
+    let win = web_sys::window().ok_or_else(|| "window unavailable".to_string())?;
+    let loc = js_sys::Reflect::get(&win, &wasm_bindgen::JsValue::from_str("location"))
+        .map_err(|e| js_error_text(&e))?;
+    let hist_ok = js_sys::Reflect::get(&win, &wasm_bindgen::JsValue::from_str("history"))
+        .ok()
+        .and_then(|hist| {
+            let replace_fn =
+                js_sys::Reflect::get(&hist, &wasm_bindgen::JsValue::from_str("replaceState"))
+                    .ok()?
+                    .dyn_into::<js_sys::Function>()
+                    .ok()?;
+            let _ = replace_fn.call3(
+                &hist,
+                &wasm_bindgen::JsValue::NULL,
+                &wasm_bindgen::JsValue::from_str(""),
+                &wasm_bindgen::JsValue::from_str(hash),
+            );
+            Some(())
+        })
+        .is_some();
+    if !hist_ok {
+        js_sys::Reflect::set(
+            &loc,
+            &wasm_bindgen::JsValue::from_str("hash"),
+            &wasm_bindgen::JsValue::from_str(hash),
+        )
+        .map_err(|e| js_error_text(&e))?;
+    }
+    let href = js_sys::Reflect::get(&loc, &wasm_bindgen::JsValue::from_str("href"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_else(|| hash.to_string());
+    Ok(href)
+}
+
+/// Builds a [`refiners_core::url_hash::ViewPermalink`] from current UI signals.
+fn cur_view_perm(
+    grid: &Grid,
+    tab: state::MainTab,
+    facet_col: usize,
+    view_state: &state::GridViewState,
+    persona_state: &state::PersonaState,
+) -> refiners_core::url_hash::ViewPermalink {
+    let (sort_col, sort_desc) = match view_state.sort {
+        Some(key) => (
+            Some(key.column),
+            key.direction == refiners_core::SortDirection::Descending,
+        ),
+        None => (None, false),
+    };
+    refiners_core::url_hash::ViewPermalink {
+        project: None,
+        tab: Some(main_tab_hash(tab).to_string()),
+        facet_col: Some(facet_col),
+        sort_col,
+        sort_desc,
+        page: view_state.page,
+        persona: Some(persona_state.active.clone()),
+        mode: Some(state::mode_settings_value(grid.mode()).to_string()),
+    }
+}
+
+/// Restores safe view state fields from `window.location.hash` once on mount.
+/// Malformed or oversize hashes are silently ignored.
+fn apply_view_hash(
+    grid: Signal<Grid>,
+    grid_mode: Signal<refiners_core::GridMode>,
+    mut main_tab: Signal<state::MainTab>,
+    mut facet_col: Signal<usize>,
+    mut view_state: Signal<state::GridViewState>,
+    mut persona_state: Signal<state::PersonaState>,
+    mut home_open: Signal<bool>,
+) {
+    let Some(raw) = read_loc_hash() else {
+        return;
+    };
+    if raw.is_empty() || raw == "#" {
+        return;
+    }
+    let Ok(perm) = refiners_core::url_hash::decode_view_hash(&raw) else {
+        return;
+    };
+    let mut applied = false;
+    if let Some(tab) = perm.tab.as_deref().and_then(main_tab_from_hash) {
+        main_tab.set(tab);
+        applied = true;
+    }
+    let col_cnt = grid.peek().column_model().len();
+    if let Some(fc) = perm.facet_col {
+        if col_cnt > 0 {
+            facet_col.set(state::clamp_column_index(fc, col_cnt));
+            applied = true;
+        }
+    }
+    if let Some(sc) = perm.sort_col {
+        if sc < col_cnt {
+            let key = if perm.sort_desc {
+                refiners_core::SortKey::desc(sc)
+            } else {
+                refiners_core::SortKey::asc(sc)
+            };
+            view_state.write().sort = Some(key);
+            applied = true;
+        }
+    }
+    if perm.page > 0 {
+        view_state.write().page = perm.page;
+        applied = true;
+    }
+    if let Some(ref persona) = perm.persona {
+        let mut next = (*persona_state.peek()).clone();
+        if state::set_active_persona(&mut next, persona).is_ok() {
+            persona_state.set(next);
+            applied = true;
+        }
+    }
+    if let Some(ref mode_txt) = perm.mode {
+        match mode_txt.as_str() {
+            "rows" => {
+                set_grid_mode(grid, grid_mode, refiners_core::GridMode::Rows);
+                applied = true;
+            }
+            "records" => {
+                set_grid_mode(grid, grid_mode, refiners_core::GridMode::Records);
+                applied = true;
+            }
+            _ => {}
+        }
+    }
+    if applied {
+        home_open.set(false);
+    }
+}
+
+/// Bridges `TerminalPanel` (which calls `grid.set(...)` directly) with the
+/// app shell's monotonic revision signals so grid, facets, and previews refresh
+/// whenever the console mutates or reverts the grid.
+#[component]
+fn TerminalSync(
+    mut grid: Signal<Grid>,
+    mut grid_mode: Signal<refiners_core::GridMode>,
+    grid_data_rev: Signal<u64>,
+    grid_schema_rev: Signal<u64>,
+    grid_row_mark_rev: Signal<u64>,
+    duckdb_available: bool,
+) -> Element {
+    let mut term_grid = use_signal(|| grid.peek().clone());
+    let mut last_revs = use_signal(|| {
+        (
+            *grid_data_rev.peek(),
+            *grid_schema_rev.peek(),
+            *grid_row_mark_rev.peek(),
+        )
+    });
+    // Guards the mount run and app-originated syncs from echoing back.
+    let skip_to_app = use_hook(|| Rc::new(std::cell::Cell::new(true)));
+
+    let skip_from_app = skip_to_app.clone();
+    use_effect(move || {
+        let cur_revs = (grid_data_rev(), grid_schema_rev(), grid_row_mark_rev());
+        if cur_revs != *last_revs.peek() {
+            last_revs.set(cur_revs);
+            skip_from_app.set(true);
+            term_grid.set(grid.peek().clone());
+        }
+    });
+
+    let skip_to_app_eff = skip_to_app.clone();
+    use_effect(move || {
+        let _ = term_grid.read();
+        if skip_to_app_eff.replace(false) {
+            return;
+        }
+        let next = term_grid.peek().clone();
+        let next_mode = next.mode();
+        grid.set(next);
+        if *grid_mode.peek() != next_mode {
+            grid_mode.set(next_mode);
+        }
+        bump_rev(grid_data_rev);
+        bump_rev(grid_schema_rev);
+        bump_rev(grid_row_mark_rev);
+        last_revs.set((
+            *grid_data_rev.peek(),
+            *grid_schema_rev.peek(),
+            *grid_row_mark_rev.peek(),
+        ));
+    });
+
+    rsx! {
+        TerminalPanel {
+            grid: term_grid,
+            duckdb_available,
+        }
+    }
+}
+
+/// Concise O(1) summary of a history [`refiners_core::Operation`] for the
+/// History sidebar list. Avoids `Debug`-formatting entire `MassEdit` /
+/// `AddColumn` / `old_grid` payloads (100K+ rows) only to truncate them.
+fn format_operation_summary(op: &refiners_core::Operation) -> String {
+    use refiners_core::Operation;
+    match op {
+        Operation::SetCell { row, col, .. } => format!("SetCell (row {row}, col {col})"),
+        Operation::MassEdit { col, changes } => {
+            format!("MassEdit (col {col}, {} cells)", changes.len())
+        }
+        Operation::RenameColumn { index, old, new } => {
+            format!("RenameColumn (col {index}: {old} → {new})")
+        }
+        Operation::MassRenameColumn { changes } => {
+            format!("MassRenameColumn ({} cols)", changes.len())
+        }
+        Operation::AddColumn {
+            index,
+            name,
+            values,
+            ..
+        } => format!("AddColumn (col {index}: {name}, {} rows)", values.len()),
+        Operation::RemoveColumn {
+            index,
+            name,
+            values,
+            ..
+        } => format!("RemoveColumn (col {index}: {name}, {} rows)", values.len()),
+        Operation::RemoveColumns { cols, .. } => {
+            format!("RemoveColumns ({} cols)", cols.len())
+        }
+        Operation::MoveColumn { from, to, .. } => format!("MoveColumn ({from} → {to})"),
+        Operation::AppendRows { rows, .. } => format!("AppendRows ({} rows)", rows.len()),
+        Operation::SetRecon { row, col, .. } => format!("SetRecon (row {row}, col {col})"),
+        Operation::MassSetRecon { col, changes } => {
+            format!("MassSetRecon (col {col}, {} cells)", changes.len())
+        }
+        Operation::Batch { operations } => format!("Batch ({} ops)", operations.len()),
+        Operation::DataExtend(_) => "DataExtend".to_string(),
+        Operation::TransposeColumnsIntoRows { .. } => "TransposeColumnsIntoRows".to_string(),
+        Operation::TransposeRowsIntoColumns { .. } => "TransposeRowsIntoColumns".to_string(),
+        Operation::TransposeColumnsIntoRowsCombined { .. } => {
+            "TransposeColumnsIntoRowsCombined".to_string()
+        }
+        Operation::SplitMultiValuedCells { .. } => "SplitMultiValuedCells".to_string(),
+        Operation::BlankDown { column, old_cells } => {
+            format!("BlankDown (col {column}, {} rows)", old_cells.len())
+        }
+        Operation::FillDown { column, old_cells } => {
+            format!("FillDown (col {column}, {} rows)", old_cells.len())
+        }
+        Operation::FlagRows { changes } => format!("FlagRows ({} rows)", changes.len()),
+        Operation::StarRows { changes } => format!("StarRows ({} rows)", changes.len()),
+        Operation::JoinMultiValuedCells { .. } => "JoinMultiValuedCells".to_string(),
+    }
+}
+
 /// Clamps every column selector into the grid's current column count
 /// and clears derived panel results (clusters, recon facets) after an
 /// undo/redo: history operations can change the column count (add /
@@ -309,23 +803,149 @@ async fn scroll_row_into_view(_row: usize) {}
 fn clamp_after_history_change(grid: &Grid, targets: LoadTargets) {
     let mut t = targets;
     let cols = grid.column_model().len();
-    t.view_state.set(state::GridViewState::default());
-    t.facet_col
-        .set(state::clamp_column_index((t.facet_col)(), cols));
-    t.transform_col
-        .set(state::clamp_column_index((t.transform_col)(), cols));
-    t.col_op_col
-        .set(state::clamp_column_index((t.col_op_col)(), cols));
-    t.cluster_col
-        .set(state::clamp_column_index((t.cluster_col)(), cols));
-    t.judge_col
-        .set(state::clamp_column_index((t.judge_col)(), cols));
-    t.copy_source_col
-        .set(state::clamp_column_index((t.copy_source_col)(), cols));
-    t.clusters.set(Vec::new());
-    t.cluster_ran.set(false);
-    t.cluster_status.set(String::new());
-    t.recon_facets.set(None);
+    let default_vs = state::GridViewState::default();
+    if *t.view_state.peek() != default_vs {
+        t.view_state.set(default_vs);
+    }
+    if cols == 0 {
+        if !t.extra_facets.peek().is_empty() {
+            t.extra_facets.set(Vec::new());
+        }
+    } else {
+        let needs_card_clamp = t.extra_facets.peek().iter().any(|card| card.col >= cols);
+        if needs_card_clamp {
+            let mut cards = t.extra_facets.write();
+            for card in cards.iter_mut() {
+                card.col = state::clamp_column_index(card.col, cols);
+            }
+        }
+    }
+    let clamp_if_changed = |mut sig: Signal<usize>| {
+        let cur = *sig.peek();
+        let next = state::clamp_column_index(cur, cols);
+        if cur != next {
+            sig.set(next);
+        }
+    };
+    clamp_if_changed(t.facet_col);
+    clamp_if_changed(t.transform_col);
+    clamp_if_changed(t.col_op_col);
+    clamp_if_changed(t.cluster_col);
+    clamp_if_changed(t.judge_col);
+    clamp_if_changed(t.copy_source_col);
+    if !t.clusters.peek().is_empty() {
+        t.clusters.set(Vec::new());
+    }
+    if *t.cluster_ran.peek() {
+        t.cluster_ran.set(false);
+    }
+    if !t.cluster_status.peek().is_empty() {
+        t.cluster_status.set(String::new());
+    }
+    if t.recon_facets.peek().is_some() {
+        t.recon_facets.set(None);
+    }
+}
+
+/// Reverts or redoes `history` to `target` past entries without bumping
+/// `grid_rev` when already at `target`, and safely clamps selectors/facets
+/// after any change.
+fn apply_history_revert(
+    mut grid: Signal<Grid>,
+    mut history: Signal<History>,
+    load_targets: LoadTargets,
+    status: Signal<String>,
+    status_is_error: Signal<bool>,
+    target: usize,
+) {
+    let past_len = history.peek().past().len();
+    if target == past_len {
+        return;
+    }
+    let (changed, msg) = {
+        let mut g = grid.write();
+        let mut h = history.write();
+        let rev_flags = if target < past_len {
+            revs_for_ops(h.past()[target..].iter())
+        } else {
+            let n = target - past_len;
+            revs_for_ops(h.future().iter().rev().take(n))
+        };
+        let res = state::revert_history_to(&mut g, &mut h, target);
+        if res.0 {
+            apply_rev_bumps(
+                rev_flags,
+                load_targets.grid_data_rev,
+                load_targets.grid_schema_rev,
+                load_targets.grid_row_mark_rev,
+            );
+        }
+        res
+    };
+    if changed {
+        clamp_after_history_change(&grid.peek(), load_targets);
+    }
+    set_sts(status, status_is_error, msg, !changed);
+}
+
+fn perform_undo(
+    mut grid: Signal<Grid>,
+    mut history: Signal<History>,
+    load_targets: LoadTargets,
+) -> (String, bool) {
+    let rev_flags = history
+        .peek()
+        .past()
+        .last()
+        .map(|op| revs_for_ops(std::iter::once(op)));
+    let msg = state::undo(&mut grid.write(), &mut history.write());
+    let is_err = msg.starts_with("nothing");
+    if !is_err {
+        if let Some(flags) = rev_flags {
+            apply_rev_bumps(
+                flags,
+                load_targets.grid_data_rev,
+                load_targets.grid_schema_rev,
+                load_targets.grid_row_mark_rev,
+            );
+        } else {
+            bump_rev(load_targets.grid_data_rev);
+            bump_rev(load_targets.grid_schema_rev);
+            bump_rev(load_targets.grid_row_mark_rev);
+        }
+        clamp_after_history_change(&grid.peek(), load_targets);
+    }
+    (msg, is_err)
+}
+
+fn perform_redo(
+    mut grid: Signal<Grid>,
+    mut history: Signal<History>,
+    load_targets: LoadTargets,
+) -> (String, bool) {
+    let rev_flags = history
+        .peek()
+        .future()
+        .last()
+        .map(|op| revs_for_ops(std::iter::once(op)));
+    let msg = state::redo(&mut grid.write(), &mut history.write());
+    let is_err = msg.starts_with("nothing");
+    if !is_err {
+        if let Some(flags) = rev_flags {
+            apply_rev_bumps(
+                flags,
+                load_targets.grid_data_rev,
+                load_targets.grid_schema_rev,
+                load_targets.grid_row_mark_rev,
+            );
+        } else {
+            bump_rev(load_targets.grid_data_rev);
+            bump_rev(load_targets.grid_schema_rev);
+            bump_rev(load_targets.grid_row_mark_rev);
+        }
+        clamp_after_history_change(&grid.peek(), load_targets);
+    }
+    (msg, is_err)
 }
 
 /// Reloads the project list into the panel signals, composing
@@ -523,14 +1143,282 @@ async fn save_session_opfs(
     io_busy.set(false);
 }
 
+/// Isolated live transform preview panel so clicking Preview only re-renders
+/// this compact region instead of the full root `app()` tree.
+#[component]
+fn TransformPreviewBox(
+    rows: Signal<Vec<state::TransformPreviewRow>>,
+    status: Signal<String>,
+    is_error: Signal<bool>,
+) -> Element {
+    let status_text = status();
+    if status_text.is_empty() {
+        return rsx! {};
+    }
+    let status_style = if is_error() {
+        STATUS_ERR_STYLE
+    } else {
+        HINT_STYLE
+    };
+    let rows_guard = rows.read();
+    let has_rows = !rows_guard.is_empty();
+    let row_elements: Vec<Element> = rows_guard
+        .iter()
+        .map(|row| {
+            let text = format!("{} | {} → {}", row.row, row.before, row.after);
+            rsx! {
+                div { style: "white-space: pre-wrap; word-break: break-all; padding: 1px 0;", "{text}" }
+            }
+        })
+        .collect();
+    rsx! {
+        div { style: "border: 1px solid var(--border); border-radius: 4px; padding: 6px; margin: 6px 0; background: var(--surface-alt);",
+            p { role: "status", aria_live: "polite", style: "{status_style}", "{status_text}" }
+            if has_rows {
+                div { style: "font-family: ui-monospace, monospace; font-size: 0.8rem;",
+                    div { style: "color: var(--muted);", "row | before → after" }
+                    {row_elements.into_iter()}
+                }
+            }
+        }
+    }
+}
+
+/// Isolated History Extract / Apply modal so clicking Extract or editing
+/// the JSON buffer never re-renders the full root `app()` tree.
+#[component]
+fn HistoryIoModal(
+    open: Signal<bool>,
+    text: Signal<String>,
+    hist_sts: Signal<String>,
+    hist_sts_err: Signal<bool>,
+    grid: Signal<Grid>,
+    hist: Signal<History>,
+    grid_data_rev: Signal<u64>,
+    grid_schema_rev: Signal<u64>,
+    grid_row_mark_rev: Signal<u64>,
+    load_targets: LoadTargets,
+    hist_apply_banner: Signal<Option<(usize, usize)>>,
+    sts: Signal<String>,
+    sts_err: Signal<bool>,
+) -> Element {
+    if !open() {
+        return rsx! {};
+    }
+    let mut open = open;
+    let mut text = text;
+    let mut hist_sts = hist_sts;
+    let mut hist_sts_err = hist_sts_err;
+    let mut grid = grid;
+    let mut hist = hist;
+    let mut hist_apply_banner = hist_apply_banner;
+    let mut sts = sts;
+    let mut sts_err = sts_err;
+    let sts_style = if hist_sts_err() {
+        STATUS_ERR_STYLE
+    } else {
+        STATUS_OK_STYLE
+    };
+    rsx! {
+        div { style: "{PANEL_STYLE}",
+            h3 { title: "Apply executes only the past branch; review extracted JSON before sharing — it can contain old cell values", "History Extract / Apply" }
+            textarea {
+                aria_label: "History JSON operations",
+                style: "width: 100%; min-height: 180px; font-family: ui-monospace, monospace; box-sizing: border-box;",
+                value: "{text}",
+                oninput: move |evt| text.set(evt.value()),
+            }
+            div { style: "{BAR_STYLE}",
+                button {
+                    style: "{APP_BUTTON_STYLE}",
+                    onclick: move |_| {
+                        let json = text.peek().clone();
+                        let res = {
+                            let mut g = grid.write();
+                            let mut h = hist.write();
+                            let apply_res = state::apply_history_operations(&json, &mut g, &mut h);
+                            let new_past_len = h.past().len();
+                            if let Ok(cnt) = &apply_res {
+                                if *cnt > 0 {
+                                    bump_rev(grid_data_rev);
+                                    bump_rev(grid_schema_rev);
+                                    bump_rev(grid_row_mark_rev);
+                                    clamp_after_history_change(&g, load_targets);
+                                }
+                            }
+                            apply_res.map(|cnt| (cnt, new_past_len))
+                        };
+                        match res {
+                            Ok((cnt, new_past_len)) => {
+                                let msg = format!(
+                                    "applied {cnt} history operation(s); the JSON future branch was not applied"
+                                );
+                                if cnt > 0 {
+                                    hist_apply_banner.set(Some((cnt, new_past_len)));
+                                }
+                                hist_sts.set(msg.clone());
+                                hist_sts_err.set(false);
+                                sts.set(msg);
+                                sts_err.set(false);
+                            }
+                            Err(err) => {
+                                let msg = format!("history apply failed: {err}");
+                                hist_sts.set(msg.clone());
+                                hist_sts_err.set(true);
+                                sts.set(msg);
+                                sts_err.set(true);
+                            }
+                        }
+                    },
+                    "Apply operations"
+                }
+                button {
+                    style: "{APP_BUTTON_STYLE}",
+                    onclick: move |_| open.set(false),
+                    "Close"
+                }
+            }
+            p {
+                style: "{sts_style}",
+                role: if hist_sts_err() { "alert" } else { "status" },
+                aria_live: if hist_sts_err() { "assertive" } else { "polite" },
+                "{hist_sts}"
+            }
+        }
+    }
+}
+
+/// Isolated status message span so status/error updates never re-render `app()`.
+#[component]
+fn StatusLine(sts: Signal<String>, sts_err: Signal<bool>) -> Element {
+    let is_err = sts_err();
+    let style = if is_err {
+        STATUS_ERR_STYLE
+    } else {
+        STATUS_OK_STYLE
+    };
+    rsx! {
+        span {
+            style: "{style}",
+            role: if is_err { "alert" } else { "status" },
+            aria_live: if is_err { "assertive" } else { "polite" },
+            "{sts}"
+        }
+    }
+}
+
+/// Isolated Workspace-menu mode toggle button so toggling Rows ↔ Records
+/// never re-renders the full `app()` root.
+#[component]
+fn ModeToggleBtn(
+    grid: Signal<Grid>,
+    grid_mode: Signal<refiners_core::GridMode>,
+    mut view_state: Signal<state::GridViewState>,
+    mut transform_preview: Signal<String>,
+    mut transform_preview_rows: Signal<Vec<state::TransformPreviewRow>>,
+    mut transform_preview_status: Signal<String>,
+    sts: Signal<String>,
+    sts_err: Signal<bool>,
+    facet_col: Signal<usize>,
+    settings_sender: SettingsSender,
+) -> Element {
+    let mode_lbl = format!("Mode: {:?}", grid_mode());
+    rsx! {
+        button {
+            style: "{APP_BUTTON_STYLE}",
+            onclick: move |_| {
+                let next_mode = match grid.peek().mode() {
+                    refiners_core::GridMode::Rows => refiners_core::GridMode::Records,
+                    refiners_core::GridMode::Records => refiners_core::GridMode::Rows,
+                };
+                set_grid_mode(grid, grid_mode, next_mode);
+                if view_state.peek().page != 0 {
+                    view_state.write().page = 0;
+                }
+                if !transform_preview.peek().is_empty() {
+                    transform_preview.set(String::new());
+                }
+                if !transform_preview_rows.peek().is_empty() {
+                    transform_preview_rows.set(Vec::new());
+                }
+                if !transform_preview_status.peek().is_empty() {
+                    transform_preview_status.set(String::new());
+                }
+                set_sts(sts, sts_err, format!("mode switched to {next_mode:?}"), false);
+                let facet_column = *facet_col.peek();
+                persist_view_settings(settings_sender, facet_column, next_mode);
+            },
+            "{mode_lbl}"
+        }
+    }
+}
+
+/// Isolated "Show as: rows / records" control so toggling mode never re-renders `app()`.
+#[component]
+fn ShowAsBar(
+    grid: Signal<Grid>,
+    grid_mode: Signal<refiners_core::GridMode>,
+    mut view_state: Signal<state::GridViewState>,
+    mut transform_preview: Signal<String>,
+    mut transform_preview_rows: Signal<Vec<state::TransformPreviewRow>>,
+    mut transform_preview_status: Signal<String>,
+    sts: Signal<String>,
+    sts_err: Signal<bool>,
+    facet_col: Signal<usize>,
+    settings_sender: SettingsSender,
+) -> Element {
+    let cur_mode = grid_mode();
+    let is_rows = cur_mode == refiners_core::GridMode::Rows;
+    let is_recs = cur_mode == refiners_core::GridMode::Records;
+    let mut switch_to = move |target: refiners_core::GridMode, msg: &'static str| {
+        if grid.peek().mode() != target {
+            set_grid_mode(grid, grid_mode, target);
+            if view_state.peek().page != 0 {
+                view_state.write().page = 0;
+            }
+            if !transform_preview.peek().is_empty() {
+                transform_preview.set(String::new());
+            }
+            if !transform_preview_rows.peek().is_empty() {
+                transform_preview_rows.set(Vec::new());
+            }
+            if !transform_preview_status.peek().is_empty() {
+                transform_preview_status.set(String::new());
+            }
+            set_sts(sts, sts_err, msg.to_string(), false);
+            persist_view_settings(settings_sender, *facet_col.peek(), target);
+        }
+    };
+    rsx! {
+        span { style: "display: inline-flex; align-items: center; gap: 2px;",
+            button {
+                class: "refiners-link-btn",
+                "data-active": "{is_rows}",
+                aria_pressed: "{is_rows}",
+                onclick: move |_| switch_to(refiners_core::GridMode::Rows, "mode switched to Rows"),
+                "rows"
+            }
+            button {
+                class: "refiners-link-btn",
+                "data-active": "{is_recs}",
+                aria_pressed: "{is_recs}",
+                onclick: move |_| switch_to(refiners_core::GridMode::Records, "mode switched to Records"),
+                "records"
+            }
+        }
+    }
+}
+
 /// The root component: header (undo/redo, mode toggle, OPFS save/load),
 /// status line, and the main split — facet panel left, grid + transform +
 /// import right.
 pub fn app() -> Element {
     // ---- state (dioxus signals) ----
     let mut grid = use_signal(state::demo_grid);
+    let grid_mode = use_signal(|| grid.peek().mode());
     let mut history = use_signal(History::new);
     let mut facet_col = use_signal(|| 0usize);
+    let mut text_facet_open = use_signal(|| false);
     let mut presentation_mode = use_signal(state::PresentationMode::default);
     let mut theme_mode = use_signal(|| {
         web_sys::window()
@@ -541,7 +1429,52 @@ pub fn app() -> Element {
     });
     let mut sidebar_tab = use_signal(state::SidebarTab::default);
     let mut main_tab = use_signal(state::MainTab::default);
+    let mut home_open = use_signal(|| true);
+    let mut home_pillar = use_signal(state::HomePillar::default);
+    let mut term_open = use_signal(|| false);
+    let mut replace_open = use_signal(|| false);
+    let mut custom_personas = use_signal(Vec::<state::CustomPersona>::new);
+    let mut custom_persona_name = use_signal(String::new);
+    let mut custom_persona_toggles = use_signal(|| {
+        state::MODULES
+            .iter()
+            .map(|m| (m.id.to_string(), m.enabled_by_default))
+            .collect::<BTreeMap<String, bool>>()
+    });
+    let mut custom_persona_open = use_signal(|| false);
+    let mut custom_persona_msg = use_signal(String::new);
+    let mut persona_query = use_signal(String::new);
+    let mut persona_combo_open = use_signal(|| false);
+    let mut persona_combo_idx = use_signal(|| 0usize);
     let mut view_state = use_signal(state::GridViewState::default);
+    let mut secondary_sort_col = use_signal(|| 0usize);
+    let mut extra_facets = use_signal(Vec::<state::FacetConfig>::new);
+    let mut next_facet_id = use_signal(|| 1u64);
+    // Optional loopback refiners-srv session for paged editing of 1M-row projects.
+    // The session token lives strictly in memory and is never persisted.
+    let mut srv_url = use_signal(crate::srv_client::srv_default_url);
+    let mut srv_token = use_signal(String::new);
+    let mut srv_projects = use_signal(Vec::<crate::srv_client::SrvProjectInfo>::new);
+    let mut srv_session = use_signal(|| None::<crate::srv_client::SrvSession>);
+    let mut srv_msg = use_signal(String::new);
+    let mut srv_busy = use_signal(|| false);
+    let mut srv_fetch_rev = use_signal(|| 0u64);
+    let mut page_jump_input = use_signal(String::new);
+    // Fine-grained revision signals decouple cheap metadata writes (mode toggle,
+    // row star/flag, column rename) from full-grid reactive fan-out.
+    let grid_data_rev = use_signal(|| 1u64);
+    let grid_schema_rev = use_signal(|| 1u64);
+    let grid_row_mark_rev = use_signal(|| 1u64);
+    // Monotonic revision bumped only when cell data or column schema changes;
+    // keys the persistent DuckDB table cache so repeated queries skip re-uploading
+    // and mode toggles / star-flag flips never invalidate it.
+    let grid_rev = use_memo(move || {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_REV: AtomicU64 = AtomicU64::new(1);
+        let _ = grid_data_rev();
+        let _ = grid_schema_rev();
+        NEXT_REV.fetch_add(1, Ordering::Relaxed)
+    });
     // Custom facet names (#1011): (a) the panel label input text and
     // (b) the per-value label overlays, keyed by column name so labels
     // survive column reordering. Persisted via the OPFS sidecar
@@ -576,6 +1509,10 @@ pub fn app() -> Element {
     let mut marc_encoding = use_signal(|| refiners_core::MarcEncoding::Auto);
     let mut marc_join_separator = use_signal(|| "; ".to_string());
     let mut marc_skip_damaged = use_signal(|| false);
+    let mut import_rdf_format = use_signal(|| refiners_core::importer::RdfFormat::Turtle);
+    let mut import_orcid_file_format = use_signal(|| state::OrcidFileFormat::Auto);
+    let mut import_orcid_section = use_signal(|| "works".to_string());
+    let mut import_orcid_json_kind = use_signal(|| "record".to_string());
     let mut import_csv_header = use_signal(|| state::CsvHeaderMode::First);
     let mut import_csv_header_row = use_signal(|| 1usize);
     let mut import_csv_skip_rows = use_signal(|| 0usize);
@@ -618,6 +1555,10 @@ pub fn app() -> Element {
         xls_header_rows: import_xls_header_rows(),
         xls_trim_strings: import_xls_trim_strings(),
         xls_skip_empty_rows: import_xls_skip_empty_rows(),
+        rdf_format: import_rdf_format(),
+        orcid_file_format: import_orcid_file_format(),
+        orcid_section: import_orcid_section(),
+        orcid_json_kind: import_orcid_json_kind(),
     };
     // Fetch-URL column addition (#2257).
     let mut fetch_base_col = use_signal(|| 0usize);
@@ -671,6 +1612,7 @@ pub fn app() -> Element {
     let mut new_col_name = use_signal(String::new);
     let mut new_col_expr = use_signal(|| "value".to_string());
     let mut bulk_column_names = use_signal(String::new);
+    let mut remove_cols_selected = use_signal(std::collections::BTreeSet::<usize>::new);
     let mut protection_col = use_signal(|| 0usize);
     let mut protection_action = use_signal(|| state::ProtectionActionKind::Pseudonymize);
     let mut protection_first_parameter = use_signal(String::new);
@@ -710,6 +1652,17 @@ pub fn app() -> Element {
     // expressions — the panel reads the operation JSON from the
     // history and only the expression from this signal.)
     let mut show_code = use_signal(|| false);
+    let mut profiling_open = use_signal(|| false);
+    let mut uni_policy_col = use_signal(|| 0usize);
+    let mut uni_norm_form = use_signal(|| refiners_core::unicode_norm::NormForm::Nfc);
+    let mut uni_sub_family = use_signal(|| refiners_core::unicode_norm::CharSubFamily::Apostrophe);
+    let mut uni_sub_preset_idx = use_signal(|| 0usize);
+    let mut uni_quote_style = use_signal(|| refiners_core::unicode_norm::QuotePairStyle::CurlyEn);
+    let mut uni_policy_preset =
+        use_signal(|| refiners_core::unicode_norm::CharPolicyPreset::ClassicalGreek);
+    let mut uni_policy_status = use_signal(String::new);
+    // 0 = neutral/ok, 1 = warning (policy issues), 2 = error
+    let mut uni_policy_status_kind = use_signal(|| 0u8);
     let mut history_io_open = use_signal(|| false);
     let mut history_io_text = use_signal(String::new);
     let mut history_io_status = use_signal(String::new);
@@ -725,6 +1678,7 @@ pub fn app() -> Element {
     // choice). Cleared whenever the cluster list is replaced.
     let mut merge_canonical = use_signal(BTreeMap::<usize, String>::new);
     let mut cluster_selected = use_signal(std::collections::BTreeSet::<usize>::new);
+    let mut cluster_disp_limit = use_signal(|| state::CLUSTER_DISPLAY_LIMIT);
     // Reconciliation judgment panel.
     let mut judge_row = use_signal(|| 0usize);
     let mut judge_col = use_signal(|| 0usize);
@@ -876,7 +1830,7 @@ pub fn app() -> Element {
                     let mode = state::mode_from_settings(
                         settings.get(state::VIEW_MODE_KEY).map(String::as_str),
                     );
-                    grid.write().set_mode(mode);
+                    set_grid_mode(grid, grid_mode, mode);
                 }
                 let restored = state::persona_state_from_settings(&settings);
                 let current = (*persona_state.peek()).clone();
@@ -908,19 +1862,34 @@ pub fn app() -> Element {
                 }
             }
         }
+        apply_view_hash(
+            grid,
+            grid_mode,
+            main_tab,
+            facet_col,
+            view_state,
+            persona_state,
+            home_open,
+        );
         duckdb_available.set(crate::duckdb::is_available());
     });
 
     // Shared load-reset bundle for every grid-replacing handler below.
     let load_targets = LoadTargets {
         grid,
+        grid_mode,
+        grid_data_rev,
+        grid_schema_rev,
+        grid_row_mark_rev,
         history,
         history_io_open,
         history_io_text,
         history_io_status,
         history_io_status_is_error,
         facet_col,
+        text_facet_open,
         view_state,
+        extra_facets,
         facet_label_input,
         facet_value_labels,
         transform_col,
@@ -943,6 +1912,7 @@ pub fn app() -> Element {
         sql_status,
         last_persisted_json,
         last_expression,
+        home_open,
     };
 
     // Global listeners (online/offline indicator, keyboard shortcuts),
@@ -978,27 +1948,13 @@ pub fn app() -> Element {
             ) {
                 Some(state::Shortcut::Undo) => {
                     evt.prevent_default();
-                    let msg = state::undo(&mut grid.write(), &mut history.write());
-                    let is_err = msg.starts_with("nothing");
-                    if !is_err {
-                        clamp_after_history_change(
-                            &grid.read(),
-                            load_targets,
-                        );
-                    }
+                    let (msg, is_err) = perform_undo(grid, history, load_targets);
                     status.set(msg);
                     status_is_error.set(is_err);
                 }
                 Some(state::Shortcut::Redo) => {
                     evt.prevent_default();
-                    let msg = state::redo(&mut grid.write(), &mut history.write());
-                    let is_err = msg.starts_with("nothing");
-                    if !is_err {
-                        clamp_after_history_change(
-                            &grid.read(),
-                            load_targets,
-                        );
-                    }
+                    let (msg, is_err) = perform_redo(grid, history, load_targets);
                     status.set(msg);
                     status_is_error.set(is_err);
                 }
@@ -1007,12 +1963,37 @@ pub fn app() -> Element {
                     save_requested.set(true);
                 }
                 Some(state::Shortcut::Cancel) => {
-                    // Escape: cancel the inline project rename and close any
-                    // open <details> dropdown menus.
+                    // Escape: cancel the inline project rename, close Find &
+                    // Replace (returning focus to its trigger), close the
+                    // persona type-ahead popup, and close any open <details>
+                    // dropdown menus while returning focus to their <summary>.
                     rename_target.set(None);
+                    persona_combo_open.set(false);
+                    let had_replace = *replace_open.peek();
+                    replace_open.set(false);
+                    if had_replace {
+                        focus_element_by_id("header-replace-btn");
+                    }
                     if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                        let mut focus_summary: Option<web_sys::HtmlElement> = None;
+                        let active = doc.active_element();
                         while let Ok(Some(el)) = doc.query_selector("details[open]") {
+                            let contains_active = active
+                                .as_ref()
+                                .is_some_and(|a| el.contains(Some(a)));
+                            if focus_summary.is_none() || contains_active {
+                                if let Ok(Some(sum)) = el.query_selector(":scope > summary") {
+                                    if let Ok(html) = sum.dyn_into::<web_sys::HtmlElement>() {
+                                        focus_summary = Some(html);
+                                    }
+                                }
+                            }
                             let _ = el.remove_attribute("open");
+                        }
+                        if !had_replace {
+                            if let Some(sum) = focus_summary {
+                                let _ = sum.focus();
+                            }
                         }
                     }
                 }
@@ -1063,13 +2044,51 @@ pub fn app() -> Element {
         }
     });
 
-    // ---- render snapshots ----
-    let grid_snapshot: Grid = grid.read().clone();
-    // Column profiling: profiles recompute once per
-    // grid change — the memo subscribes only to the grid signal, so
-    // unrelated re-renders (typing in any input) reuse the cache.
-    let profiles_memo = use_memo(move || state::profile_panel_data(&grid.read()));
-    let column_names: Vec<String> = grid_snapshot.column_model().names().to_vec();
+    // ---- render snapshots (fine-grained rev reads, zero grid.read() subscription) ----
+    let _ = grid_schema_rev();
+    let _ = grid_data_rev();
+    let (column_names, col_count, snapshot_row_count, facet_column_name, project_loaded) = {
+        let g = grid.peek();
+        let names = g.column_model().names().to_vec();
+        let fc_name = g
+            .column_model()
+            .name(facet_col())
+            .unwrap_or("?")
+            .to_string();
+        (names, g.column_model().len(), g.len(), fc_name, !g.is_empty())
+    };
+    // Column profiling: only compute when the Transform tab is active, the
+    // profiling module is enabled, and the user has opened the profiling
+    // panel, so transforms/undo/add-column never scan all 800K+ cells
+    // behind the scenes.
+    let profiles_memo = use_memo(move || {
+        if !profiling_open() || main_tab() != state::MainTab::Transform {
+            return Ok(Vec::new());
+        }
+        let enabled = state::module_by_id("profiling")
+            .map(|m| state::module_visible(m, &persona_state.read()))
+            .unwrap_or(true);
+        if !enabled {
+            return Ok(Vec::new());
+        }
+        let _ = grid_data_rev();
+        let _ = grid_schema_rev();
+        state::profile_panel_data(&grid.peek())
+    });
+    let unicode_profiles_memo = use_memo(move || {
+        if !profiling_open() || main_tab() != state::MainTab::Transform {
+            return Vec::new();
+        }
+        let enabled = state::module_by_id("profiling")
+            .map(|m| state::module_visible(m, &persona_state.read()))
+            .unwrap_or(true);
+        if !enabled {
+            return Vec::new();
+        }
+        let _ = grid_data_rev();
+        let _ = grid_schema_rev();
+        refiners_core::unicode_norm::profile_all_cols_unicode(&grid.peek())
+    });
     let presentation_snapshot = presentation_mode();
     let (main_style, left_style) = match presentation_snapshot {
         state::PresentationMode::OpenRefine => (
@@ -1079,6 +2098,166 @@ pub fn app() -> Element {
         state::PresentationMode::Modular => (MAIN_STYLE, LEFT_STYLE),
     };
     let view_state_snapshot = view_state();
+    let current_grid_rev = grid_rev();
+    let has_view_filter = view_state_snapshot.has_any_filter();
+    let view_sort_keys = view_state_snapshot.sort_keys();
+    let has_view_sort = !view_sort_keys.is_empty();
+    let view_active = has_view_filter || has_view_sort;
+    let view_page_size = view_state_snapshot
+        .page_size
+        .clamp(1, state::MAX_GRID_PAGE_SIZE);
+    // Optional DuckDB sort pushdown cache, keyed by (grid_rev, sort_key, offset, limit).
+    let mut duckdb_sort_page =
+        use_signal(|| None::<(u64, refiners_core::SortKey, usize, usize, Vec<usize>)>);
+    use_effect(move || {
+        let rev = grid_rev();
+        let vs = view_state();
+        if !duckdb_available() || vs.has_any_filter() || !vs.extra_sorts.is_empty() {
+            return;
+        }
+        let Some(sort_key) = vs.sort else {
+            return;
+        };
+        let page_size = vs.page_size.clamp(1, state::MAX_GRID_PAGE_SIZE);
+        let offset = vs.page.saturating_mul(page_size);
+        let target = {
+            let g = grid.peek();
+            let row_count = g.len();
+            // For <= 100K rows, view_indices_memo already executes the fast
+            // synchronous Rust sort; skipping the async DuckDB pushdown avoids
+            // a redundant O(N) sortability scan, IPC round-trip, and second render.
+            if row_count <= 100_000 {
+                return;
+            }
+            let col_names = g.column_model().names().to_vec();
+            // Check the O(1) DuckDB table cache before the O(N) text-sortability scan.
+            let Some(table) = state::cached_duckdb_table(rev, row_count, &col_names) else {
+                return;
+            };
+            if !state::column_supports_duckdb_text_sort(&g, sort_key.column, sort_key.direction) {
+                None
+            } else {
+                g.column_model()
+                    .name(sort_key.column)
+                    .ok()
+                    .map(|name| (table, name.to_string()))
+            }
+        };
+        let Some((table, col_name)) = target else {
+            return;
+        };
+        let _ = spawn(async move {
+            let Ok(json) =
+                crate::duckdb::sort_page_json(table, &col_name, false, offset, page_size).await
+            else {
+                return;
+            };
+            let Ok(rows) = state::parse_duckdb_sort_page_rows(&json) else {
+                return;
+            };
+            let cur = view_state();
+            let cur_size = cur.page_size.clamp(1, state::MAX_GRID_PAGE_SIZE);
+            let cur_offset = cur.page.saturating_mul(cur_size);
+            if grid_rev() == rev
+                && !cur.has_any_filter()
+                && cur.extra_sorts.is_empty()
+                && cur.sort == Some(sort_key)
+                && cur_offset == offset
+                && cur_size == page_size
+            {
+                duckdb_sort_page.set(Some((rev, sort_key, offset, page_size, rows)));
+            }
+        });
+    });
+    // Cache filtered/sorted row indices across unrelated re-renders; fast-path
+    // unfiltered + unsorted views without allocating (0..len).collect().
+    let view_indices_memo = use_memo(move || {
+        let vs = view_state();
+        if !vs.has_any_filter() && !vs.has_any_sort() {
+            return Ok::<Vec<usize>, String>(Vec::new());
+        }
+        let _ = grid_data_rev();
+        let _ = grid_mode();
+        state::grid_view_row_indices(&grid.peek(), &vs)
+    });
+    let mut srv_last_fetch = use_signal(|| None::<(String, String, usize, usize, Option<String>, &'static str, u64)>);
+    use_effect(move || {
+        let sess_opt = srv_session
+            .read()
+            .as_ref()
+            .map(|s| (s.base_url.clone(), s.token.clone(), s.project.clone()));
+        let vs = view_state();
+        let rev = srv_fetch_rev();
+        let Some((base, tok, proj)) = sess_opt else {
+            if srv_last_fetch.peek().is_some() {
+                srv_last_fetch.set(None);
+            }
+            return;
+        };
+        let limit = vs.page_size.clamp(1, state::MAX_GRID_PAGE_SIZE);
+        let offset = vs.page.saturating_mul(limit);
+        let (sort_col, sort_dir) = match vs.sort {
+            Some(sk) => {
+                let col_name = srv_session
+                    .peek()
+                    .as_ref()
+                    .and_then(|s| s.columns.get(sk.column).cloned());
+                let dir = if matches!(sk.direction, refiners_core::SortDirection::Descending) {
+                    "desc"
+                } else {
+                    "asc"
+                };
+                (col_name, dir)
+            }
+            None => (None, "asc"),
+        };
+        let key = (base.clone(), proj.clone(), offset, limit, sort_col.clone(), sort_dir, rev);
+        if srv_last_fetch.peek().as_ref() == Some(&key) {
+            return;
+        }
+        srv_last_fetch.set(Some(key.clone()));
+        spawn(async move {
+            match crate::srv_client::srv_fetch_rows(
+                &base,
+                &tok,
+                &proj,
+                offset,
+                limit,
+                sort_col.as_deref(),
+                sort_dir,
+            )
+            .await
+            {
+                Ok(page) => {
+                    if srv_last_fetch.peek().as_ref() != Some(&key) {
+                        return;
+                    }
+                    let count = page.grid.len();
+                    let total = page.total_rows;
+                    if let Some(s) = srv_session.write().as_mut() {
+                        s.total_rows = total;
+                        s.columns = page.columns;
+                        s.row_indices = page.row_indices;
+                    }
+                    grid.set(page.grid);
+                    bump_rev(grid_data_rev);
+                    bump_rev(grid_schema_rev);
+                    status.set(format!(
+                        "server {proj}: rows {}–{} of {}",
+                        if count == 0 { 0 } else { offset + 1 },
+                        offset.saturating_add(count),
+                        state::format_count(total)
+                    ));
+                    status_is_error.set(false);
+                }
+                Err(err) => {
+                    status.set(format!("server page fetch failed: {err}"));
+                    status_is_error.set(true);
+                }
+            }
+        });
+    });
+    let srv_total_opt = srv_session.read().as_ref().map(|s| s.total_rows);
     let (
         view_row_indices,
         view_page_number,
@@ -1086,87 +2265,160 @@ pub fn app() -> Element {
         total_row_count,
         view_error,
         export_view_row_indices,
-    ) = match state::grid_view_page_and_row_indices(&grid_snapshot, &view_state_snapshot) {
-        Ok((page, all_rows)) => {
-            let page_number = page.page;
-            let page_count = page.page_count;
-            let total_rows = page.total_rows;
-            (
-                page.rows,
-                page_number,
-                page_count,
-                total_rows,
-                None,
-                all_rows,
-            )
-        }
-        Err(error) => {
-            let total = grid_snapshot.len();
-            let all_rows: Vec<usize> = (0..total).collect();
-            let rows = all_rows
-                .iter()
-                .take(state::DEFAULT_GRID_PAGE_SIZE)
-                .copied()
-                .collect();
-            (
-                rows,
-                0,
-                if total == 0 { 0 } else { 1 },
-                total,
-                Some(error),
-                all_rows,
-            )
+    ) = if let Some(total) = srv_total_opt {
+        let page_count = if total == 0 {
+            0
+        } else {
+            (total - 1) / view_page_size + 1
+        };
+        let page = if page_count == 0 {
+            0
+        } else {
+            view_state_snapshot.page.min(page_count - 1)
+        };
+        ((0..snapshot_row_count).collect(), page, page_count, total, None, Vec::new())
+    } else if !view_active {
+        let total = snapshot_row_count;
+        let page_count = if total == 0 {
+            0
+        } else {
+            (total - 1) / view_page_size + 1
+        };
+        let page = if page_count == 0 {
+            0
+        } else {
+            view_state_snapshot.page.min(page_count - 1)
+        };
+        let start = page.saturating_mul(view_page_size);
+        let end = start.saturating_add(view_page_size).min(total);
+        ((start..end).collect(), page, page_count, total, None, Vec::new())
+    } else {
+        let memo_guard = view_indices_memo.read();
+        match memo_guard.as_ref() {
+            Ok(all) => {
+                let total = all.len();
+                let page_count = if total == 0 {
+                    0
+                } else {
+                    (total - 1) / view_page_size + 1
+                };
+                let page = if page_count == 0 {
+                    0
+                } else {
+                    view_state_snapshot.page.min(page_count - 1)
+                };
+                let start = page.saturating_mul(view_page_size);
+                let pushed_rows = if snapshot_row_count > 100_000
+                    && !has_view_filter
+                    && view_state_snapshot.extra_sorts.is_empty()
+                {
+                    view_state_snapshot.sort.and_then(|sort_key| {
+                        duckdb_sort_page
+                            .read()
+                            .as_ref()
+                            .filter(|(r, sk, off, lim, rows)| {
+                                *r == current_grid_rev
+                                    && *sk == sort_key
+                                    && *off == start
+                                    && *lim == view_page_size
+                                    && rows.len() <= total
+                            })
+                            .map(|(_, _, _, _, rows)| rows.clone())
+                    })
+                } else {
+                    None
+                };
+                let rows = pushed_rows.unwrap_or_else(|| {
+                    all.iter()
+                        .skip(start)
+                        .take(view_page_size)
+                        .copied()
+                        .collect()
+                });
+                let export_rows = if main_tab() == state::MainTab::Export {
+                    all.clone()
+                } else {
+                    Vec::new()
+                };
+                (rows, page, page_count, total, None, export_rows)
+            }
+            Err(error) => {
+                let total = snapshot_row_count;
+                let end = state::DEFAULT_GRID_PAGE_SIZE.min(total);
+                (
+                    (0..end).collect(),
+                    0,
+                    if total == 0 { 0 } else { 1 },
+                    total,
+                    Some(error.clone()),
+                    Vec::new(),
+                )
+            }
         }
     };
-    let has_view_filter = view_state_snapshot.filter.is_some();
-    let has_view_sort = view_state_snapshot.sort.is_some();
     let view_valid = view_error.is_none();
     let visible_row_count = view_row_indices.len();
-    let view_page_size = view_state_snapshot
-        .page_size
-        .clamp(1, state::MAX_GRID_PAGE_SIZE);
     // Persist a clamped page after render so a later row-count increase
     // cannot make a stale stored page valid again and jump the view.
     // Avoid recomputing the sort, and do not overwrite a newer view/grid.
-    let snapshot_row_count = grid_snapshot.len();
     use_effect(move || {
         if view_state_snapshot.page == view_page_number {
             return;
         }
         let current = view_state();
-        if current != view_state_snapshot || grid.read().len() != snapshot_row_count {
+        if current != view_state_snapshot || grid.peek().len() != snapshot_row_count {
             return;
         }
         let mut corrected = current;
         corrected.page = view_page_number;
         view_state.set(corrected);
     });
-    let mode = grid_snapshot.mode();
-    let mode_label = format!("Mode: {mode:?}");
-    let can_undo = history.read().can_undo();
-    let can_redo = history.read().can_redo();
-    let undo_disabled = !can_undo;
-    let redo_disabled = !can_redo;
-    let history_past_count = history.read().past().len();
-    let history_future_count = history.read().future().len();
+    let (can_undo, can_redo, history_past_count, history_future_count) = {
+        let h = history.read();
+        (h.can_undo(), h.can_redo(), h.past().len(), h.future().len())
+    };
+    let undo_disabled = !can_undo && srv_total_opt.is_none();
+    let redo_disabled = !can_redo && srv_total_opt.is_none();
     let history_total_count = history_past_count + history_future_count;
-    let history_past_labels: Vec<String> = history
-        .read()
-        .past()
-        .iter()
-        .enumerate()
-        .map(|(i, op)| format!("{}. {:?}", i + 1, op))
-        .map(|s| if s.len() > 72 { format!("{}…", s.chars().take(72).collect::<String>()) } else { s })
-        .collect();
-    let live_grel_syntax: Result<(), String> = {
+    let (history_past_labels, history_future_labels): (Vec<String>, Vec<String>) =
+        if sidebar_tab() == state::SidebarTab::History {
+            let h = history.read();
+            let past = h
+                .past()
+                .iter()
+                .enumerate()
+                .map(|(i, op)| format!("{}. {}", i + 1, format_operation_summary(op)))
+                .collect();
+            let future = h
+                .future()
+                .iter()
+                .rev()
+                .enumerate()
+                .map(|(i, op)| {
+                    format!(
+                        "{}. {}",
+                        history_past_count + i + 1,
+                        format_operation_summary(op)
+                    )
+                })
+                .collect();
+            (past, future)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+    // Live syntax validation: memoized on (main_tab, expr) so Undo, Redo,
+    // Apply, Preview, and status updates never re-parse the Rhai AST.
+    let live_grel_syntax = use_memo(move || {
+        if main_tab() != state::MainTab::Transform {
+            return Ok::<(), String>(());
+        }
         let e = expr();
         if e.trim().is_empty() {
             Ok(())
         } else {
-            state::preview_transform(&grid_snapshot, transform_col(), &e, refiners_core::OnError::FailFast, 1)
-                .map(|_| ())
+            refiners_core::grel::validate_syntax(&e).map_err(|e| e.to_string())
         }
-    };
+    });
     let project_title_label = {
         let name = import_file_name();
         if !name.trim().is_empty() {
@@ -1187,15 +2439,25 @@ pub fn app() -> Element {
     };
     // "Show the code" transparency panel: the most recent operations'
     // JSON (the archive history.json per-entry shape) and the last
-    // GREL expression evaluated this session, snapshotted once per
-    // render. Operations do not store expressions, so the expression
-    // comes from its own signal rather than the history.
-    let code_op_json: Vec<String> = {
+    // GREL expression evaluated this session, computed lazily only when
+    // the panel is open and enabled so closed renders never serialize
+    // 100K-row MassEdit/AddColumn operations to pretty JSON.
+    let show_code_active = show_code()
+        && state::module_by_id("show-code")
+            .map(|m| state::module_visible(m, &persona_state.read()))
+            .unwrap_or(true);
+    let code_op_json: Vec<String> = if show_code_active {
         let h = history.read();
         state::recent_operation_json(&h, 3)
+    } else {
+        Vec::new()
     };
     let has_code_ops = !code_op_json.is_empty();
-    let last_expr_snapshot: Option<(String, String)> = last_expression();
+    let last_expr_snapshot: Option<(String, String)> = if show_code_active {
+        last_expression()
+    } else {
+        None
+    };
     let has_last_expr = last_expr_snapshot.is_some();
     let code_toggle_label = if show_code() {
         "⟨/⟩ Hide code"
@@ -1212,7 +2474,7 @@ pub fn app() -> Element {
                 div { style: "margin: 4px 0;",
                     p { style: "margin: 2px 0;", strong { "{label}" } }
                     pre {
-                        style: "background: #f6f6f6; border: 1px solid #ddd; padding: 6px; overflow-x: auto; font-size: 0.8rem; white-space: pre-wrap; word-break: break-all;",
+                        style: "background: var(--surface-alt); border: 1px solid var(--border); padding: 6px; overflow-x: auto; font-size: 0.8rem; white-space: pre-wrap; word-break: break-all;",
                         "{code}"
                     }
                     button {
@@ -1249,7 +2511,7 @@ pub fn app() -> Element {
             rsx! {
                 div { key: "{i}", style: "margin: 4px 0;",
                     pre {
-                        style: "background: #f6f6f6; border: 1px solid #ddd; padding: 6px; overflow-x: auto; font-size: 0.8rem; max-height: 240px; overflow-y: auto; white-space: pre-wrap; word-break: break-all;",
+                        style: "background: var(--surface-alt); border: 1px solid var(--border); padding: 6px; overflow-x: auto; font-size: 0.8rem; max-height: 240px; overflow-y: auto; white-space: pre-wrap; word-break: break-all;",
                         "{json}"
                     }
                     button {
@@ -1366,191 +2628,397 @@ pub fn app() -> Element {
             }
         })
         .collect();
+    let import_rdf_format_options: Vec<Element> = state::RDF_FORMATS
+        .into_iter()
+        .map(|fmt| {
+            let lbl = state::rdf_format_label(fmt);
+            let sel = fmt == import_rdf_format();
+            rsx! {
+                option { key: "{lbl}", value: "{lbl}", selected: sel, "{lbl}" }
+            }
+        })
+        .collect();
+    let import_orcid_file_format_options: Vec<Element> = state::OrcidFileFormat::ALL
+        .into_iter()
+        .map(|fmt| {
+            let lbl = fmt.label();
+            let sel = fmt == import_orcid_file_format();
+            rsx! {
+                option { key: "{lbl}", value: "{lbl}", selected: sel, "{lbl}" }
+            }
+        })
+        .collect();
+    let import_orcid_section_options: Vec<Element> = state::ORCID_SECTIONS
+        .into_iter()
+        .map(|(key, lbl)| {
+            let sel = import_orcid_section() == key;
+            rsx! {
+                option { key: "{key}", value: "{key}", selected: sel, "{lbl}" }
+            }
+        })
+        .collect();
+    let import_orcid_json_kind_options: Vec<Element> = state::ORCID_JSON_KINDS
+        .into_iter()
+        .map(|kind| {
+            let sel = import_orcid_json_kind() == kind;
+            rsx! {
+                option { key: "{kind}", value: "{kind}", selected: sel, "{kind}" }
+            }
+        })
+        .collect();
     let projects_status_style = if projects_status_is_error() {
-        STATUS_ERR_STYLE
-    } else {
-        STATUS_OK_STYLE
-    };
-    let status_style = if status_is_error() {
         STATUS_ERR_STYLE
     } else {
         STATUS_OK_STYLE
     };
 
     // Column <option> lists for the two selectors.
-    // Name of the currently-selected facet column: the value-label
-    // overlays are keyed by it (#1011).
-    let facet_column_name = grid_snapshot
-        .column_model()
-        .name(facet_col())
-        .unwrap_or("?")
-        .to_string();
     // The value-label callback below moves its capture into an FnMut
     // closure; the export panel further down still borrows the
     // original, so the callback gets its own clone.
+    let active_main_tab = main_tab();
+    let active_sidebar_tab = sidebar_tab();
+    let is_transform_tab = active_main_tab == state::MainTab::Transform;
     let facet_column_name_cb = facet_column_name.clone();
-    let facet_options: Vec<Element> = column_names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let selected = facet_col() == i;
-            rsx! {
-                option { key: "{i}", value: "{i}", selected: selected, "{name}" }
-            }
-        })
-        .collect();
-    let transform_options: Vec<Element> = column_names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let selected = transform_col() == i;
-            rsx! {
-                option { key: "{i}", value: "{i}", selected: selected, "{name}" }
-            }
-        })
-        .collect();
+    let facet_options: Vec<Element> = if active_sidebar_tab == state::SidebarTab::Facets {
+        column_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let selected = facet_col() == i;
+                rsx! {
+                    option { key: "{i}", value: "{i}", selected: selected, "{name}" }
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let transform_options: Vec<Element> = if is_transform_tab {
+        column_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let selected = transform_col() == i;
+                rsx! {
+                    option { key: "{i}", value: "{i}", selected: selected, "{name}" }
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // On-error policy selector options (default: fail fast).
-    let on_error_options: Vec<Element> = state::ON_ERROR_CHOICES
-        .iter()
-        .map(|policy| {
-            let selected = on_error() == *policy;
-            let label = state::on_error_label(*policy);
-            rsx! {
-                option { key: "{label}", value: "{label}", selected: selected, "{label}" }
-            }
-        })
-        .collect();
+    let on_error_options: Vec<Element> = if is_transform_tab {
+        state::ON_ERROR_CHOICES
+            .iter()
+            .map(|policy| {
+                let selected = on_error() == *policy;
+                let label = state::on_error_label(*policy);
+                rsx! {
+                    option { key: "{label}", value: "{label}", selected: selected, "{label}" }
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // One-click common-transform buttons; each handler moves its own
     // copy of the (Copy) transform kind.
-    let common_transform_buttons: Vec<Element> = state::CommonTransform::ALL
-        .into_iter()
-        .map(|transform| {
-            let label = transform.label();
-            rsx! {
-                button {
-                    key: "{label}",
-                    style: "{APP_BUTTON_STYLE}",
-                    onclick: move |_| {
-                        let col = transform_col();
-                        let mut g = grid.write();
-                        let mut h = history.write();
-                        let result = state::grid_view_row_indices(&g, &view_state())
-                            .and_then(|rows| {
-                                state::apply_common_transform_to_rows(
-                                    &mut g,
-                                    &mut h,
-                                    col,
-                                    transform,
-                                    &rows,
-                                )
-                            });
-                        match result {
-                            Ok(n) => {
-                                // Remember the GREL equivalent for the
-                                // "show the code" panel.
-                                let col_name = g
-                                    .column_model()
-                                    .names()
-                                    .get(col)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                last_expression.set(Some((
-                                    format!(
-                                        "common transform '{label}' on column '{col_name}' (GREL equivalent)"
-                                    ),
-                                    transform.grel_equivalent().to_string(),
-                                )));
-                                status.set(format!(
-                                    "applied '{label}' to {n} cell(s) in column {col}"
-                                ));
-                                status_is_error.set(false);
+    let common_transform_buttons: Vec<Element> = if is_transform_tab {
+        state::CommonTransform::ALL
+            .into_iter()
+            .map(|transform| {
+                let label = transform.label();
+                rsx! {
+                    button {
+                        key: "{label}",
+                        style: "{APP_BUTTON_STYLE}",
+                        onclick: move |_| {
+                            let col = *transform_col.peek();
+                            let mut g = grid.write();
+                            let mut h = history.write();
+                            let result = state::grid_view_row_indices(&g, &view_state.peek())
+                                .and_then(|rows| {
+                                    state::apply_common_transform_to_rows(
+                                        &mut g,
+                                        &mut h,
+                                        col,
+                                        transform,
+                                        &rows,
+                                    )
+                                });
+                            match result {
+                                Ok(n) => {
+                                    if n > 0 {
+                                        bump_rev(grid_data_rev);
+                                    }
+                                    // Remember the GREL equivalent for the
+                                    // "show the code" panel.
+                                    let col_name = g
+                                        .column_model()
+                                        .names()
+                                        .get(col)
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    last_expression.set(Some((
+                                        format!(
+                                            "common transform '{label}' on column '{col_name}' (GREL equivalent)"
+                                        ),
+                                        transform.grel_equivalent().to_string(),
+                                    )));
+                                    set_sts(
+                                        status,
+                                        status_is_error,
+                                        format!("applied '{label}' to {n} cell(s) in column {col}"),
+                                        false,
+                                    );
+                                }
+                                Err(e) => {
+                                    set_sts(
+                                        status,
+                                        status_is_error,
+                                        format!("transform failed: {e}"),
+                                        true,
+                                    );
+                                }
                             }
-                            Err(e) => {
-                                status.set(format!("transform failed: {e}"));
-                                status_is_error.set(true);
-                            }
-                        }
-                    },
-                    "{label}"
+                        },
+                        "{label}"
+                    }
                 }
-            }
-        })
-        .collect();
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // ---- live transform preview render state (parity §1.4) ----
-    // Snapshot the preview signals and pre-compute the row elements
-    // and styles so the rsx `if` blocks neither borrow-then-move the
-    // rows nor read signals inline.
-    let preview_rows_snapshot = transform_preview_rows();
-    let has_preview_rows = !preview_rows_snapshot.is_empty();
-    let preview_status_text = transform_preview_status();
-    let has_preview_status = !preview_status_text.is_empty();
-    let preview_status_style = if transform_preview_status_is_error() {
-        STATUS_ERR_STYLE
-    } else {
-        HINT_STYLE
-    };
-    let preview_row_elements: Vec<Element> = preview_rows_snapshot
-        .iter()
-        .map(|row| {
-            let text = format!("{} | {} → {}", row.row, row.before, row.after);
-            rsx! {
-                div { style: "white-space: pre-wrap; word-break: break-all; padding: 1px 0;", "{text}" }
-            }
-        })
-        .collect();
+    // Isolated in `TransformPreviewBox` so clicking Preview never re-renders
+    // the full root `app()` component tree.
 
     // ---- profiling panel render state ----
-    // Snapshot the memo so the rsx captures owned locals; the table
-    // rows are pre-built so the rsx `if` does not borrow-then-move.
-    let profiles_snapshot = profiles_memo.read().clone();
-    let profiles_error = profiles_snapshot.as_ref().err().cloned().unwrap_or_default();
-    let profiles = profiles_snapshot.unwrap_or_default();
-    let has_profiles = !profiles.is_empty();
-    let profiles_summary = state::profile_summary(&profiles);
-    let profile_row_elements: Vec<Element> = profiles
-        .iter()
-        .map(|p| {
-            let name = p.name.clone();
-            let inferred = p.inferred_type;
-            let null_pct = state::format_profile_percent(p.null_percent());
-            let blank_pct = state::format_profile_percent(p.blank_percent());
-            let error_pct = state::format_profile_percent(p.error_percent());
-            let distinct = p.distinct_count;
-            let top = state::format_profile_top_values(&p.top_values);
-            let numeric = p
-                .numeric_stats
-                .as_ref()
-                .map(state::format_profile_numeric)
-                .unwrap_or_default();
-            let row_style = if p.has_issues() {
-                "background: #fdf3f3;"
-            } else {
-                ""
-            };
-            rsx! {
-                tr { style: row_style,
-                    td { style: "{PROFILE_CELL_STYLE}", "{name}" }
-                    td { style: "{PROFILE_CELL_STYLE}", "{inferred}" }
-                    td { style: "{PROFILE_CELL_STYLE}", "{null_pct}" }
-                    td { style: "{PROFILE_CELL_STYLE}", "{blank_pct}" }
-                    td { style: "{PROFILE_CELL_STYLE}", "{error_pct}" }
-                    td { style: "{PROFILE_CELL_STYLE}", "{distinct}" }
-                    td { style: "{PROFILE_CELL_STYLE}", "{top}" }
-                    td { style: "{PROFILE_CELL_STYLE}", "{numeric}" }
-                }
-            }
-        })
-        .collect();
+    // Snapshot the memo only when the profiling panel is expanded on the
+    // Transform tab so collapsed renders allocate nothing.
+    let profiling_open_snapshot = profiling_open();
+    let profiling_toggle_label = if profiling_open_snapshot {
+        "Hide profiling"
+    } else {
+        "Show profiling"
+    };
+    let (profiles_error, has_profiles, profiles_summary, profile_row_elements) =
+        if profiling_open_snapshot && main_tab() == state::MainTab::Transform {
+            let profiles_snapshot = profiles_memo.read().clone();
+            let unicode_snapshot = unicode_profiles_memo.read().clone();
+            let err = profiles_snapshot.as_ref().err().cloned().unwrap_or_default();
+            let profiles = profiles_snapshot.unwrap_or_default();
+            let has = !profiles.is_empty();
+            let summary = state::profile_summary(&profiles);
+            let rows: Vec<Element> = profiles
+                .iter()
+                .map(|p| {
+                    let name = p.name.clone();
+                    let inferred = p.inferred_type;
+                    let uni = unicode_snapshot.get(p.index);
+                    let uni_badge = uni.map(|u| u.badge()).unwrap_or_else(|| "—".to_string());
+                    let uni_detail = uni.map(|u| u.detail()).unwrap_or_default();
+                    let uni_mixed = uni.is_some_and(|u| u.has_mixed());
+                    let null_pct = state::format_profile_percent(p.null_percent());
+                    let blank_pct = state::format_profile_percent(p.blank_percent());
+                    let error_pct = state::format_profile_percent(p.error_percent());
+                    let distinct = p.distinct_count;
+                    let top = state::format_profile_top_values(&p.top_values);
+                    let numeric = p
+                        .numeric_stats
+                        .as_ref()
+                        .map(state::format_profile_numeric)
+                        .unwrap_or_default();
+                    let has_issues = p.has_issues() || uni_mixed;
+                    let row_style = if has_issues {
+                        "background: var(--cell-error-bg);"
+                    } else {
+                        ""
+                    };
+                    rsx! {
+                        tr { style: row_style,
+                            td { style: "{PROFILE_CELL_STYLE}",
+                                if has_issues {
+                                    span {
+                                        role: "img",
+                                        aria_label: "Has data quality issues",
+                                        title: "Column has nulls, blanks, errors, or mixed Unicode forms",
+                                        style: "color: var(--cell-error-fg); font-weight: 700; margin-right: 4px;",
+                                        "⚠"
+                                    }
+                                }
+                                "{name}"
+                            }
+                            td { style: "{PROFILE_CELL_STYLE}", "{inferred}" }
+                            td { style: "{PROFILE_CELL_STYLE}", title: "{uni_detail}",
+                                if uni_mixed {
+                                    span {
+                                        role: "img",
+                                        aria_label: "Mixed Unicode normalization forms",
+                                        style: "color: var(--cell-error-fg); font-weight: 700; margin-right: 3px;",
+                                        "⚠"
+                                    }
+                                }
+                                "{uni_badge}"
+                            }
+                            td { style: "{PROFILE_CELL_STYLE}", "{null_pct}" }
+                            td { style: "{PROFILE_CELL_STYLE}", "{blank_pct}" }
+                            td { style: "{PROFILE_CELL_STYLE}", "{error_pct}" }
+                            td { style: "{PROFILE_CELL_STYLE}", "{distinct}" }
+                            td { style: "{PROFILE_CELL_STYLE}", "{top}" }
+                            td { style: "{PROFILE_CELL_STYLE}", "{numeric}" }
+                        }
+                    }
+                })
+                .collect();
+            (err, has, summary, rows)
+        } else {
+            (String::new(), false, String::new(), Vec::new())
+        };
+    let safe_uni_col = if col_count == 0 {
+        0
+    } else {
+        uni_policy_col().min(col_count - 1)
+    };
+    let uni_policy_col_options =
+        if profiling_open_snapshot && main_tab() == state::MainTab::Transform {
+            column_options(&column_names, safe_uni_col)
+        } else {
+            Vec::new()
+        };
 
     // ---- column operations + clustering panel render state ----
     let col_op_index = col_op_col();
-    let col_count = grid_snapshot.column_model().len();
-    let col_op_options = column_options(&column_names, col_op_index);
-    let cluster_col_options = column_options(&column_names, cluster_col());
+    let col_op_options = if is_transform_tab {
+        column_options(&column_names, col_op_index)
+    } else {
+        Vec::new()
+    };
+    let cluster_col_options = if active_sidebar_tab == state::SidebarTab::Cluster {
+        column_options(&column_names, cluster_col())
+    } else {
+        Vec::new()
+    };
     let move_left_disabled = col_op_index == 0;
     let move_right_disabled = col_op_index + 1 >= col_count;
     let remove_disabled = col_count <= 1;
+    let (multi_remove_count, multi_remove_disabled, multi_remove_title, multi_remove_checks) =
+        if is_transform_tab {
+            let multi_remove_snapshot: std::collections::BTreeSet<usize> = remove_cols_selected
+                .read()
+                .iter()
+                .copied()
+                .filter(|&i| i < col_count)
+                .collect();
+            let count = multi_remove_snapshot.len();
+            let disabled = count == 0 || count >= col_count;
+            let title = if count >= col_count && col_count > 0 {
+                "At least one column must remain"
+            } else {
+                "Remove selected columns as one undoable operation"
+            };
+            let checks: Vec<Element> = column_names
+                .iter()
+                .enumerate()
+                .map(|(idx, name)| {
+                    let checked = multi_remove_snapshot.contains(&idx);
+                    rsx! {
+                        label {
+                            key: "rmcol-{idx}",
+                            style: "display: inline-flex; align-items: center; gap: 4px; font-size: 0.8rem; cursor: pointer;",
+                            input {
+                                r#type: "checkbox",
+                                checked: checked,
+                                oninput: move |evt| {
+                                    let mut sel = remove_cols_selected.write();
+                                    if evt.checked() {
+                                        sel.insert(idx);
+                                    } else {
+                                        sel.remove(&idx);
+                                    }
+                                },
+                            }
+                            "{name}"
+                        }
+                    }
+                })
+                .collect();
+            (count, disabled, title, checks)
+        } else {
+            (0usize, true, "", Vec::new())
+        };
+    let show_sort_bar = has_view_sort && main_tab() == state::MainTab::Data;
+    let safe_secondary_sort_col = if col_count == 0 {
+        0
+    } else {
+        secondary_sort_col().min(col_count - 1)
+    };
+    let secondary_sort_options = if show_sort_bar {
+        column_options(&column_names, safe_secondary_sort_col)
+    } else {
+        Vec::new()
+    };
+    let secondary_sort_disabled =
+        col_count == 0 || view_sort_keys.iter().any(|k| k.column == safe_secondary_sort_col);
+    let sort_stack_chips: Vec<Element> = if show_sort_bar {
+        view_sort_keys
+            .iter()
+            .enumerate()
+            .map(|(pos, key)| {
+                let col_label = column_names
+                    .get(key.column)
+                    .map(String::as_str)
+                    .unwrap_or("?");
+                let dir_glyph = match key.direction {
+                    refiners_core::SortDirection::Ascending => "↑",
+                    refiners_core::SortDirection::Descending => "↓",
+                };
+                let dir_title = match key.direction {
+                    refiners_core::SortDirection::Ascending => "Ascending — click to sort descending",
+                    refiners_core::SortDirection::Descending => "Descending — click to sort ascending",
+                };
+                rsx! {
+                    span {
+                        key: "sort-{pos}-{key.column}",
+                        style: "display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; background: var(--surface);",
+                        span { "{pos + 1}. {col_label}" }
+                        button {
+                            r#type: "button",
+                            style: "background: none; border: none; padding: 0 2px; cursor: pointer; font: inherit; color: var(--accent);",
+                            title: "{dir_title}",
+                            onclick: move |_| {
+                                let mut current = view_state();
+                                if current.toggle_sort_direction(pos) {
+                                    current.page = 0;
+                                    view_state.set(current);
+                                }
+                            },
+                            "{dir_glyph}"
+                        }
+                        button {
+                            r#type: "button",
+                            style: "background: none; border: none; padding: 0 2px; cursor: pointer; font: inherit; color: var(--muted);",
+                            title: "Remove sort criterion",
+                            onclick: move |_| {
+                                let mut current = view_state();
+                                if current.remove_sort_key(pos) {
+                                    current.page = 0;
+                                    view_state.set(current);
+                                }
+                            },
+                            "×"
+                        }
+                    }
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let cluster_method_options: Vec<Element> = state::ClusterMethod::ALL
         .iter()
@@ -1575,122 +3043,146 @@ pub fn app() -> Element {
     // broken by earliest row, core's choice) — and the merge applies
     // the chosen canonical through history.execute (one undoable
     // MassEdit).
-    let merge_canonical_snapshot = merge_canonical();
-    let cluster_rows: Vec<Element> = clusters()
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let rep = c.representative.clone();
-            let count = c.members.len();
-            let chosen = merge_canonical_snapshot
-                .get(&i)
-                .cloned()
-                .unwrap_or_else(|| rep.clone());
-            let variant_radios: Vec<Element> = state::cluster_variants(c)
-                .iter()
-                .map(|(value, variant_count)| {
-                    let value = value.clone();
-                    let sel = value == chosen;
-                    let label = format!("{value} ({variant_count})");
-                    let radio_name = format!("merge-canonical-{i}");
-                    rsx! {
-                        label { style: "font-size: 0.85rem; margin-right: 8px; white-space: nowrap;",
+    let show_cluster_tab = sidebar_tab() == state::SidebarTab::Cluster
+        && state::module_by_id("clustering")
+            .map(|m| state::module_visible(m, &persona_state.read()))
+            .unwrap_or(true);
+    let (cluster_cnt, cluster_shown, cluster_rows): (usize, usize, Vec<Element>) = if show_cluster_tab {
+        let clusters_guard = clusters.read();
+        let cnt = clusters_guard.len();
+        let disp_limit = cluster_disp_limit().min(cnt);
+        let canon_guard = merge_canonical.read();
+        let sel_guard = cluster_selected.read();
+        let rows: Vec<Element> = clusters_guard
+            .iter()
+            .enumerate()
+            .take(disp_limit)
+            .map(|(i, c)| {
+                let rep = c.representative.clone();
+                let count = c.members.len();
+                let chosen = canon_guard
+                    .get(&i)
+                    .cloned()
+                    .unwrap_or_else(|| rep.clone());
+                let variant_radios: Vec<Element> = state::cluster_variants(c)
+                    .iter()
+                    .map(|(value, variant_count)| {
+                        let value = value.clone();
+                        let sel = value == chosen;
+                        let label = format!("{value} ({variant_count})");
+                        let radio_name = format!("merge-canonical-{i}");
+                        rsx! {
+                            label { style: "font-size: 0.85rem; margin-right: 8px; white-space: nowrap;",
+                                input {
+                                    r#type: "radio",
+                                    name: "{radio_name}",
+                                    checked: sel,
+                                    oninput: move |_| {
+                                        merge_canonical.write().insert(i, value.clone());
+                                    },
+                                }
+                                " {label}"
+                            }
+                        }
+                    })
+                    .collect();
+                let is_selected = sel_guard.contains(&i);
+                rsx! {
+                    div { key: "{i}", style: "border-top: 1px solid #eee; padding: 4px 0;",
+                        div { style: "display: flex; gap: 6px; align-items: center;",
                             input {
-                                r#type: "radio",
-                                name: "{radio_name}",
-                                checked: sel,
-                                oninput: move |_| {
-                                    merge_canonical.write().insert(i, value.clone());
+                                r#type: "checkbox",
+                                checked: is_selected,
+                                aria_label: "Select cluster {rep}",
+                                oninput: move |evt| {
+                                    let mut sel = cluster_selected.write();
+                                    if evt.checked() {
+                                        sel.insert(i);
+                                    } else {
+                                        sel.remove(&i);
+                                    }
                                 },
                             }
-                            " {label}"
-                        }
-                    }
-                })
-                .collect();
-            let is_selected = cluster_selected().contains(&i);
-            rsx! {
-                div { key: "{i}", style: "border-top: 1px solid #eee; padding: 4px 0;",
-                    div { style: "display: flex; gap: 6px; align-items: center;",
-                        input {
-                            r#type: "checkbox",
-                            checked: is_selected,
-                            aria_label: "Select cluster {rep}",
-                            oninput: move |evt| {
-                                let mut sel = cluster_selected.write();
-                                if evt.checked() {
-                                    sel.insert(i);
-                                } else {
-                                    sel.remove(&i);
-                                }
-                            },
-                        }
-                        span { style: "flex: 1; min-width: 0; overflow-wrap: anywhere;",
-                            strong { "{rep}" }
-                            span { " — {count} value(s)" }
-                        }
-                        button {
-                            style: "{APP_BUTTON_STYLE}",
-                            onclick: move |_| {
-                                let cluster = clusters().get(i).cloned();
-                                if let Some(cluster) = cluster {
-                                    let col = cluster_col();
-                                    let canonical = merge_canonical()
-                                        .get(&i)
-                                        .cloned()
-                                        .unwrap_or_else(|| cluster.representative.clone());
-                                    let mut g = grid.write();
-                                    let mut h = history.write();
-                                    match state::merge_cluster_to_canonical(
-                                        &mut g, &mut h, col, &cluster, &canonical,
-                                    ) {
-                                        Ok(n) => {
-                                            match state::run_clustering_from_inputs(
-                                                &g,
-                                                col,
-                                                cluster_method(),
-                                                &cluster_separator(),
-                                                &knn_threshold_text(),
-                                                &knn_block_size_text(),
-                                            ) {
-                                                Ok(updated) => {
-                                                    let remaining = updated.len();
-                                                    clusters.set(updated);
-                                                    merge_canonical.set(BTreeMap::new());
-                                                    if n == 0 {
-                                                        cluster_status.set(format!(
-                                                            "nothing to merge — all cells already hold '{canonical}'"
-                                                        ));
-                                                    } else {
-                                                        cluster_status.set(format!(
-                                                            "merged {n} cell(s) into '{canonical}' — {remaining} cluster(s) remaining"
-                                                        ));
-                                                    }
-                                                    cluster_status_is_error.set(false);
+                            span { style: "flex: 1; min-width: 0; overflow-wrap: anywhere;",
+                                strong { "{rep}" }
+                                span { " — {count} value(s)" }
+                            }
+                            button {
+                                style: "{APP_BUTTON_STYLE}",
+                                onclick: move |_| {
+                                    let cluster = clusters.peek().get(i).cloned();
+                                    if let Some(cluster) = cluster {
+                                        let col = *cluster_col.peek();
+                                        let canonical = merge_canonical
+                                            .peek()
+                                            .get(&i)
+                                            .cloned()
+                                            .unwrap_or_else(|| cluster.representative.clone());
+                                        let mut g = grid.write();
+                                        let mut h = history.write();
+                                        match state::merge_cluster_to_canonical(
+                                            &mut g, &mut h, col, &cluster, &canonical,
+                                        ) {
+                                            Ok(n) => {
+                                                if n > 0 {
+                                                    bump_rev(grid_data_rev);
                                                 }
-                                                Err(e) => {
-                                                    cluster_status.set(format!("cluster failed: {e}"));
-                                                    cluster_status_is_error.set(true);
+                                                match state::run_clustering_from_inputs(
+                                                    &g,
+                                                    col,
+                                                    *cluster_method.peek(),
+                                                    &cluster_separator.peek(),
+                                                    &knn_threshold_text.peek(),
+                                                    &knn_block_size_text.peek(),
+                                                ) {
+                                                    Ok(updated) => {
+                                                        let remaining = updated.len();
+                                                        clusters.set(updated);
+                                                        merge_canonical.set(BTreeMap::new());
+                                                        if *cluster_disp_limit.peek()
+                                                            != state::CLUSTER_DISPLAY_LIMIT
+                                                        {
+                                                            cluster_disp_limit
+                                                                .set(state::CLUSTER_DISPLAY_LIMIT);
+                                                        }
+                                                        if n == 0 {
+                                                            cluster_status.set(format!(
+                                                                "nothing to merge — all cells already hold '{canonical}'"
+                                                            ));
+                                                        } else {
+                                                            cluster_status.set(format!(
+                                                                "merged {n} cell(s) into '{canonical}' — {remaining} cluster(s) remaining"
+                                                            ));
+                                                        }
+                                                        cluster_status_is_error.set(false);
+                                                    }
+                                                    Err(e) => {
+                                                        cluster_status.set(format!("cluster failed: {e}"));
+                                                        cluster_status_is_error.set(true);
+                                                    }
                                                 }
                                             }
-                                        }
-                                        Err(e) => {
-                                            cluster_status.set(format!("merge failed: {e}"));
-                                            cluster_status_is_error.set(true);
+                                            Err(e) => {
+                                                cluster_status.set(format!("merge failed: {e}"));
+                                                cluster_status_is_error.set(true);
+                                            }
                                         }
                                     }
-                                }
-                            },
-                            "Merge cluster"
+                                },
+                                "Merge cluster"
+                            }
+                        }
+                        div { style: "display: flex; flex-wrap: wrap; gap: 2px 8px; padding-left: 4px;",
+                            {variant_radios.into_iter()}
                         }
                     }
-                    div { style: "display: flex; flex-wrap: wrap; gap: 2px 8px; padding-left: 4px;",
-                        {variant_radios.into_iter()}
-                    }
                 }
-            }
-        })
-        .collect();
+            })
+            .collect();
+        (cnt, disp_limit, rows)
+    } else {
+        (0, 0, Vec::new())
+    };
     let cluster_status_style = if cluster_status_is_error() {
         STATUS_ERR_STYLE
     } else {
@@ -1700,7 +3192,11 @@ pub fn app() -> Element {
     let judge_row_index = judge_row();
     let judge_col_index = judge_col();
     let judge_col_options = column_options(&column_names, judge_col_index);
-    let judge_state = state::judgment_state_text(&grid_snapshot, judge_row_index, judge_col_index);
+    let judge_state = if main_tab() == state::MainTab::Reconcile {
+        state::judgment_state_text(&grid.peek(), judge_row_index, judge_col_index)
+    } else {
+        String::new()
+    };
     let judgment_buttons: Vec<Element> = state::JudgmentAction::ALL
         .into_iter()
         .map(|action| {
@@ -1716,6 +3212,7 @@ pub fn app() -> Element {
                         let mut h = history.write();
                         match state::apply_judgment(&mut g, &mut h, row, col, action) {
                             Ok(()) => {
+                                bump_rev(grid_data_rev);
                                 recon_facets.set(None);
                                 status.set(format!(
                                     "applied judgment '{label}' to cell ({row}, {col})"
@@ -1751,6 +3248,9 @@ pub fn app() -> Element {
                         let mut h = history.write();
                         match state::apply_mass_judgment(&mut g, &mut h, col, action) {
                             Ok(n) => {
+                                if n > 0 {
+                                    bump_rev(grid_data_rev);
+                                }
                                 recon_facets.set(None);
                                 status.set(format!(
                                     "applied '{label}' to {n} cell(s) in column {col}"
@@ -1785,6 +3285,9 @@ pub fn app() -> Element {
                         let mut h = history.write();
                         match state::apply_judgment_to_column(&mut g, &mut h, col, action) {
                             Ok(n) => {
+                                if n > 0 {
+                                    bump_rev(grid_data_rev);
+                                }
                                 recon_facets.set(None);
                                 status.set(format!(
                                     "applied '{label}' to {n} cell(s) in column {col}"
@@ -1937,6 +3440,7 @@ pub fn app() -> Element {
                 div { key: "{i}", style: "{BAR_STYLE}",
                     input {
                         r#type: "text",
+                        aria_label: "Property ID (row {i + 1})",
                         style: "{BUTTON_STYLE} width: 90px;",
                         placeholder: "id (e.g. P569)",
                         value: "{id_value}",
@@ -1950,6 +3454,7 @@ pub fn app() -> Element {
                     }
                     input {
                         r#type: "text",
+                        aria_label: "Property display name (row {i + 1})",
                         style: "{BUTTON_STYLE} width: 130px;",
                         placeholder: "display name",
                         value: "{name_value}",
@@ -1963,6 +3468,7 @@ pub fn app() -> Element {
                     }
                     input {
                         r#type: "text",
+                        aria_label: "Target column name (row {i + 1})",
                         style: "{BUTTON_STYLE} width: 130px;",
                         placeholder: "target column name",
                         value: "{target_value}",
@@ -1989,8 +3495,11 @@ pub fn app() -> Element {
             }
         })
         .collect();
-    let candidate_preview =
-        state::candidate_preview_text(&grid_snapshot, judge_row_index, judge_col_index);
+    let candidate_preview = if main_tab() == state::MainTab::Reconcile {
+        state::candidate_preview_text(&grid.peek(), judge_row_index, judge_col_index)
+    } else {
+        String::new()
+    };
 
     // ---- DuckDB proof panel render state ----
     let proof_summary_text = match proof_report() {
@@ -2032,9 +3541,7 @@ pub fn app() -> Element {
     };
 
     // Project panel rows: each saved project (JSON or DuckDB) with
-    // load/delete buttons, or an inline rename input while renaming
-    // (rename is JSON-only for now — DuckDB files are binary and the
-    // web-layer copy helpers are text-only).
+    // load/delete buttons, or an inline rename input while renaming.
     let project_rows: Vec<Element> = projects()
         .iter()
         .map(|p| {
@@ -2044,7 +3551,7 @@ pub fn app() -> Element {
             // Per-row load button state from the persistence truth
             // table (the row's own format drives the DuckDB checks).
             let row_load_input = crate::duckdb::PersistenceButtonInput {
-                project_loaded: !grid_snapshot.is_empty(),
+                project_loaded,
                 format,
                 duckdb_available: duckdb_available(),
                 opfs_available: refiners_web::opfs_available(),
@@ -2058,6 +3565,7 @@ pub fn app() -> Element {
                 rsx! {
                     div { key: "{name}", style: "{BAR_STYLE}",
                         input {
+                            aria_label: "New project name",
                             style: "flex: 1; min-width: 0; font-size: 0.85rem;",
                             value: "{rename_text}",
                             oninput: move |evt| rename_text.set(evt.value()),
@@ -2070,7 +3578,19 @@ pub fn app() -> Element {
                                 async move {
                                 let new_name = rename_text();
                                 projects_busy.set(true);
-                                match refiners_web::projects::rename_project(&old_name, &new_name).await {
+                                let rename_result = match format {
+                                    crate::duckdb::StorageFormat::Json => {
+                                        refiners_web::projects::rename_project(&old_name, &new_name)
+                                            .await
+                                    }
+                                    crate::duckdb::StorageFormat::DuckDb => {
+                                        refiners_web::projects::rename_duckdb_project(
+                                            &old_name, &new_name,
+                                        )
+                                        .await
+                                    }
+                                };
+                                match rename_result {
                                     Ok(()) => {
                                         rename_target.set(None);
                                         projects_status.set(format!(
@@ -2117,26 +3637,16 @@ pub fn app() -> Element {
                             // clickable <span>: buttons are natively
                             // keyboard-focusable and activate on
                             // Enter/Space, so renaming works without a
-                            // mouse. Rename is JSON-only for now:
-                            // DuckDB files are binary and the web
-                            // layer's copy helpers are text-only.
-                            if format == crate::duckdb::StorageFormat::Json {
-                                button {
-                                    style: "background: none; border: none; padding: 0; margin: 0; cursor: pointer; text-decoration: underline dotted; font: inherit; font-size: 0.9rem; color: inherit;",
-                                    title: "Click to rename",
-                                    aria_label: "{rename_label}",
-                                    onclick: move |_| {
-                                        rename_target.set(Some(span_name.clone()));
-                                        rename_text.set(span_name.clone());
-                                    },
-                                    "{name}"
-                                }
-                            } else {
-                                span {
-                                    style: "font-size: 0.9rem;",
-                                    title: "Rename is not yet supported for DuckDB projects",
-                                    "{name}"
-                                }
+                            // mouse for both JSON and DuckDB projects.
+                            button {
+                                style: "background: none; border: none; padding: 0; margin: 0; cursor: pointer; text-decoration: underline dotted; font: inherit; font-size: 0.9rem; color: inherit;",
+                                title: "Click to rename",
+                                aria_label: "{rename_label}",
+                                onclick: move |_| {
+                                    rename_target.set(Some(span_name.clone()));
+                                    rename_text.set(span_name.clone());
+                                },
+                                "{name}"
                             }
                             button {
                                 style: "{APP_BUTTON_STYLE}",
@@ -2396,7 +3906,7 @@ pub fn app() -> Element {
     // Persistence save button state (truth table from crate::duckdb;
     // the disabled reason surfaces as a tooltip).
     let save_input = crate::duckdb::PersistenceButtonInput {
-        project_loaded: !grid_snapshot.is_empty(),
+        project_loaded,
         format: storage_format(),
         duckdb_available: duckdb_available(),
         opfs_available: refiners_web::opfs_available(),
@@ -2559,34 +4069,41 @@ pub fn app() -> Element {
     // truncation note, and the status line style. The snapshot local
     // keeps the rsx borrows valid (same pattern as the template
     // picker's names).
-    let search_hits_snapshot = search_hits();
-    let search_hit_rows: Vec<Element> = search_hits_snapshot
-        .iter()
-        .take(state::SEARCH_RENDER_CAP)
-        .map(|hit| {
-            let row = hit.row;
-            let col = hit.col;
-            let label = state::search_hit_label(hit, &column_names);
-            rsx! {
-                div {
-                    key: "{row}-{col}",
-                    style: "font-size: 0.85rem; padding: 2px 0; border-top: 1px solid #eee; cursor: pointer;",
-                    title: "click to focus this cell in the grid",
-                    onclick: move |_| focus_cell.set(Some((row, col))),
-                    "{label}"
-                }
-            }
-        })
-        .collect();
-    let search_truncated_note = if search_hits_snapshot.len() > state::SEARCH_RENDER_CAP {
-        format!(
-            "showing the first {} of {} hits",
-            state::SEARCH_RENDER_CAP,
-            search_hits_snapshot.len()
-        )
-    } else {
-        String::new()
-    };
+    let (search_hit_rows, search_truncated_note): (Vec<Element>, String) =
+        if main_tab() == state::MainTab::Search {
+            let search_hits_guard = search_hits.read();
+            let rows = search_hits_guard
+                .iter()
+                .take(state::SEARCH_RENDER_CAP)
+                .map(|hit| {
+                    let row = hit.row;
+                    let col = hit.col;
+                    let label = state::search_hit_label(hit, &column_names);
+                    rsx! {
+                        button {
+                            key: "{row}-{col}",
+                            r#type: "button",
+                            style: "display: block; width: 100%; text-align: left; background: transparent; border: none; border-top: 1px solid var(--border); color: var(--text); font-size: 0.85rem; padding: 3px 4px; cursor: pointer;",
+                            title: "Click or press Enter to focus this cell in the grid",
+                            onclick: move |_| focus_cell.set(Some((row, col))),
+                            "{label}"
+                        }
+                    }
+                })
+                .collect();
+            let note = if search_hits_guard.len() > state::SEARCH_RENDER_CAP {
+                format!(
+                    "showing the first {} of {} hits",
+                    state::SEARCH_RENDER_CAP,
+                    search_hits_guard.len()
+                )
+            } else {
+                String::new()
+            };
+            (rows, note)
+        } else {
+            (Vec::new(), String::new())
+        };
     let search_status_style = if search_status_is_error() {
         STATUS_ERR_STYLE
     } else {
@@ -2606,7 +4123,8 @@ pub fn app() -> Element {
                     .map(|col| {
                         rsx! {
                             th {
-                                style: "border: 1px solid #999; padding: 2px 8px; background: #eee; text-align: left;",
+                                scope: "col",
+                                style: "border: 1px solid var(--border); padding: 2px 8px; background: var(--surface-alt); text-align: left;",
                                 "{col}"
                             }
                         }
@@ -2777,28 +4295,165 @@ pub fn app() -> Element {
     let show_code_module_visible = panel_visible("show-code");
     let duckdb_proof_visible = panel_visible("duckdb-proof");
     let demo_visible = panel_visible("demo");
-    let history_io_status_style = if history_io_status_is_error() {
-        STATUS_ERR_STYLE
+
+    let (persona_enabled_cnt, persona_total_cnt) = state::persona_enabled_count(&persona_snapshot);
+    let persona_query_now = persona_query();
+    let persona_matches = state::filter_persona_choices(&persona_query_now);
+    let persona_match_cnt = persona_matches.len();
+    let persona_combo_is_open = persona_combo_open();
+    let persona_active_idx = if persona_match_cnt == 0 {
+        0
     } else {
-        STATUS_OK_STYLE
+        persona_combo_idx().min(persona_match_cnt - 1)
     };
+    let persona_active_descendant = if persona_combo_is_open && persona_match_cnt > 0 {
+        format!("home-persona-opt-{persona_active_idx}")
+    } else {
+        String::new()
+    };
+    let longest_match_chars = persona_matches
+        .iter()
+        .take(6)
+        .map(|name| name.chars().count().max(state::persona_short_desc(name).chars().count().min(34)))
+        .max()
+        .unwrap_or(18);
+    let combo_ch = persona_query_now
+        .chars()
+        .count()
+        .max(longest_match_chars)
+        .clamp(22, 46);
+    let combo_width_style = format!("width: min({combo_ch}ch + 44px, 420px, calc(100vw - 32px));");
+    let listbox_max_h = if persona_match_cnt <= 6 {
+        "none".to_string()
+    } else {
+        "280px".to_string()
+    };
+    let home_persona_options: Vec<Element> = persona_matches
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let desc = state::persona_short_desc(name);
+            let selected = persona_snapshot.active == *name;
+            let focused = i == persona_active_idx;
+            let p_name = *name;
+            let opt_id = format!("home-persona-opt-{i}");
+            let mut probe = state::PersonaState::default();
+            let _ = state::set_active_persona(&mut probe, p_name);
+            let (mod_on, mod_all) = state::persona_enabled_count(&probe);
+            rsx! {
+                li {
+                    key: "{p_name}",
+                    id: "{opt_id}",
+                    role: "option",
+                    aria_selected: "{selected}",
+                    "data-focused": "{focused}",
+                    class: "refiners-persona-option",
+                    onmouseenter: move |_| persona_combo_idx.set(i),
+                    onmousedown: move |evt| evt.prevent_default(),
+                    onclick: move |_| {
+                        let mut cur = persona_state();
+                        if let Err(err) = state::set_active_persona(&mut cur, p_name) {
+                            status.set(format!("persona failed: {err}"));
+                            status_is_error.set(true);
+                            return;
+                        }
+                        let entries = state::persona_state_to_settings(&cur);
+                        persona_state.set(cur);
+                        let entries: BTreeMap<String, String> = entries.into_iter().collect();
+                        let _ = queue_settings_update(settings_sender, entries, None);
+                        persona_query.set(p_name.to_string());
+                        persona_combo_open.set(false);
+                        persona_combo_idx.set(0);
+                        status.set(format!("Persona: {p_name}"));
+                        status_is_error.set(false);
+                    },
+                    span { style: "display: flex; align-items: baseline; justify-content: space-between; gap: 8px;",
+                        strong { style: "font-size: 0.84rem;", "{p_name}" }
+                        span { style: "font-size: 0.7rem; color: var(--muted); font-variant-numeric: tabular-nums;", "{mod_on}/{mod_all}" }
+                    }
+                    span { class: "refiners-persona-desc", title: "{desc}", "{desc}" }
+                }
+            }
+        })
+        .collect();
+    let persona_matches_for_key = persona_matches.clone();
+    let custom_persona_chips: Vec<Element> = custom_personas()
+        .iter()
+        .cloned()
+        .map(|cp| {
+            let lbl = cp.name.clone();
+            rsx! {
+                button {
+                    key: "{lbl}",
+                    r#type: "button",
+                    class: "refiners-chip",
+                    onclick: move |_| {
+                        let mut cur = persona_state();
+                        state::apply_custom_persona(&mut cur, &cp);
+                        let entries = state::persona_state_to_settings(&cur);
+                        persona_state.set(cur);
+                        let entries: BTreeMap<String, String> = entries.into_iter().collect();
+                        let _ = queue_settings_update(settings_sender, entries, None);
+                        status.set(format!("Persona: {}", cp.name));
+                        status_is_error.set(false);
+                    },
+                    "{lbl}"
+                }
+            }
+        })
+        .collect();
+    let custom_mod_checks: Vec<Element> = state::MODULES
+        .iter()
+        .map(|m| {
+            let mod_id = m.id;
+            let mod_name = m.name;
+            let is_on = custom_persona_toggles()
+                .get(mod_id)
+                .copied()
+                .unwrap_or(m.enabled_by_default);
+            rsx! {
+                label { key: "{mod_id}", style: "display: flex; align-items: center; gap: 5px; font-size: 0.78rem; cursor: pointer;",
+                    input {
+                        r#type: "checkbox",
+                        checked: is_on,
+                        oninput: move |evt| {
+                            custom_persona_toggles
+                                .write()
+                                .insert(mod_id.to_string(), evt.checked());
+                        },
+                    }
+                    span { "{mod_name}" }
+                }
+            }
+        })
+        .collect();
 
     let theme_attr = theme_mode().attr();
     rsx! {
         div {
             class: "refiners-root",
             "data-theme": "{theme_attr}",
-            style: "font-family: system-ui, sans-serif;",
             // Theme variables, global keyboard focus indicator, and responsive rules.
             style { "{state::THEME_STYLE}" }
             style { "{FOCUS_STYLE}" }
             style { "{RESPONSIVE_STYLE}" }
-            a { class: "refiners-skip", href: "#main-workspace", "Skip to data grid" }
+            a { class: "refiners-skip", href: "#main-workspace", "Skip to main content" }
             // ---- header ----
             header { class: "refiners-header", style: "{HEADER_STYLE}",
-                strong { style: "font-size: 1.05rem; letter-spacing: 0.01em;", "REFINErs" }
-                span { style: "opacity:0.9; font-size: 0.85rem; padding-left: 4px; border-left: 1px solid rgba(255,255,255,0.28);", "{project_title_label}" }
-                span { style: "opacity:0.75; font-size: 0.8rem;", "· {total_row_count} rows" }
+                h1 { style: "margin: 0; font-size: 1.05rem; font-weight: 700; letter-spacing: -0.01em;", "REFINErs" }
+                if !home_open() {
+                    button {
+                        r#type: "button",
+                        style: "{APP_BUTTON_STYLE}",
+                        title: "Return to Home (create, open, or switch persona)",
+                        onclick: move |_| home_open.set(true),
+                        "Home"
+                    }
+                    span { style: "opacity:0.9; font-size: 0.85rem; padding-left: 6px; border-left: 1px solid var(--border-hairline, var(--border));", "{project_title_label}" }
+                    span { style: "opacity:0.78; font-size: 0.8rem; font-variant-numeric: tabular-nums;", "· {state::format_count(total_row_count)} rows" }
+                } else {
+                    span { style: "opacity:0.8; font-size: 0.82rem; padding-left: 6px; border-left: 1px solid var(--border-hairline, var(--border));", "Projects" }
+                }
                 span { style: "flex:1;" }
                 select {
                     aria_label: "Color theme",
@@ -2810,8 +4465,9 @@ pub fn app() -> Element {
                         if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
                             let _ = storage.set_item("refiners.theme", mode.attr());
                         }
-                        status.set(format!("Theme: {}", mode.display_label()));
-                        status_is_error.set(false);
+                        if status.peek().starts_with("Theme: ") {
+                            status.set(String::new());
+                        }
                     },
                     for mode in state::ThemeMode::ALL {
                         option {
@@ -2840,10 +4496,13 @@ pub fn app() -> Element {
                                     key: "{kind.label()}",
                                     style: "{APP_BUTTON_STYLE} text-align: left;",
                                     onclick: move |_| {
-                                        let g = grid.read().clone();
-                                        let h = history.read().clone();
                                         let opts = state::ExportOptions::default();
-                                        match state::run_export(kind, &g, &h, &opts) {
+                                        let res = {
+                                            let g = grid.peek();
+                                            let h = history.peek();
+                                            state::run_export(kind, &g, &h, &opts)
+                                        };
+                                        match res {
                                             Ok(bytes) => {
                                                 let filename = state::export_filename(kind, &opts);
                                                 let mime = state::export_mime_type(kind);
@@ -2879,16 +4538,21 @@ pub fn app() -> Element {
                     style: "{APP_BUTTON_STYLE}",
                     disabled: undo_disabled,
                     onclick: move |_| {
-                        let msg = state::undo(&mut grid.write(), &mut history.write());
-                        let is_err = msg.starts_with("nothing");
-                        if !is_err {
-                            clamp_after_history_change(
-                                &grid.read(),
-                                load_targets,
-                            );
+                        if let Some(sess) = srv_session.peek().clone() {
+                            spawn(async move {
+                                match crate::srv_client::srv_undo(&sess.base_url, &sess.token, &sess.project).await {
+                                    Ok(()) => {
+                                        let next = srv_fetch_rev().wrapping_add(1);
+                                        srv_fetch_rev.set(next);
+                                        set_sts(status, status_is_error, "undid server operation".into(), false);
+                                    }
+                                    Err(e) => set_sts(status, status_is_error, format!("server undo failed: {e}"), true),
+                                }
+                            });
+                        } else {
+                            let (msg, is_err) = perform_undo(grid, history, load_targets);
+                            set_sts(status, status_is_error, msg, is_err);
                         }
-                        status.set(msg);
-                        status_is_error.set(is_err);
                     },
                     "Undo"
                 }
@@ -2896,25 +4560,76 @@ pub fn app() -> Element {
                     style: "{APP_BUTTON_STYLE}",
                     disabled: redo_disabled,
                     onclick: move |_| {
-                        let msg = state::redo(&mut grid.write(), &mut history.write());
-                        let is_err = msg.starts_with("nothing");
-                        if !is_err {
-                            clamp_after_history_change(
-                                &grid.read(),
-                                load_targets,
-                            );
+                        if let Some(sess) = srv_session.peek().clone() {
+                            spawn(async move {
+                                match crate::srv_client::srv_redo(&sess.base_url, &sess.token, &sess.project).await {
+                                    Ok(()) => {
+                                        let next = srv_fetch_rev().wrapping_add(1);
+                                        srv_fetch_rev.set(next);
+                                        set_sts(status, status_is_error, "redid server operation".into(), false);
+                                    }
+                                    Err(e) => set_sts(status, status_is_error, format!("server redo failed: {e}"), true),
+                                }
+                            });
+                        } else {
+                            let (msg, is_err) = perform_redo(grid, history, load_targets);
+                            set_sts(status, status_is_error, msg, is_err);
                         }
-                        status.set(msg);
-                        status_is_error.set(is_err);
                     },
                     "Redo"
+                }
+                if !home_open() {
+                    button {
+                        id: "header-replace-btn",
+                        r#type: "button",
+                        style: "{APP_BUTTON_STYLE}",
+                        aria_label: "Find and replace",
+                        aria_expanded: "{replace_open()}",
+                        title: "Find and replace across cells (literal or regex, undoable)",
+                        onclick: move |_| replace_open.set(!replace_open()),
+                        "Replace"
+                    }
+                    button {
+                        r#type: "button",
+                        style: "{APP_BUTTON_STYLE}",
+                        aria_label: "Copy view permalink",
+                        title: "Write current view state to URL hash and copy link",
+                        onclick: move |_| {
+                            let perm = cur_view_perm(
+                                &grid.peek(),
+                                main_tab(),
+                                *facet_col.peek(),
+                                &view_state.peek(),
+                                &persona_state.peek(),
+                            );
+                            let hash = refiners_core::url_hash::encode_view_hash(&perm);
+                            match write_loc_hash(&hash) {
+                                Ok(url) => {
+                                    spawn(async move {
+                                        match refiners_web::clipboard::write_text(&url).await {
+                                            Ok(()) => {
+                                                set_sts(status, status_is_error, "copied view link to clipboard".to_string(), false);
+                                            }
+                                            Err(_) => {
+                                                set_sts(status, status_is_error, format!("updated URL fragment: {hash}"), false);
+                                            }
+                                        }
+                                    });
+                                }
+                                Err(e) => {
+                                    set_sts(status, status_is_error, format!("failed to update URL hash: {e}"), true);
+                                }
+                            }
+                        },
+                        "Copy link"
+                    }
                 }
                 details { style: "position: relative;",
                     summary { "Workspace ▾" }
                     div { class: "refiners-menu-panel",
                 button {
                     style: "{APP_BUTTON_STYLE}",
-                    disabled: !history.read().can_undo() && !history.read().can_redo(),
+                    disabled: undo_disabled && redo_disabled,
                     title: "Irreversibly discard undo/redo entries without changing the grid; use before sharing protected data",
                     onclick: move |_| {
                         let confirmed = web_sys::window()
@@ -2934,30 +4649,35 @@ pub fn app() -> Element {
                             history_io_status_is_error.set(false);
                             last_expression.set(None);
                             history_apply_banner.set(None);
-                            status.set("history cleared; the current grid is unchanged".to_string());
-                            status_is_error.set(false);
+                            set_sts(status, status_is_error, "history cleared; the current grid is unchanged".to_string(), false);
                         }
                     },
                     "Clear history"
                 }
                 button {
                     style: "{APP_BUTTON_STYLE}",
-                    title: "Extract the current undo/redo history as archive-shaped JSON",
+                    title: "Extract the current undo/redo history as compact replayable JSON",
                     onclick: move |_| {
                         let (json, past, future) = {
-                            let h = history.read();
+                            let h = history.peek();
                             (
                                 state::extract_history_json(&h),
                                 h.past().len(),
                                 h.future().len(),
                             )
                         };
-                        history_io_text.set(json);
-                        history_io_open.set(true);
-                        history_io_status.set(format!(
-                            "extracted {past} undo and {future} redo operation(s)"
-                        ));
-                        history_io_status_is_error.set(false);
+                        if *history_io_text.peek() != json {
+                            history_io_text.set(json);
+                        }
+                        if !*history_io_open.peek() {
+                            history_io_open.set(true);
+                        }
+                        set_sts(
+                            history_io_status,
+                            history_io_status_is_error,
+                            format!("extracted {past} undo and {future} redo operation(s)"),
+                            false,
+                        );
                     },
                     "Extract"
                 }
@@ -2965,13 +4685,19 @@ pub fn app() -> Element {
                     style: "{APP_BUTTON_STYLE}",
                     title: "Paste extracted history JSON and apply its undo operations to this grid",
                     onclick: move |_| {
-                        history_io_open.set(true);
-                        history_io_status.set(if history_io_text().is_empty() {
-                            "paste extracted history JSON below".to_string()
-                        } else {
-                            "review the JSON below, then choose Apply operations".to_string()
-                        });
-                        history_io_status_is_error.set(false);
+                        if !*history_io_open.peek() {
+                            history_io_open.set(true);
+                        }
+                        set_sts(
+                            history_io_status,
+                            history_io_status_is_error,
+                            if history_io_text.peek().is_empty() {
+                                "paste extracted history JSON below".to_string()
+                            } else {
+                                "review the JSON below, then choose Apply operations".to_string()
+                            },
+                            false,
+                        );
                     },
                     "Apply"
                 }
@@ -2981,22 +4707,17 @@ pub fn app() -> Element {
                     onclick: move |_| show_code.set(!show_code()),
                     "{code_toggle_label}"
                 }
-                button {
-                    style: "{APP_BUTTON_STYLE}",
-                    onclick: move |_| {
-                        state::toggle_mode(&mut grid.write());
-                        view_state.write().page = 0;
-                        transform_preview.set(String::new());
-                        transform_preview_rows.set(Vec::new());
-                        transform_preview_status.set(String::new());
-                        let new_mode = grid.read().mode();
-                        status.set(format!("mode switched to {new_mode:?}"));
-                        status_is_error.set(false);
-                        // #292: persist the view state.
-                        let facet_column = facet_col();
-                        persist_view_settings(settings_sender, facet_column, new_mode);
-                    },
-                    "{mode_label}"
+                ModeToggleBtn {
+                    grid,
+                    grid_mode,
+                    view_state,
+                    transform_preview,
+                    transform_preview_rows,
+                    transform_preview_status,
+                    sts: status,
+                    sts_err: status_is_error,
+                    facet_col,
+                    settings_sender,
                 }
                 label { "Presentation:" }
                 select {
@@ -3361,22 +5082,26 @@ pub fn app() -> Element {
             }
             // ---- status line ----
             div { class: "refiners-status",
-                span {
-                    style: "{status_style}",
-                    role: if status_is_error() { "alert" } else { "status" },
-                    aria_live: if status_is_error() { "assertive" } else { "polite" },
-                    "{status}"
+                StatusLine {
+                    sts: status,
+                    sts_err: status_is_error,
                 }
                 span { style: "margin-left: 12px; color: #555;", "{opfs_status}" }
                 // Long-operation progress bar (#4236): rendered
                 // whenever a progress state is set.
                 if progress_active {
                     span {
+                        role: "progressbar",
+                        aria_label: "Operation progress",
+                        aria_valuemin: "0",
+                        aria_valuemax: "100",
+                        aria_valuenow: "{progress_width.trim_end_matches('%')}",
+                        aria_valuetext: "{progress_text}",
                         title: "{progress_text}",
-                        style: "margin-left: 12px; display: inline-block; width: 60px; height: 8px; background: #eee; border-radius: 4px; overflow: hidden; vertical-align: middle;",
+                        style: "margin-left: 12px; display: inline-block; width: 60px; height: 8px; background: var(--surface-alt); border-radius: 4px; overflow: hidden; vertical-align: middle;",
                         span { style: "display: block; height: 100%; width: {progress_width}; background: #4a7ebb;" }
                     }
-                    span { style: "margin-left: 6px; color: #555;", "{progress_text}" }
+                    span { style: "margin-left: 6px; color: var(--muted);", "{progress_text}" }
                 }
                 span { style: "flex: 1;" }
                 details { style: "position: relative;",
@@ -3430,12 +5155,24 @@ pub fn app() -> Element {
                                     return;
                                 }
                                 let mut undone = 0usize;
+                                let start_len = h.past().len();
+                                let ops_to_undo: Vec<refiners_core::Operation> = h.past()
+                                    [start_len.saturating_sub(applied_count)..start_len]
+                                    .to_vec();
                                 for _ in 0..applied_count {
                                     let msg = state::undo(&mut g, &mut h);
                                     if msg.starts_with("nothing") {
                                         break;
                                     }
                                     undone += 1;
+                                }
+                                if undone > 0 {
+                                    bump_revs_for_ops(
+                                        ops_to_undo.iter().rev().take(undone),
+                                        grid_data_rev,
+                                        grid_schema_rev,
+                                        grid_row_mark_rev,
+                                    );
                                 }
                                 clamp_after_history_change(&g, load_targets);
                                 history_apply_banner.set(None);
@@ -3452,92 +5189,567 @@ pub fn app() -> Element {
                     }
                 }
             }
-            if history_io_open() {
-                div { style: "{PANEL_STYLE}",
-                    h3 { title: "Apply executes only the past branch; review extracted JSON before sharing — it can contain old cell values", "History Extract / Apply" }
-                    textarea {
-                        style: "width: 100%; min-height: 180px; font-family: ui-monospace, monospace; box-sizing: border-box;",
-                        value: "{history_io_text}",
-                        oninput: move |evt| history_io_text.set(evt.value()),
-                    }
-                    div { style: "{BAR_STYLE}",
-                        button {
-                            style: "{APP_BUTTON_STYLE}",
-                            onclick: move |_| {
-                                let json = history_io_text();
-                                let result = {
-                                    let mut g = grid.write();
-                                    let mut h = history.write();
-                                    let result = state::apply_history_operations(&json, &mut g, &mut h);
-                                    let new_past_len = h.past().len();
-                                    if let Ok(count) = &result {
-                                        if *count > 0 {
-                                            clamp_after_history_change(&g, load_targets);
-                                        }
-                                    }
-                                    result.map(|count| (count, new_past_len))
-                                };
-                                match result {
-                                    Ok((count, new_past_len)) => {
-                                        let message = format!(
-                                            "applied {count} history operation(s); the JSON future branch was not applied"
-                                        );
-                                        if count > 0 {
-                                            history_apply_banner.set(Some((count, new_past_len)));
-                                        }
-                                        history_io_status.set(message.clone());
-                                        history_io_status_is_error.set(false);
-                                        status.set(message);
-                                        status_is_error.set(false);
-                                    }
-                                    Err(e) => {
-                                        let message = format!("history apply failed: {e}");
-                                        history_io_status.set(message.clone());
-                                        history_io_status_is_error.set(true);
-                                        status.set(message);
-                                        status_is_error.set(true);
-                                    }
-                                }
-                            },
-                            "Apply operations"
-                        }
-                        button {
-                            style: "{APP_BUTTON_STYLE}",
-                            onclick: move |_| history_io_open.set(false),
-                            "Close"
-                        }
-                    }
-                    p {
-                        style: "{history_io_status_style}",
-                        role: if history_io_status_is_error() { "alert" } else { "status" },
-                        aria_live: if history_io_status_is_error() { "assertive" } else { "polite" },
-                        "{history_io_status}"
-                    }
-                }
+            HistoryIoModal {
+                open: history_io_open,
+                text: history_io_text,
+                hist_sts: history_io_status,
+                hist_sts_err: history_io_status_is_error,
+                grid,
+                hist: history,
+                grid_data_rev,
+                grid_schema_rev,
+                grid_row_mark_rev,
+                load_targets,
+                hist_apply_banner: history_apply_banner,
+                sts: status,
+                sts_err: status_is_error,
             }
             // ---- "show the code" transparency panel ----
             if show_code() && show_code_module_visible {
                 div { style: "{PANEL_STYLE}",
                     h3 { title: "Every action records one undoable operation, shown as history.json entries (most recent first)", "Show the code" }
                     if !has_last_expr {
-                        p { style: "{HINT_STYLE}",
-                            "No GREL expression evaluated yet this session — apply a transform, a common transform, or add a column to see its expression here."
+                        p { style: "{HINT_STYLE}", title: "Apply a transform, common transform, or add a column to inspect its GREL expression here",
+                            "No expression yet."
                         }
                     }
                     {code_expr_block.into_iter()}
                     if !has_code_ops {
-                        p { style: "{HINT_STYLE}",
-                            "No operations recorded yet — every action (transform, edit, merge, judgment) records one operation in the undo history; they appear here as JSON."
+                        p { style: "{HINT_STYLE}", title: "Every transform, edit, merge, or judgment records one undoable operation in history.json",
+                            "No operations recorded yet."
                         }
                     }
                     {code_op_blocks.into_iter()}
                 }
             }
+            // ---- opening home screen or main workspace ----
+            if home_open() {
+                main { id: "main-workspace", class: "refiners-home", aria_label: "Home",
+                    div { class: "refiners-home-head",
+                        div {
+                            h2 { style: "margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;", "Welcome to REFINErs" }
+                            span { style: "{HINT_STYLE}", title: "All data processing and saved projects stay locally in your browser", "Local workspace for messy data." }
+                        }
+                        div { style: "display: flex; gap: 6px; flex-wrap: wrap; align-items: center;",
+                            button {
+                                r#type: "button",
+                                class: "refiners-btn-primary",
+                                style: "{APP_BUTTON_STYLE}",
+                                onclick: move |_| {
+                                    main_tab.set(state::MainTab::Import);
+                                    home_open.set(false);
+                                },
+                                "+ Import data"
+                            }
+                            button {
+                                r#type: "button",
+                                style: "{APP_BUTTON_STYLE}",
+                                title: "Load the optional 5-row sample grid",
+                                onclick: move |_| {
+                                    import_file_name.set(String::new());
+                                    apply_loaded_grid(&load_targets, state::demo_grid(), History::new(), String::new());
+                                    main_tab.set(state::MainTab::Data);
+                                    status.set("loaded 5-row demo dataset".to_string());
+                                    status_is_error.set(false);
+                                },
+                                "Load demo dataset"
+                            }
+                        }
+                    }
+                    nav {
+                        class: "refiners-home-nav",
+                        role: "tablist",
+                        aria_label: "Home actions",
+                        onkeydown: handle_tablist_keydown,
+                        for pillar in state::HomePillar::ALL {
+                            button {
+                                key: "{pillar.label()}",
+                                r#type: "button",
+                                class: "refiners-tab",
+                                role: "tab",
+                                aria_selected: "{home_pillar() == pillar}",
+                                "data-active": "{home_pillar() == pillar}",
+                                onclick: move |_| home_pillar.set(pillar),
+                                "{pillar.label()}"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "refiners-tab",
+                            role: "tab",
+                            aria_selected: "false",
+                            "data-active": "false",
+                            onclick: move |_| {
+                                main_tab.set(state::MainTab::Import);
+                                home_open.set(false);
+                            },
+                            "Import"
+                        }
+                    }
+                    if home_pillar() == state::HomePillar::Create {
+                        div { class: "refiners-home-grid",
+                            section { class: "refiners-home-card",
+                                h3 { style: "margin: 0 0 6px; font-size: 0.95rem;", "Import data" }
+                                p { style: "{HINT_STYLE} margin: 0 0 10px;",
+                                    "CSV, TSV, JSON, NDJSON, XML, RDF, SQL, PC-Axis (.px), Wikitext, MARC, ORCID, XLSX/ODS, ZIP/TAR.GZ, Zstd (.zst/.tar.zst), Parquet."
+                                }
+                                div { style: "display: flex; gap: 6px; flex-wrap: wrap;",
+                                    button {
+                                        r#type: "button",
+                                        class: "refiners-btn-primary",
+                                        style: "{APP_BUTTON_STYLE}",
+                                        onclick: move |_| {
+                                            main_tab.set(state::MainTab::Import);
+                                            home_open.set(false);
+                                        },
+                                        "Choose file or paste…"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        style: "{APP_BUTTON_STYLE}",
+                                        onclick: move |_| {
+                                            let cols = refiners_core::ColumnModel::new(vec!["column_1".to_string()]).expect("col");
+                                            let rows = vec![refiners_core::Row::from_values(vec![refiners_core::CellValue::Null])];
+                                            let blank = refiners_core::Grid::with_rows(cols, rows).expect("row");
+                                            import_file_name.set("Untitled".to_string());
+                                            apply_loaded_grid(&load_targets, blank, History::new(), String::new());
+                                            main_tab.set(state::MainTab::Data);
+                                            status.set("created blank project".to_string());
+                                            status_is_error.set(false);
+                                        },
+                                        "New blank project"
+                                    }
+                                }
+                            }
+                            section { class: "refiners-home-card",
+                                h3 { style: "margin: 0 0 6px; font-size: 0.95rem;", "Open or restore" }
+                                p { style: "{HINT_STYLE} margin: 0 0 10px;",
+                                    "Open a saved JSON project, restore a .tar.gz project archive, or pick a saved OPFS project."
+                                }
+                                div { style: "display: flex; gap: 6px; flex-wrap: wrap;",
+                                    button {
+                                        r#type: "button",
+                                        style: "{APP_BUTTON_STYLE}",
+                                        onclick: move |_| home_pillar.set(state::HomePillar::Open),
+                                        "Saved projects ({projects().len()})"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        style: "{APP_BUTTON_STYLE}",
+                                        onclick: move |_| {
+                                            if let Some(el) = web_sys::window()
+                                                .and_then(|w| w.document())
+                                                .and_then(|d| d.get_element_by_id("project-file-input"))
+                                                .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                            {
+                                                el.click();
+                                            }
+                                        },
+                                        "Open from file"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        style: "{APP_BUTTON_STYLE}",
+                                        onclick: move |_| {
+                                            if let Some(el) = web_sys::window()
+                                                .and_then(|w| w.document())
+                                                .and_then(|d| d.get_element_by_id("archive-file-input"))
+                                                .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                            {
+                                                el.click();
+                                            }
+                                        },
+                                        "Restore archive (.tar.gz)"
+                                    }
+                                }
+                            }
+                            section { class: "refiners-home-card",
+                                h3 { style: "margin: 0 0 6px; font-size: 0.95rem;", "Server (1M+ rows)" }
+                                p { style: "{HINT_STYLE} margin: 0 0 8px;",
+                                    "Connect to a local loopback refiners-srv to browse and edit up to 1M rows one page at a time. Token stays in memory only."
+                                }
+                                div { style: "display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 6px;",
+                                    input {
+                                        r#type: "text",
+                                        aria_label: "Loopback server URL",
+                                        placeholder: "http://127.0.0.1:3333",
+                                        value: "{srv_url()}",
+                                        style: "flex: 1 1 160px; min-width: 140px; font-size: 0.82rem;",
+                                        oninput: move |e| srv_url.set(e.value()),
+                                    }
+                                    input {
+                                        r#type: "password",
+                                        aria_label: "Session bearer token",
+                                        placeholder: "Session token",
+                                        autocomplete: "off",
+                                        value: "{srv_token()}",
+                                        style: "flex: 1 1 140px; min-width: 120px; font-size: 0.82rem;",
+                                        oninput: move |e| srv_token.set(e.value()),
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        style: "{APP_BUTTON_STYLE}",
+                                        disabled: srv_busy(),
+                                        onclick: move |_| {
+                                            let url = srv_url();
+                                            let tok = srv_token();
+                                            srv_busy.set(true);
+                                            srv_msg.set("Connecting…".to_string());
+                                            spawn(async move {
+                                                match crate::srv_client::srv_list_projects(&url, &tok).await {
+                                                    Ok(list) => {
+                                                        let n = list.len();
+                                                        srv_projects.set(list);
+                                                        srv_msg.set(format!("Connected — {n} project(s) available."));
+                                                    }
+                                                    Err(e) => {
+                                                        srv_projects.set(Vec::new());
+                                                        srv_msg.set(format!("Error: {e}"));
+                                                    }
+                                                }
+                                                srv_busy.set(false);
+                                            });
+                                        },
+                                        "Connect"
+                                    }
+                                }
+                                if !srv_msg().is_empty() {
+                                    p { role: "status", style: "{HINT_STYLE} margin: 0 0 6px;", "{srv_msg()}" }
+                                }
+                                if !srv_projects().is_empty() {
+                                    div { style: "display: flex; gap: 6px; flex-wrap: wrap;",
+                                        for p in srv_projects().into_iter() {
+                                            button {
+                                                key: "{p.name}",
+                                                r#type: "button",
+                                                style: "{APP_BUTTON_STYLE}",
+                                                onclick: {
+                                                    let p_name = p.name.clone();
+                                                    let p_rows = p.rows;
+                                                    move |_| {
+                                                        let Ok(base) = crate::srv_client::vld_loopback_srv_url(&srv_url()) else {
+                                                            srv_msg.set("Error: invalid loopback server URL".into());
+                                                            return;
+                                                        };
+                                                        let tok = srv_token();
+                                                        import_file_name.set(format!("{} (server)", p_name));
+                                                        let mut vs = view_state();
+                                                        vs.page = 0;
+                                                        vs.filter = None;
+                                                        vs.extra_filters.clear();
+                                                        vs.clear_sort();
+                                                        view_state.set(vs);
+                                                        srv_session.set(Some(crate::srv_client::SrvSession {
+                                                            base_url: base,
+                                                            token: tok,
+                                                            project: p_name.clone(),
+                                                            total_rows: p_rows,
+                                                            columns: Vec::new(),
+                                                            row_indices: Vec::new(),
+                                                            sort_col: None,
+                                                            sort_dir: "asc",
+                                                        }));
+                                                        let next = srv_fetch_rev().wrapping_add(1);
+                                                        srv_fetch_rev.set(next);
+                                                        main_tab.set(state::MainTab::Data);
+                                                        home_open.set(false);
+                                                    }
+                                                },
+                                                "{p.name} ({state::format_count(p.rows)} rows)"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if home_pillar() == state::HomePillar::Open {
+                        section { class: "refiners-home-card",
+                            div { style: "display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;",
+                                h3 { style: "margin: 0; font-size: 0.95rem;", "Saved projects" }
+                                button {
+                                    r#type: "button",
+                                    style: "{APP_BUTTON_STYLE}",
+                                    disabled: projects_busy(),
+                                    onclick: move |_| async move {
+                                        projects_busy.set(true);
+                                        refresh_projects(projects, projects_status, projects_status_is_error).await;
+                                        projects_busy.set(false);
+                                    },
+                                    "Refresh"
+                                }
+                                if !duckdb_available() {
+                                    button {
+                                        r#type: "button",
+                                        style: "{APP_BUTTON_STYLE}",
+                                        disabled: projects_busy(),
+                                        onclick: move |_| async move {
+                                            projects_busy.set(true);
+                                            match crate::duckdb::init().await {
+                                                Ok(()) => {
+                                                    duckdb_available.set(true);
+                                                    projects_status.set("DuckDB engine initialized".to_string());
+                                                    projects_status_is_error.set(false);
+                                                }
+                                                Err(err) => {
+                                                    projects_status.set(format!("DuckDB init failed: {err}"));
+                                                    projects_status_is_error.set(true);
+                                                }
+                                            }
+                                            projects_busy.set(false);
+                                        },
+                                        "Enable DuckDB"
+                                    }
+                                }
+                                span { style: "flex: 1;" }
+                                button {
+                                    r#type: "button",
+                                    style: "{APP_BUTTON_STYLE}",
+                                    onclick: move |_| {
+                                        if let Some(el) = web_sys::window()
+                                            .and_then(|w| w.document())
+                                            .and_then(|d| d.get_element_by_id("project-file-input"))
+                                            .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                        {
+                                            el.click();
+                                        }
+                                    },
+                                    "Open from file"
+                                }
+                                button {
+                                    r#type: "button",
+                                    style: "{APP_BUTTON_STYLE}",
+                                    onclick: move |_| {
+                                        if let Some(el) = web_sys::window()
+                                            .and_then(|w| w.document())
+                                            .and_then(|d| d.get_element_by_id("archive-file-input"))
+                                            .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                        {
+                                            el.click();
+                                        }
+                                    },
+                                    "Restore archive"
+                                }
+                            }
+                            p { style: "{HINT_STYLE} margin: 0 0 8px;", "{projects_status}" }
+                            if projects().is_empty() {
+                                p { style: "{HINT_STYLE}", "No saved OPFS projects yet. Import a file or open a project archive." }
+                            } else {
+                                {project_rows.into_iter()}
+                            }
+                        }
+                    }
+                    section { class: "refiners-home-card", style: "margin-top: 12px;",
+                        div { style: "display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;",
+                            h3 { style: "margin: 0; font-size: 0.95rem;", "Personas" }
+                            span {
+                                class: "refiners-chip",
+                                style: "cursor: default; font-size: 0.74rem; font-variant-numeric: tabular-nums;",
+                                title: "Each persona enables a distinct default set of modules; all toggles remain customizable",
+                                "{persona_snapshot.active} · {persona_enabled_cnt}/{persona_total_cnt} modules"
+                            }
+                            span { style: "flex: 1;" }
+                            button {
+                                r#type: "button",
+                                style: "{APP_BUTTON_STYLE}",
+                                title: "Create or customize a persona with any combination of modules",
+                                onclick: move |_| {
+                                    custom_persona_open.set(!custom_persona_open());
+                                    custom_persona_msg.set(String::new());
+                                },
+                                if custom_persona_open() { "Close builder" } else { "Customize modules" }
+                            }
+                        }
+                        if !custom_persona_chips.is_empty() {
+                            div { style: "display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 8px;",
+                                span { style: "{HINT_STYLE}", "Saved:" }
+                                {custom_persona_chips.into_iter()}
+                            }
+                        }
+                        if custom_persona_open() {
+                            div { style: "border: 1px solid var(--border); border-radius: var(--radius-control, 6px); padding: 10px; margin-bottom: 10px; background: var(--bg);",
+                                div { style: "display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px;",
+                                    input {
+                                        r#type: "text",
+                                        aria_label: "Custom persona name",
+                                        placeholder: "Persona name (e.g. Audit)",
+                                        style: "min-width: 180px; font-size: 0.84rem; padding: 3px 8px;",
+                                        value: "{custom_persona_name}",
+                                        oninput: move |evt| custom_persona_name.set(evt.value()),
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "refiners-btn-primary",
+                                        style: "{APP_BUTTON_STYLE}",
+                                        onclick: move |_| {
+                                            let toggles = custom_persona_toggles();
+                                            let mut list = custom_personas();
+                                            match state::add_custom_persona(&mut list, &custom_persona_name(), toggles.clone()) {
+                                                Ok(saved_name) => {
+                                                    let mut cur = persona_state();
+                                                    cur.active = state::CUSTOM_PERSONA.to_string();
+                                                    cur.toggles = toggles;
+                                                    let entries = state::persona_state_to_settings(&cur);
+                                                    persona_state.set(cur);
+                                                    let entries: BTreeMap<String, String> = entries.into_iter().collect();
+                                                    let _ = queue_settings_update(settings_sender, entries, None);
+                                                    custom_personas.set(list);
+                                                    custom_persona_name.set(String::new());
+                                                    custom_persona_msg.set(format!("Saved & activated '{saved_name}'"));
+                                                    custom_persona_open.set(false);
+                                                    status.set(format!("Persona: {saved_name}"));
+                                                    status_is_error.set(false);
+                                                }
+                                                Err(err) => custom_persona_msg.set(err),
+                                            }
+                                        },
+                                        "Save & activate"
+                                    }
+                                    if !custom_persona_msg().is_empty() {
+                                        span { style: "{HINT_STYLE}", "{custom_persona_msg}" }
+                                    }
+                                }
+                                div { style: "display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 4px;",
+                                    {custom_mod_checks.into_iter()}
+                                }
+                            }
+                        }
+                        div { style: "display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap;",
+                            div { class: "refiners-persona-combo", style: "{combo_width_style}",
+                                input {
+                                    id: "home-persona-input",
+                                    r#type: "text",
+                                    role: "combobox",
+                                    aria_label: "Persona (optional)",
+                                    aria_expanded: "{persona_combo_is_open}",
+                                    aria_controls: "home-persona-listbox",
+                                    aria_autocomplete: "list",
+                                    aria_activedescendant: "{persona_active_descendant}",
+                                    autocomplete: "off",
+                                    placeholder: "Type to filter personas (e.g. Librarian, SQL)…",
+                                    title: "Type to filter 16 domain presets plus Custom; Arrow keys to navigate, Enter to select, Escape to clear",
+                                    style: "width: 100%; box-sizing: border-box; font-size: 0.86rem; padding: 6px 10px; min-height: 32px;",
+                                    value: "{persona_query_now}",
+                                    onfocus: move |_| persona_combo_open.set(true),
+                                    onblur: move |_| persona_combo_open.set(false),
+                                    oninput: move |evt| {
+                                        persona_query.set(evt.value());
+                                        persona_combo_open.set(true);
+                                        persona_combo_idx.set(0);
+                                    },
+                                    onkeydown: move |evt| {
+                                        if evt.is_composing() {
+                                            return;
+                                        }
+                                        let matches = &persona_matches_for_key;
+                                        let len = matches.len();
+                                        match evt.key() {
+                                            Key::ArrowDown => {
+                                                evt.prevent_default();
+                                                persona_combo_open.set(true);
+                                                if len > 0 {
+                                                    let next = (*persona_combo_idx.peek() + 1) % len;
+                                                    persona_combo_idx.set(next);
+                                                }
+                                            }
+                                            Key::ArrowUp => {
+                                                evt.prevent_default();
+                                                persona_combo_open.set(true);
+                                                if len > 0 {
+                                                    let cur = *persona_combo_idx.peek();
+                                                    let prev = if cur == 0 { len - 1 } else { cur - 1 };
+                                                    persona_combo_idx.set(prev);
+                                                }
+                                            }
+                                            Key::Enter => {
+                                                if len > 0 {
+                                                    evt.prevent_default();
+                                                    let idx = (*persona_combo_idx.peek()).min(len - 1);
+                                                    let chosen = matches[idx];
+                                                    let mut cur = persona_state();
+                                                    if state::set_active_persona(&mut cur, chosen).is_ok() {
+                                                        let entries = state::persona_state_to_settings(&cur);
+                                                        persona_state.set(cur);
+                                                        let entries: BTreeMap<String, String> = entries.into_iter().collect();
+                                                        let _ = queue_settings_update(settings_sender, entries, None);
+                                                        persona_query.set(chosen.to_string());
+                                                        persona_combo_open.set(false);
+                                                        persona_combo_idx.set(0);
+                                                        status.set(format!("Persona: {chosen}"));
+                                                        status_is_error.set(false);
+                                                    }
+                                                }
+                                            }
+                                            Key::Escape => {
+                                                evt.stop_propagation();
+                                                if !persona_query.peek().is_empty() {
+                                                    persona_query.set(String::new());
+                                                    persona_combo_idx.set(0);
+                                                }
+                                                persona_combo_open.set(false);
+                                            }
+                                            _ => {}
+                                        }
+                                    },
+                                }
+                                if persona_combo_is_open {
+                                    ul {
+                                        id: "home-persona-listbox",
+                                        role: "listbox",
+                                        aria_label: "Matching personas",
+                                        class: "refiners-persona-listbox",
+                                        style: "max-height: {listbox_max_h};",
+                                        if persona_match_cnt == 0 {
+                                            li { style: "padding: 6px 9px; font-size: 0.82rem; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 8px;",
+                                                span { "No matching personas." }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "refiners-link-btn",
+                                                    onmousedown: move |evt| evt.prevent_default(),
+                                                    onclick: move |_| {
+                                                        let mut cur = persona_state();
+                                                        if state::set_active_persona(&mut cur, state::CUSTOM_PERSONA).is_ok() {
+                                                            let entries = state::persona_state_to_settings(&cur);
+                                                            persona_state.set(cur);
+                                                            let entries: BTreeMap<String, String> = entries.into_iter().collect();
+                                                            let _ = queue_settings_update(settings_sender, entries, None);
+                                                            persona_query.set(String::new());
+                                                            persona_combo_open.set(false);
+                                                            custom_persona_open.set(true);
+                                                        }
+                                                    },
+                                                    "Use Custom"
+                                                }
+                                            }
+                                        } else {
+                                            {home_persona_options.into_iter()}
+                                        }
+                                    }
+                                }
+                            }
+                            span {
+                                role: "status",
+                                aria_live: "polite",
+                                style: "{HINT_STYLE} align-self: center; font-variant-numeric: tabular-nums;",
+                                if persona_query_now.trim().is_empty() {
+                                    "16 presets + Custom"
+                                } else {
+                                    "{persona_match_cnt} match(es)"
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
             // ---- main split ----
             div { class: "refiners-main", style: "{main_style}",
                 // left: facet panel
                 aside { class: "refiners-sidebar", aria_label: "Facets, clustering, and projects", style: "{left_style}",
-                    div { class: "refiners-tabs", role: "tablist", aria_label: "Sidebar views",
+                    div {
+                        class: "refiners-tabs",
+                        role: "tablist",
+                        aria_label: "Sidebar views",
+                        onkeydown: handle_tablist_keydown,
                         if facets_visible {
                             button {
                                 class: "refiners-tab",
@@ -3585,11 +5797,7 @@ pub fn app() -> Element {
                                     style: "{APP_BUTTON_STYLE}",
                                     disabled: undo_disabled,
                                     onclick: move |_| {
-                                        let msg = state::undo(&mut grid.write(), &mut history.write());
-                                        let is_err = msg.starts_with("nothing");
-                                        if !is_err {
-                                            clamp_after_history_change(&grid.read(), load_targets);
-                                        }
+                                        let (msg, is_err) = perform_undo(grid, history, load_targets);
                                         status.set(msg);
                                         status_is_error.set(is_err);
                                     },
@@ -3599,27 +5807,84 @@ pub fn app() -> Element {
                                     style: "{APP_BUTTON_STYLE}",
                                     disabled: redo_disabled,
                                     onclick: move |_| {
-                                        let msg = state::redo(&mut grid.write(), &mut history.write());
-                                        let is_err = msg.starts_with("nothing");
-                                        if !is_err {
-                                            clamp_after_history_change(&grid.read(), load_targets);
-                                        }
+                                        let (msg, is_err) = perform_redo(grid, history, load_targets);
                                         status.set(msg);
                                         status_is_error.set(is_err);
                                     },
                                     "Redo ({history_future_count})"
                                 }
                             }
-                            if history_past_labels.is_empty() {
-                                p { style: "{HINT_STYLE}", "0. Create project (no edits yet)." }
-                            } else {
-                                ol { style: "margin: 0; padding-left: 18px; font-size: 0.8rem; max-height: 360px; overflow-y: auto;",
-                                    for (idx, lbl) in history_past_labels.iter().enumerate() {
-                                        li { key: "{idx}", style: "padding: 3px 0; border-bottom: 1px solid var(--border); word-break: break-word;", "{lbl}" }
+                            ol { style: "list-style: none; margin: 0; padding: 0; font-size: 0.8rem; max-height: 360px; overflow-y: auto;",
+                                li { key: "origin", style: "padding: 2px 0; border-bottom: 1px solid var(--border);",
+                                    button {
+                                        r#type: "button",
+                                        style: if history_past_count == 0 {
+                                            "display: block; width: 100%; text-align: left; background: transparent; border: none; padding: 2px 4px; font: inherit; font-weight: 600; color: var(--text); cursor: default; word-break: break-word;"
+                                        } else {
+                                            "display: block; width: 100%; text-align: left; background: transparent; border: none; padding: 2px 4px; font: inherit; color: var(--accent); cursor: pointer; word-break: break-word;"
+                                        },
+                                        disabled: history_past_count == 0,
+                                        title: "Revert to initial state (no edits)",
+                                        onclick: move |_| {
+                                            apply_history_revert(
+                                                grid,
+                                                history,
+                                                load_targets,
+                                                status,
+                                                status_is_error,
+                                                0,
+                                            );
+                                        },
+                                        "0. Create project"
+                                    }
+                                }
+                                for (idx, lbl) in history_past_labels.iter().enumerate() {
+                                    li { key: "p-{idx}", style: "padding: 2px 0; border-bottom: 1px solid var(--border);",
+                                        button {
+                                            r#type: "button",
+                                            style: if idx + 1 == history_past_count {
+                                                "display: block; width: 100%; text-align: left; background: transparent; border: none; padding: 2px 4px; font: inherit; font-weight: 600; color: var(--text); cursor: default; word-break: break-word;"
+                                            } else {
+                                                "display: block; width: 100%; text-align: left; background: transparent; border: none; padding: 2px 4px; font: inherit; color: var(--text); cursor: pointer; word-break: break-word;"
+                                            },
+                                            disabled: idx + 1 == history_past_count,
+                                            title: "Click to revert to this step",
+                                            onclick: move |_| {
+                                                apply_history_revert(
+                                                    grid,
+                                                    history,
+                                                    load_targets,
+                                                    status,
+                                                    status_is_error,
+                                                    idx + 1,
+                                                );
+                                            },
+                                            "{lbl}"
+                                        }
+                                    }
+                                }
+                                for (f_idx, lbl) in history_future_labels.iter().enumerate() {
+                                    li { key: "f-{f_idx}", style: "padding: 2px 0; border-bottom: 1px solid var(--border); opacity: 0.72; font-style: italic;",
+                                        button {
+                                            r#type: "button",
+                                            style: "display: block; width: 100%; text-align: left; background: transparent; border: none; padding: 2px 4px; font: inherit; color: var(--muted); cursor: pointer; word-break: break-word;",
+                                            title: "Click to redo to this step",
+                                            onclick: move |_| {
+                                                apply_history_revert(
+                                                    grid,
+                                                    history,
+                                                    load_targets,
+                                                    status,
+                                                    status_is_error,
+                                                    history_past_count + f_idx + 1,
+                                                );
+                                            },
+                                            "{lbl}"
+                                        }
                                     }
                                 }
                             }
-                            p { style: "{HINT_STYLE} margin-top: 8px;", "Use Workspace ▾ to Extract, Apply, or Clear history JSON." }
+                            p { style: "{HINT_STYLE} margin-top: 8px;", "Click any step to revert or redo directly. Use Workspace ▾ to Extract, Apply, or Clear history JSON." }
                         }
                     }
                     if facets_visible && sidebar_tab() == state::SidebarTab::Facets {
@@ -3633,19 +5898,33 @@ pub fn app() -> Element {
                                 onchange: move |evt| {
                                     if let Ok(i) = evt.value().parse::<usize>() {
                                         facet_col.set(i);
-                                        view_state.set(state::GridViewState::default());
-                                        transform_preview_rows.set(Vec::new());
-                                        transform_preview_status.set(String::new());
-                                        recon_facets.set(None);
-                                        recon_facets_status.set(String::new());
+                                        text_facet_open.set(true);
+                                        let default_vs = state::GridViewState::default();
+                                        if *view_state.peek() != default_vs {
+                                            view_state.set(default_vs);
+                                        }
+                                        if !transform_preview_rows.peek().is_empty() {
+                                            transform_preview_rows.set(Vec::new());
+                                        }
+                                        if !transform_preview_status.peek().is_empty() {
+                                            transform_preview_status.set(String::new());
+                                        }
+                                        if recon_facets.peek().is_some() {
+                                            recon_facets.set(None);
+                                        }
+                                        if !recon_facets_status.peek().is_empty() {
+                                            recon_facets_status.set(String::new());
+                                        }
                                         // #1011: the panel label belongs
                                         // to the previous column; the
                                         // value overlays are keyed by
                                         // column name so they persist
                                         // across column switches.
-                                        facet_label_input.set(String::new());
+                                        if !facet_label_input.peek().is_empty() {
+                                            facet_label_input.set(String::new());
+                                        }
                                         // #292: persist the view state.
-                                        let mode = grid.read().mode();
+                                        let mode = grid.peek().mode();
                                         persist_view_settings(settings_sender, i, mode);
                                     }
                                 },
@@ -3653,8 +5932,14 @@ pub fn app() -> Element {
                             }
                         }
                         FacetPanel {
-                            grid: grid_snapshot.clone(),
-                            col: facet_col(),
+                            grid,
+                            grid_rev,
+                            data_rev: grid_data_rev,
+                            schema_rev: grid_schema_rev,
+                            row_mark_rev: grid_row_mark_rev,
+                            col: facet_col,
+                            open_text: text_facet_open,
+                            duckdb_available: duckdb_available(),
                             // #1011: custom facet names — the panel
                             // label plus the per-value overlays keyed
                             // by column name (persisted via the OPFS
@@ -3735,6 +6020,9 @@ pub fn app() -> Element {
                                     on_error,
                                 ) {
                                     Ok(n) => {
+                                        if n > 0 {
+                                            bump_rev(grid_data_rev);
+                                        }
                                         // Remember the expression for
                                         // the show-the-code panel
                                         // (same as the transform
@@ -3762,6 +6050,87 @@ pub fn app() -> Element {
                                     }
                                 }
                             },
+                        }
+                        div { style: "{BAR_STYLE} margin-top: 6px;",
+                            button {
+                                r#type: "button",
+                                style: "{APP_BUTTON_STYLE}",
+                                onclick: move |_| {
+                                    let id = next_facet_id();
+                                    next_facet_id.set(id + 1);
+                                    let col = facet_col();
+                                    extra_facets.write().push(state::FacetConfig {
+                                        id,
+                                        col,
+                                        kind: state::FacetKind::Blank,
+                                    });
+                                },
+                                "+ Add facet"
+                            }
+                            if !extra_facets().is_empty() {
+                                button {
+                                    r#type: "button",
+                                    style: "{APP_BUTTON_STYLE}",
+                                    onclick: move |_| {
+                                        extra_facets.set(Vec::new());
+                                        let mut current = view_state();
+                                        current.extra_filters.clear();
+                                        current.page = 0;
+                                        view_state.set(current);
+                                    },
+                                    "Clear extra facets"
+                                }
+                            }
+                        }
+                        for cfg in extra_facets() {
+                            ExtraFacetCard {
+                                key: "{cfg.id}",
+                                grid,
+                                data_rev: grid_data_rev,
+                                schema_rev: grid_schema_rev,
+                                row_mark_rev: grid_row_mark_rev,
+                                config: cfg,
+                                on_update: move |updated: state::FacetConfig| {
+                                    let mut list = extra_facets.write();
+                                    if let Some(entry) = list.iter_mut().find(|e| e.id == updated.id) {
+                                        *entry = updated;
+                                    }
+                                },
+                                on_remove: move |id: u64| {
+                                    extra_facets.write().retain(|e| e.id != id);
+                                },
+                                on_filter: move |req: state::FacetFilterRequest| {
+                                    let filter = {
+                                        let g = grid.read();
+                                        state::facet_filter_from_rendered(&g, req.col, &req.rendered)
+                                    };
+                                    match filter {
+                                        Some(filter) => {
+                                            let col_name = {
+                                                let g = grid.read();
+                                                g.column_model()
+                                                    .name(req.col)
+                                                    .unwrap_or("?")
+                                                    .to_string()
+                                            };
+                                            let mut current = view_state();
+                                            current.extra_filters.retain(|f| f.col != filter.col);
+                                            current.extra_filters.push(filter);
+                                            current.page = 0;
+                                            view_state.set(current);
+                                            status.set(format!(
+                                                "AND-filtering rows where '{col_name}' = '{}'",
+                                                req.rendered
+                                            ));
+                                            status_is_error.set(false);
+                                        }
+                                        None => {
+                                            status.set("facet filter is stale; choose the value again".to_string());
+                                            status_is_error.set(true);
+                                        }
+                                    }
+                                },
+                            }
                         }
                         div { style: "{BAR_STYLE}",
                             button {
@@ -3804,8 +6173,15 @@ pub fn app() -> Element {
                                 onchange: move |evt| {
                                     if let Ok(i) = evt.value().parse::<usize>() {
                                         cluster_col.set(i);
-                                        clusters.set(Vec::new());
-                                        cluster_ran.set(false);
+                                        if !clusters.peek().is_empty() {
+                                            clusters.set(Vec::new());
+                                        }
+                                        if *cluster_ran.peek() {
+                                            cluster_ran.set(false);
+                                        }
+                                        if *cluster_disp_limit.peek() != state::CLUSTER_DISPLAY_LIMIT {
+                                            cluster_disp_limit.set(state::CLUSTER_DISPLAY_LIMIT);
+                                        }
                                     }
                                 },
                                 {cluster_col_options.into_iter()}
@@ -3814,12 +6190,20 @@ pub fn app() -> Element {
                         div { style: "{BAR_STYLE}",
                             label { "Method:" }
                             select {
+                                aria_label: "Clustering method",
                                 style: "{BUTTON_STYLE}",
                                 onchange: move |evt| {
                                     if let Some(m) = state::ClusterMethod::from_label(&evt.value()) {
                                         cluster_method.set(m);
-                                        clusters.set(Vec::new());
-                                        cluster_ran.set(false);
+                                        if !clusters.peek().is_empty() {
+                                            clusters.set(Vec::new());
+                                        }
+                                        if *cluster_ran.peek() {
+                                            cluster_ran.set(false);
+                                        }
+                                        if *cluster_disp_limit.peek() != state::CLUSTER_DISPLAY_LIMIT {
+                                            cluster_disp_limit.set(state::CLUSTER_DISPLAY_LIMIT);
+                                        }
                                     }
                                 },
                                 {cluster_method_options.into_iter()}
@@ -3832,6 +6216,7 @@ pub fn app() -> Element {
                                 label { "Separator:" }
                                 input {
                                     r#type: "text",
+                                    aria_label: "Fingerprint token separator",
                                     style: "{BUTTON_STYLE} width: 70px;",
                                     placeholder: "e.g. ,",
                                     title: "Custom fingerprint token separator (#3392); empty = default whitespace splitting",
@@ -3845,6 +6230,7 @@ pub fn app() -> Element {
                                 label { "Threshold:" }
                                 input {
                                     r#type: "text",
+                                    aria_label: "kNN distance threshold",
                                     style: "{BUTTON_STYLE} width: 60px;",
                                     placeholder: "0.25",
                                     title: "Maximum link distance for kNN clustering (0..=1); empty = default 0.25",
@@ -3854,6 +6240,7 @@ pub fn app() -> Element {
                                 label { "Block size:" }
                                 input {
                                     r#type: "text",
+                                    aria_label: "kNN blocking window size",
                                     style: "{BUTTON_STYLE} width: 50px;",
                                     placeholder: "6",
                                     title: "kNN blocking window in characters; empty = default 6",
@@ -3864,9 +6251,9 @@ pub fn app() -> Element {
                             button {
                                 style: "{APP_BUTTON_STYLE}",
                                 onclick: move |_| {
-                                    let col = cluster_col();
-                                    let method = cluster_method();
-                                    let g = grid.read();
+                                    let col = *cluster_col.peek();
+                                    let method = *cluster_method.peek();
+                                    let g = grid.peek();
                                     // Unified entry point: parses the
                                     // separator / kNN inputs and
                                     // dispatches per method.
@@ -3874,17 +6261,26 @@ pub fn app() -> Element {
                                         &g,
                                         col,
                                         method,
-                                        &cluster_separator(),
-                                        &knn_threshold_text(),
-                                        &knn_block_size_text(),
+                                        &cluster_separator.peek(),
+                                        &knn_threshold_text.peek(),
+                                        &knn_block_size_text.peek(),
                                     );
                                     match result {
                                         Ok(found) => {
                                             let n = found.len();
                                             clusters.set(found);
-                                            cluster_ran.set(true);
-                                            merge_canonical.set(BTreeMap::new());
-                                            cluster_selected.set(std::collections::BTreeSet::new());
+                                            if !*cluster_ran.peek() {
+                                                cluster_ran.set(true);
+                                            }
+                                            if !merge_canonical.peek().is_empty() {
+                                                merge_canonical.set(BTreeMap::new());
+                                            }
+                                            if !cluster_selected.peek().is_empty() {
+                                                cluster_selected.set(std::collections::BTreeSet::new());
+                                            }
+                                            if *cluster_disp_limit.peek() != state::CLUSTER_DISPLAY_LIMIT {
+                                                cluster_disp_limit.set(state::CLUSTER_DISPLAY_LIMIT);
+                                            }
                                             if n == 0 {
                                                 cluster_status.set(
                                                     "no multi-value clusters found in this column"
@@ -3893,11 +6289,17 @@ pub fn app() -> Element {
                                             } else {
                                                 cluster_status.set(format!("{n} cluster(s) found"));
                                             }
-                                            cluster_status_is_error.set(false);
+                                            if *cluster_status_is_error.peek() {
+                                                cluster_status_is_error.set(false);
+                                            }
                                         }
                                         Err(e) => {
-                                            clusters.set(Vec::new());
-                                            cluster_ran.set(true);
+                                            if !clusters.peek().is_empty() {
+                                                clusters.set(Vec::new());
+                                            }
+                                            if !*cluster_ran.peek() {
+                                                cluster_ran.set(true);
+                                            }
                                             cluster_status.set(format!("cluster failed: {e}"));
                                             cluster_status_is_error.set(true);
                                         }
@@ -3906,21 +6308,21 @@ pub fn app() -> Element {
                                 "Cluster"
                             }
                         }
-                        if !clusters().is_empty() {
+                        if cluster_cnt > 0 {
                             div { style: "{BAR_STYLE}",
                                 button {
                                     style: "{APP_BUTTON_STYLE}",
                                     onclick: move |_| {
-                                        let count = clusters().len();
+                                        let count = clusters.peek().len();
                                         let all: std::collections::BTreeSet<usize> =
                                             (0..count).collect();
-                                        if cluster_selected().len() == count {
+                                        if cluster_selected.peek().len() == count {
                                             cluster_selected.set(std::collections::BTreeSet::new());
                                         } else {
                                             cluster_selected.set(all);
                                         }
                                     },
-                                    if cluster_selected().len() == clusters().len() {
+                                    if cluster_selected.read().len() == cluster_cnt {
                                         "Select none"
                                     } else {
                                         "Select all"
@@ -3928,23 +6330,25 @@ pub fn app() -> Element {
                                 }
                                 button {
                                     style: "{APP_BUTTON_STYLE}",
-                                    disabled: cluster_selected().is_empty(),
+                                    disabled: cluster_selected.read().is_empty(),
                                     onclick: move |_| {
-                                        let current_clusters = clusters();
-                                        let chosen_map = merge_canonical();
-                                        let selected = cluster_selected();
-                                        let selections: Vec<(Cluster, String)> = selected
-                                            .iter()
-                                            .filter_map(|&idx| {
-                                                let c = current_clusters.get(idx)?;
-                                                let canonical = chosen_map
-                                                    .get(&idx)
-                                                    .cloned()
-                                                    .unwrap_or_else(|| c.representative.clone());
-                                                Some((c.clone(), canonical))
-                                            })
-                                            .collect();
-                                        let col = cluster_col();
+                                        let selections: Vec<(Cluster, String)> = {
+                                            let cur_clusters = clusters.peek();
+                                            let chosen_map = merge_canonical.peek();
+                                            let selected = cluster_selected.peek();
+                                            selected
+                                                .iter()
+                                                .filter_map(|&idx| {
+                                                    let c = cur_clusters.get(idx)?;
+                                                    let canonical = chosen_map
+                                                        .get(&idx)
+                                                        .cloned()
+                                                        .unwrap_or_else(|| c.representative.clone());
+                                                    Some((c.clone(), canonical))
+                                                })
+                                                .collect()
+                                        };
+                                        let col = *cluster_col.peek();
                                         let mut g = grid.write();
                                         let mut h = history.write();
                                         match state::merge_selected_clusters(
@@ -3954,13 +6358,16 @@ pub fn app() -> Element {
                                             &selections,
                                         ) {
                                             Ok(n) => {
+                                                if n > 0 {
+                                                    bump_rev(grid_data_rev);
+                                                }
                                                 match state::run_clustering_from_inputs(
                                                     &g,
                                                     col,
-                                                    cluster_method(),
-                                                    &cluster_separator(),
-                                                    &knn_threshold_text(),
-                                                    &knn_block_size_text(),
+                                                    *cluster_method.peek(),
+                                                    &cluster_separator.peek(),
+                                                    &knn_threshold_text.peek(),
+                                                    &knn_block_size_text.peek(),
                                                 ) {
                                                     Ok(updated) => {
                                                         let remaining = updated.len();
@@ -3969,6 +6376,12 @@ pub fn app() -> Element {
                                                         cluster_selected.set(
                                                             std::collections::BTreeSet::new(),
                                                         );
+                                                        if *cluster_disp_limit.peek()
+                                                            != state::CLUSTER_DISPLAY_LIMIT
+                                                        {
+                                                            cluster_disp_limit
+                                                                .set(state::CLUSTER_DISPLAY_LIMIT);
+                                                        }
                                                         cluster_status.set(format!(
                                                             "merged {n} cell(s) across {} selected cluster(s) as one undoable batch — {remaining} cluster(s) remaining",
                                                             selections.len()
@@ -3991,10 +6404,31 @@ pub fn app() -> Element {
                                 }
                             }
                         }
-                        if cluster_ran() && clusters().is_empty() {
+                        if cluster_ran() && cluster_cnt == 0 {
                             p { style: "{HINT_STYLE}", "(no multi-value clusters)" }
                         }
                         {cluster_rows.into_iter()}
+                        if cluster_cnt > cluster_shown {
+                            div { style: "{BAR_STYLE}",
+                                span { style: "{HINT_STYLE}",
+                                    "Showing {cluster_shown} of {cluster_cnt} clusters"
+                                }
+                                button {
+                                    style: "{APP_BUTTON_STYLE}",
+                                    onclick: move |_| {
+                                        let next = (*cluster_disp_limit.peek())
+                                            .saturating_add(state::CLUSTER_DISPLAY_LIMIT);
+                                        cluster_disp_limit.set(next);
+                                    },
+                                    "Show 50 more"
+                                }
+                                button {
+                                    style: "{APP_BUTTON_STYLE}",
+                                    onclick: move |_| cluster_disp_limit.set(cluster_cnt),
+                                    "Show all"
+                                }
+                            }
+                        }
                         p { style: "{cluster_status_style}", "{cluster_status}" }
                     }
                     }
@@ -4223,7 +6657,12 @@ pub fn app() -> Element {
                 }
                 // right: grid, transform bar, import area
                 main { id: "main-workspace", class: "refiners-content", aria_label: "Workspace", style: "{RIGHT_STYLE}",
-                    div { class: "refiners-tabs", role: "tablist", aria_label: "Workspace views",
+                    nav { aria_label: "Workspace navigation", style: "display: block;",
+                    div {
+                        class: "refiners-tabs",
+                        role: "tablist",
+                        aria_label: "Workspace views",
+                        onkeydown: handle_tablist_keydown,
                         button {
                             class: "refiners-tab",
                             role: "tab",
@@ -4314,20 +6753,21 @@ pub fn app() -> Element {
                             }
                         }
                     }
+                    }
                     if main_tab() == state::MainTab::Data {
                     div { style: "{PANEL_STYLE}",
                         div { style: "display: flex; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap;",
-                            h3 { style: "margin: 0;", "{total_row_count} rows" }
+                            h3 { style: "margin: 0; font-variant-numeric: tabular-nums;", "{state::format_count(total_row_count)} rows" }
                             span { style: "{HINT_STYLE}", "({column_names.len()} cols)" }
                             span { style: "flex: 1;" }
                             details { style: "position: relative;",
-                                summary { style: "{BUTTON_STYLE} list-style: none; cursor: pointer;", "Load sample ▾" }
-                                div { style: "position: absolute; top: calc(100% + 2px); right: 0; z-index: 35; min-width: 190px; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 4px; box-shadow: 0 4px 12px rgba(0,0,0,0.18); display: flex; flex-direction: column; gap: 2px;",
+                                summary { style: "{BUTTON_STYLE} list-style: none; cursor: pointer;", title: "Load a built-in domain sample CSV", "Load sample ▾" }
+                                div { style: "position: absolute; top: calc(100% + 4px); right: 0; z-index: 35; min-width: 196px; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-menu, 8px); padding: 5px; box-shadow: var(--shadow-menu, 0 10px 30px rgba(0,0,0,0.14)); display: flex; flex-direction: column; gap: 2px;",
                                     for sample in state::SAMPLE_DATASETS {
                                         button {
                                             key: "{sample.id}",
                                             r#type: "button",
-                                            style: "text-align: left; border: none; background: transparent; color: var(--text); padding: 5px 8px; font-size: 0.84rem; cursor: pointer; border-radius: 3px;",
+                                            style: "text-align: left; border: none; background: transparent; color: var(--text); padding: 5px 8px; font-size: 0.84rem; cursor: pointer; border-radius: 5px;",
                                             onclick: move |_| {
                                                 match state::import_text(sample.csv, state::ImportFormatKind::Csv) {
                                                     Ok(new_grid) => {
@@ -4359,54 +6799,34 @@ pub fn app() -> Element {
                         }
                         div { style: "{BAR_STYLE} font-size: 0.82rem;",
                             span { style: "{HINT_STYLE}", "Show as:" }
-                            button {
-                                class: "refiners-link-btn",
-                                "data-active": "{mode == refiners_core::GridMode::Rows}",
-                                disabled: mode == refiners_core::GridMode::Rows,
-                                onclick: move |_| {
-                                    if grid.read().mode() != refiners_core::GridMode::Rows {
-                                        state::toggle_mode(&mut grid.write());
-                                        view_state.write().page = 0;
-                                        transform_preview.set(String::new());
-                                        transform_preview_rows.set(Vec::new());
-                                        transform_preview_status.set(String::new());
-                                        status.set("mode switched to Rows".to_string());
-                                        status_is_error.set(false);
-                                        persist_view_settings(settings_sender, facet_col(), refiners_core::GridMode::Rows);
-                                    }
-                                },
-                                "rows"
-                            }
-                            button {
-                                class: "refiners-link-btn",
-                                "data-active": "{mode == refiners_core::GridMode::Records}",
-                                disabled: mode == refiners_core::GridMode::Records,
-                                onclick: move |_| {
-                                    if grid.read().mode() != refiners_core::GridMode::Records {
-                                        state::toggle_mode(&mut grid.write());
-                                        view_state.write().page = 0;
-                                        transform_preview.set(String::new());
-                                        transform_preview_rows.set(Vec::new());
-                                        transform_preview_status.set(String::new());
-                                        status.set("mode switched to Records".to_string());
-                                        status_is_error.set(false);
-                                        persist_view_settings(settings_sender, facet_col(), refiners_core::GridMode::Records);
-                                    }
-                                },
-                                "records"
+                            span { role: "group", aria_label: "Show as", style: "display: inline-flex; align-items: center;",
+                                ShowAsBar {
+                                    grid,
+                                    grid_mode,
+                                    view_state,
+                                    transform_preview,
+                                    transform_preview_rows,
+                                    transform_preview_status,
+                                    sts: status,
+                                    sts_err: status_is_error,
+                                    facet_col,
+                                    settings_sender,
+                                }
                             }
                             span { style: "{HINT_STYLE} margin-left: 8px;", "Show:" }
-                            for sz in [5usize, 10, 25, 50, 100, 500, 1000] {
+                            for sz in [5usize, 10, 25, 50, 100, 200, 500, 1000] {
                                 button {
                                     key: "{sz}",
                                     class: "refiners-link-btn",
                                     "data-active": "{view_page_size == sz}",
-                                    disabled: view_page_size == sz,
+                                    aria_pressed: "{view_page_size == sz}",
                                     onclick: move |_| {
-                                        let mut current = view_state();
-                                        current.page_size = sz;
-                                        current.page = 0;
-                                        view_state.set(current);
+                                        if view_state.peek().page_size != sz || view_state.peek().page != 0 {
+                                            let mut current = view_state();
+                                            current.page_size = sz;
+                                            current.page = 0;
+                                            view_state.set(current);
+                                        }
                                     },
                                     "{sz}"
                                 }
@@ -4418,6 +6838,7 @@ pub fn app() -> Element {
                                     onclick: move |_| {
                                         let mut current = view_state();
                                         current.filter = None;
+                                        current.extra_filters.clear();
                                         current.page = 0;
                                         view_state.set(current);
                                     },
@@ -4429,7 +6850,7 @@ pub fn app() -> Element {
                                     style: "{APP_BUTTON_STYLE}",
                                     onclick: move |_| {
                                         let mut current = view_state();
-                                        current.sort = None;
+                                        current.clear_sort();
                                         current.page = 0;
                                         view_state.set(current);
                                     },
@@ -4457,7 +6878,7 @@ pub fn app() -> Element {
                                 },
                                 "‹ previous"
                             }
-                            span { style: "{HINT_STYLE}", "{page_first_row}–{page_last_row} of {total_row_count}" }
+                            span { style: "{HINT_STYLE} font-variant-numeric: tabular-nums;", "{state::format_count(page_first_row)}–{state::format_count(page_last_row)} of {state::format_count(total_row_count)}" }
                             button {
                                 class: "refiners-link-btn",
                                 disabled: view_page_number + 1 >= view_page_count,
@@ -4478,13 +6899,132 @@ pub fn app() -> Element {
                                 },
                                 "last »"
                             }
+                            if view_page_count > 1 {
+                                span { style: "display: inline-flex; align-items: center; gap: 4px; margin-left: 6px;",
+                                    label { r#for: "grid-page-jump", style: "{HINT_STYLE}", "Page" }
+                                    input {
+                                        id: "grid-page-jump",
+                                        r#type: "number",
+                                        min: "1",
+                                        max: "{view_page_count}",
+                                        aria_label: "Jump to page number",
+                                        placeholder: "{view_page_number + 1}",
+                                        value: "{page_jump_input()}",
+                                        style: "width: 68px; font-size: 0.78rem; padding: 1px 4px; font-variant-numeric: tabular-nums;",
+                                        oninput: move |e| page_jump_input.set(e.value()),
+                                        onkeydown: move |e| {
+                                            if e.key() == Key::Enter {
+                                                if let Ok(p) = page_jump_input().trim().parse::<usize>() {
+                                                    if p >= 1 && view_page_count > 0 {
+                                                        let mut current = view_state();
+                                                        current.page = (p - 1).min(view_page_count - 1);
+                                                        view_state.set(current);
+                                                        page_jump_input.set(String::new());
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    }
+                                    span { style: "{HINT_STYLE} font-variant-numeric: tabular-nums;", "/ {state::format_count(view_page_count)}" }
+                                    button {
+                                        r#type: "button",
+                                        class: "refiners-link-btn",
+                                        onclick: move |_| {
+                                            if let Ok(p) = page_jump_input().trim().parse::<usize>() {
+                                                if p >= 1 && view_page_count > 0 {
+                                                    let mut current = view_state();
+                                                    current.page = (p - 1).min(view_page_count - 1);
+                                                    view_state.set(current);
+                                                    page_jump_input.set(String::new());
+                                                }
+                                            }
+                                        },
+                                        "Go"
+                                    }
+                                }
+                            }
+                            if srv_total_opt.is_some() {
+                                button {
+                                    r#type: "button",
+                                    style: "{APP_BUTTON_STYLE} font-size: 0.76rem; margin-left: 6px;",
+                                    title: "Disconnect from refiners-srv and clear session token from memory",
+                                    onclick: move |_| {
+                                        srv_session.set(None);
+                                        srv_token.set(String::new());
+                                        srv_projects.set(Vec::new());
+                                        srv_msg.set("Disconnected.".into());
+                                        import_file_name.set(String::new());
+                                        apply_loaded_grid(&load_targets, state::demo_grid(), History::new(), String::new());
+                                        home_open.set(true);
+                                        status.set("disconnected from refiners-srv".into());
+                                        status_is_error.set(false);
+                                    },
+                                    "Disconnect server"
+                                }
+                            }
+                        }
+                        if has_view_sort {
+                            div { style: "{BAR_STYLE} font-size: 0.8rem;",
+                                span { style: "{HINT_STYLE}", "Sort stack:" }
+                                {sort_stack_chips.into_iter()}
+                                select {
+                                    aria_label: "Add secondary sort column",
+                                    style: "font-size: 0.78rem;",
+                                    onchange: move |evt| {
+                                        if let Ok(i) = evt.value().parse::<usize>() {
+                                            secondary_sort_col.set(i);
+                                        }
+                                    },
+                                    {secondary_sort_options.into_iter()}
+                                }
+                                button {
+                                    r#type: "button",
+                                    style: "{APP_BUTTON_STYLE} font-size: 0.78rem;",
+                                    disabled: secondary_sort_disabled,
+                                    onclick: move |_| {
+                                        let width = grid.read().column_model().len();
+                                        if width == 0 {
+                                            return;
+                                        }
+                                        let col = secondary_sort_col().min(width - 1);
+                                        let mut current = view_state();
+                                        if current.push_sort_key(refiners_core::SortKey::asc(col)) {
+                                            current.page = 0;
+                                            view_state.set(current);
+                                        }
+                                    },
+                                    "+ asc"
+                                }
+                                button {
+                                    r#type: "button",
+                                    style: "{APP_BUTTON_STYLE} font-size: 0.78rem;",
+                                    disabled: secondary_sort_disabled,
+                                    onclick: move |_| {
+                                        let width = grid.read().column_model().len();
+                                        if width == 0 {
+                                            return;
+                                        }
+                                        let col = secondary_sort_col().min(width - 1);
+                                        let mut current = view_state();
+                                        if current.push_sort_key(refiners_core::SortKey::desc(col)) {
+                                            current.page = 0;
+                                            view_state.set(current);
+                                        }
+                                    },
+                                    "+ desc"
+                                }
+                            }
                         }
                         if let Some(error) = view_error {
-                            p { style: "{STATUS_ERR_STYLE}", "view failed: {error}" }
+                            p { role: "alert", style: "{STATUS_ERR_STYLE}", "view failed: {error}" }
                         }
-                        div { style: "overflow-x: auto; min-height: 460px;",
+                        div { style: "overflow-x: auto; min-height: 240px;",
                             GridView {
-                                grid: grid_snapshot.clone(),
+                                grid,
+                                data_rev: grid_data_rev,
+                                schema_rev: grid_schema_rev,
+                                row_mark_rev: grid_row_mark_rev,
+                                grid_mode,
                                 focus_cell: focus_cell(),
                                 row_indices: view_row_indices,
                                 presentation: presentation_snapshot,
@@ -4493,20 +7033,76 @@ pub fn app() -> Element {
                                         state::ColumnAction::TextFacet => {
                                             sidebar_tab.set(state::SidebarTab::Facets);
                                             facet_col.set(col);
-                                            facet_label_input.set(String::new());
-                                            recon_facets.set(None);
-                                            let mut current = view_state();
-                                            current.filter = None;
-                                            current.page = 0;
-                                            view_state.set(current);
-                                            transform_preview_rows.set(Vec::new());
-                                            transform_preview_status.set(String::new());
+                                            text_facet_open.set(true);
+                                            if !facet_label_input.peek().is_empty() {
+                                                facet_label_input.set(String::new());
+                                            }
+                                            if recon_facets.peek().is_some() {
+                                                recon_facets.set(None);
+                                            }
+                                            let needs_reset = {
+                                                let vs = view_state.peek();
+                                                vs.filter.is_some() || vs.page != 0
+                                            };
+                                            if needs_reset {
+                                                let mut current = view_state.write();
+                                                current.filter = None;
+                                                current.page = 0;
+                                            }
+                                            if !transform_preview_rows.peek().is_empty() {
+                                                transform_preview_rows.set(Vec::new());
+                                            }
+                                            if !transform_preview_status.peek().is_empty() {
+                                                transform_preview_status.set(String::new());
+                                            }
                                         }
                                         state::ColumnAction::Transform => {
                                             main_tab.set(state::MainTab::Transform);
                                             transform_col.set(col);
                                             transform_preview_rows.set(Vec::new());
                                             transform_preview_status.set(String::new());
+                                        }
+                                        state::ColumnAction::CommonTransform(transform) => {
+                                            let label = transform.label();
+                                            let mut g = grid.write();
+                                            let mut h = history.write();
+                                            let result = state::grid_view_row_indices(&g, &view_state())
+                                                .and_then(|rows| {
+                                                    state::apply_common_transform_to_rows(
+                                                        &mut g,
+                                                        &mut h,
+                                                        col,
+                                                        transform,
+                                                        &rows,
+                                                    )
+                                                });
+                                            match result {
+                                                Ok(n) => {
+                                                    if n > 0 {
+                                                        bump_rev(grid_data_rev);
+                                                    }
+                                                    let col_name = g
+                                                        .column_model()
+                                                        .names()
+                                                        .get(col)
+                                                        .cloned()
+                                                        .unwrap_or_default();
+                                                    last_expression.set(Some((
+                                                        format!(
+                                                            "common transform '{label}' on column '{col_name}' (GREL equivalent)"
+                                                        ),
+                                                        transform.grel_equivalent().to_string(),
+                                                    )));
+                                                    status.set(format!(
+                                                        "applied '{label}' to {n} cell(s) in column {col}"
+                                                    ));
+                                                    status_is_error.set(false);
+                                                }
+                                                Err(e) => {
+                                                    status.set(format!("transform failed: {e}"));
+                                                    status_is_error.set(true);
+                                                }
+                                            }
                                         }
                                         state::ColumnAction::Cluster => {
                                             sidebar_tab.set(state::SidebarTab::Cluster);
@@ -4517,22 +7113,38 @@ pub fn app() -> Element {
                                             col_op_col.set(col);
                                         }
                                         state::ColumnAction::SortAscending => {
-                                            let mut current = view_state();
-                                            current.sort = Some(refiners_core::SortKey::asc(col));
-                                            current.page = 0;
-                                            view_state.set(current);
+                                            let key = refiners_core::SortKey::asc(col);
+                                            let mut current = view_state.peek().clone();
+                                            if current.sort != Some(key)
+                                                || !current.extra_sorts.is_empty()
+                                                || current.page != 0
+                                            {
+                                                current.sort = Some(key);
+                                                current.extra_sorts.clear();
+                                                current.page = 0;
+                                                view_state.set(current);
+                                            }
                                         }
                                         state::ColumnAction::SortDescending => {
-                                            let mut current = view_state();
-                                            current.sort = Some(refiners_core::SortKey::desc(col));
-                                            current.page = 0;
-                                            view_state.set(current);
+                                            let key = refiners_core::SortKey::desc(col);
+                                            let mut current = view_state.peek().clone();
+                                            if current.sort != Some(key)
+                                                || !current.extra_sorts.is_empty()
+                                                || current.page != 0
+                                            {
+                                                current.sort = Some(key);
+                                                current.extra_sorts.clear();
+                                                current.page = 0;
+                                                view_state.set(current);
+                                            }
                                         }
                                         state::ColumnAction::ClearSort => {
-                                            let mut current = view_state();
-                                            current.sort = None;
-                                            current.page = 0;
-                                            view_state.set(current);
+                                            let mut current = view_state.peek().clone();
+                                            if current.has_any_sort() || current.page != 0 {
+                                                current.clear_sort();
+                                                current.page = 0;
+                                                view_state.set(current);
+                                            }
                                         }
                                         state::ColumnAction::TextFilter => {
                                             main_tab.set(state::MainTab::Search);
@@ -4549,23 +7161,87 @@ pub fn app() -> Element {
                                     }
                                 },
                                 on_cell_edit: move |req: state::CellEditRequest| {
+                                    if let Some(sess) = srv_session.peek().clone() {
+                                        let Some(&global_row) = sess.row_indices.get(req.row) else {
+                                            set_sts(status, status_is_error, "server row index missing for edit".into(), true);
+                                            return;
+                                        };
+                                        let val = match state::parse_typed_cell_value(&req.value, req.value_type) {
+                                            Ok(v) => v,
+                                            Err(e) => {
+                                                set_sts(status, status_is_error, format!("edit error: {e}"), true);
+                                                return;
+                                            }
+                                        };
+                                        let col = req.col;
+                                        let type_label = req.value_type.label();
+                                        spawn(async move {
+                                            match crate::srv_client::srv_set_cell(
+                                                &sess.base_url,
+                                                &sess.token,
+                                                &sess.project,
+                                                global_row,
+                                                col,
+                                                &val,
+                                            )
+                                            .await
+                                            {
+                                                Ok(()) => {
+                                                    let next = srv_fetch_rev().wrapping_add(1);
+                                                    srv_fetch_rev.set(next);
+                                                    set_sts(
+                                                        status,
+                                                        status_is_error,
+                                                        format!("edited server row {global_row}, column {col} ({type_label})"),
+                                                        false,
+                                                    );
+                                                }
+                                                Err(e) => set_sts(
+                                                    status,
+                                                    status_is_error,
+                                                    format!("server edit failed: {e}"),
+                                                    true,
+                                                ),
+                                            }
+                                        });
+                                        return;
+                                    }
                                     let mut g = grid.write();
                                     let mut h = history.write();
-                                    match state::apply_cell_edit_text(
+                                    match state::apply_cell_edit_typed(
                                         &mut g,
                                         &mut h,
                                         req.row,
                                         req.col,
                                         &req.value,
+                                        req.value_type,
                                     ) {
                                         Ok(changed) => {
-                                            clusters.set(Vec::new());
-                                            cluster_ran.set(false);
-                                            recon_facets.set(None);
-                                            transform_preview_rows.set(Vec::new());
-                                            transform_preview_status.set(String::new());
+                                            if changed {
+                                                bump_rev(grid_data_rev);
+                                            }
+                                            if !clusters.peek().is_empty() {
+                                                clusters.set(Vec::new());
+                                            }
+                                            if *cluster_ran.peek() {
+                                                cluster_ran.set(false);
+                                            }
+                                            if recon_facets.peek().is_some() {
+                                                recon_facets.set(None);
+                                            }
+                                            if !transform_preview_rows.peek().is_empty() {
+                                                transform_preview_rows.set(Vec::new());
+                                            }
+                                            if !transform_preview_status.peek().is_empty() {
+                                                transform_preview_status.set(String::new());
+                                            }
                                             status.set(if changed {
-                                                format!("edited cell at row {}, column {}", req.row, req.col)
+                                                format!(
+                                                    "edited cell at row {}, column {} ({})",
+                                                    req.row,
+                                                    req.col,
+                                                    req.value_type.label()
+                                                )
                                             } else {
                                                 "cell unchanged; no history recorded".to_string()
                                             });
@@ -4573,6 +7249,102 @@ pub fn app() -> Element {
                                         }
                                         Err(e) => {
                                             status.set(format!("cell edit failed: {e}"));
+                                            status_is_error.set(true);
+                                        }
+                                    }
+                                },
+                                on_cell_edit_all: move |req: state::CellEditRequest| {
+                                    let mut g = grid.write();
+                                    let mut h = history.write();
+                                    let old_val = g
+                                        .row(req.row)
+                                        .ok()
+                                        .and_then(|r| r.get(req.col))
+                                        .map(|c| c.value().clone());
+                                    let Some(old_val) = old_val else {
+                                        status.set("apply-all failed: cell out of bounds".to_string());
+                                        status_is_error.set(true);
+                                        return;
+                                    };
+                                    match state::parse_typed_cell_value(&req.value, req.value_type)
+                                        .and_then(|new_val| {
+                                            state::apply_identical_cell_edit(
+                                                &mut g, &mut h, req.col, &old_val, new_val,
+                                            )
+                                        }) {
+                                        Ok(n) => {
+                                            if n > 0 {
+                                                bump_rev(grid_data_rev);
+                                            }
+                                            if !clusters.peek().is_empty() {
+                                                clusters.set(Vec::new());
+                                            }
+                                            if *cluster_ran.peek() {
+                                                cluster_ran.set(false);
+                                            }
+                                            if recon_facets.peek().is_some() {
+                                                recon_facets.set(None);
+                                            }
+                                            if !transform_preview_rows.peek().is_empty() {
+                                                transform_preview_rows.set(Vec::new());
+                                            }
+                                            if !transform_preview_status.peek().is_empty() {
+                                                transform_preview_status.set(String::new());
+                                            }
+                                            status.set(if n > 0 {
+                                                format!(
+                                                    "updated {n} identical cell(s) in column {} ({})",
+                                                    req.col,
+                                                    req.value_type.label()
+                                                )
+                                            } else {
+                                                "no matching cells changed; no history recorded".to_string()
+                                            });
+                                            status_is_error.set(false);
+                                        }
+                                        Err(e) => {
+                                            status.set(format!("apply-all failed: {e}"));
+                                            status_is_error.set(true);
+                                        }
+                                    }
+                                },
+                                on_recon_pick: move |req: state::ReconPickRequest| {
+                                    let mut g = grid.write();
+                                    let mut h = history.write();
+                                    match state::apply_recon_candidate_pick(
+                                        &mut g,
+                                        &mut h,
+                                        req.row,
+                                        req.col,
+                                        req.candidate_id.as_deref(),
+                                    ) {
+                                        Ok(changed) => {
+                                            if changed {
+                                                bump_rev(grid_data_rev);
+                                            }
+                                            if recon_facets.peek().is_some() {
+                                                recon_facets.set(None);
+                                            }
+                                            status.set(if changed {
+                                                match req.candidate_id {
+                                                    Some(id) => format!(
+                                                        "matched row {}, column {} to '{id}'",
+                                                        req.row + 1,
+                                                        req.col
+                                                    ),
+                                                    None => format!(
+                                                        "cleared match at row {}, column {}",
+                                                        req.row + 1,
+                                                        req.col
+                                                    ),
+                                                }
+                                            } else {
+                                                "reconciliation match unchanged".to_string()
+                                            });
+                                            status_is_error.set(false);
+                                        }
+                                        Err(e) => {
+                                            status.set(format!("reconciliation pick failed: {e}"));
                                             status_is_error.set(true);
                                         }
                                     }
@@ -4585,9 +7357,9 @@ pub fn app() -> Element {
                                         state::toggle_row_flag(&mut g, row_idx)
                                     };
                                     if let Some(val) = changed {
+                                        bump_rev(grid_row_mark_rev);
                                         let kind = if is_star { "starred" } else { "flagged" };
-                                        status.set(format!("row {} {kind}={val}", row_idx + 1));
-                                        status_is_error.set(false);
+                                        set_sts(status, status_is_error, format!("row {} {kind}={val}", row_idx + 1), false);
                                     }
                                 },
                             }
@@ -4596,37 +7368,397 @@ pub fn app() -> Element {
                     }
                     // ---- column profiling panel:
                     // per-column quality statistics for the current
-                    // grid; shares the facets module gate ----
+                    // grid; gated separately from facets and computed
+                    // lazily when expanded ----
                     if profiling_visible && main_tab() == state::MainTab::Transform {
                     div { style: "{PANEL_STYLE}",
-                        h3 { title: "Per-column quality statistics, recomputed on grid change; non-mutating", "Profiling" }
-                        if !profiles_error.is_empty() {
-                            p { style: "{STATUS_ERR_STYLE}", "profiling failed: {profiles_error}" }
+                        div { style: "{BAR_STYLE}",
+                            h3 { style: "margin: 0;", title: "Per-column quality statistics, computed lazily when opened and recomputed on grid change; non-mutating", "Profiling" }
+                            button {
+                                style: "{APP_BUTTON_STYLE}",
+                                onclick: move |_| profiling_open.set(!profiling_open()),
+                                "{profiling_toggle_label}"
+                            }
                         }
-                        if has_profiles {
-                            p { style: "{HINT_STYLE}", "{profiles_summary}" }
-                            div { style: "overflow-x: auto;",
-                                table { style: "border-collapse: collapse;",
-                                    thead {
-                                        tr {
-                                            th { style: "{PROFILE_HEAD_STYLE}", "Column" }
-                                            th { style: "{PROFILE_HEAD_STYLE}", "Type" }
-                                            th { style: "{PROFILE_HEAD_STYLE}", "Null" }
-                                            th { style: "{PROFILE_HEAD_STYLE}", "Blank" }
-                                            th { style: "{PROFILE_HEAD_STYLE}", "Error" }
-                                            th { style: "{PROFILE_HEAD_STYLE}", "Distinct" }
-                                            th { style: "{PROFILE_HEAD_STYLE}", "Top values" }
-                                            th { style: "{PROFILE_HEAD_STYLE}", "Numeric" }
+                        if profiling_open_snapshot {
+                            if !profiles_error.is_empty() {
+                                p { role: "alert", style: "{STATUS_ERR_STYLE}", "profiling failed: {profiles_error}" }
+                            }
+                            if has_profiles {
+                                p { style: "{HINT_STYLE}", "{profiles_summary}" }
+                                div { style: "overflow-x: auto;",
+                                    table { aria_label: "Column profiling statistics", style: "border-collapse: collapse;",
+                                        thead {
+                                            tr {
+                                                th { scope: "col", style: "{PROFILE_HEAD_STYLE}", "Column" }
+                                                th { scope: "col", style: "{PROFILE_HEAD_STYLE}", "Type" }
+                                                th { scope: "col", style: "{PROFILE_HEAD_STYLE}", "Unicode" }
+                                                th { scope: "col", style: "{PROFILE_HEAD_STYLE}", "Null" }
+                                                th { scope: "col", style: "{PROFILE_HEAD_STYLE}", "Blank" }
+                                                th { scope: "col", style: "{PROFILE_HEAD_STYLE}", "Error" }
+                                                th { scope: "col", style: "{PROFILE_HEAD_STYLE}", "Distinct" }
+                                                th { scope: "col", style: "{PROFILE_HEAD_STYLE}", "Top values" }
+                                                th { scope: "col", style: "{PROFILE_HEAD_STYLE}", "Numeric" }
+                                            }
                                         }
-                                    }
-                                    tbody {
-                                        {profile_row_elements.into_iter()}
+                                        tbody {
+                                            {profile_row_elements.into_iter()}
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if !has_profiles && profiles_error.is_empty() {
-                            p { style: "{HINT_STYLE}", "no columns to profile — import or load a grid first" }
+                            if !has_profiles && profiles_error.is_empty() {
+                                p { style: "{HINT_STYLE}", "no columns to profile — import or load a grid first" }
+                            }
+                            if has_profiles {
+                                details {
+                                    style: "margin-top: 10px; border-top: 1px solid var(--border-hairline); padding-top: 8px;",
+                                    summary {
+                                        style: "cursor: pointer; font-size: 0.85rem; font-weight: 600; color: var(--text);",
+                                        title: "Quick Unicode normalization, typographic substitutions, and declarative character policy audit/apply",
+                                        "Unicode & character policy"
+                                    }
+                                    div {
+                                        style: "display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding: 8px 10px; background: var(--surface-alt); border: 1px solid var(--border-hairline); border-radius: var(--radius-control);",
+                                        // Row 1: target column + quick normalize
+                                        div {
+                                            style: "display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.82rem;",
+                                            span { style: "font-size: 0.78rem; color: var(--muted); min-width: 96px;", "Target" }
+                                            select {
+                                                aria_label: "Unicode policy target column",
+                                                title: "Column inspected or edited by Unicode and character policy actions",
+                                                style: "font-size: 0.82rem; padding: 2px 6px;",
+                                                value: "{safe_uni_col}",
+                                                onchange: move |evt| {
+                                                    if let Ok(idx) = evt.value().parse::<usize>() {
+                                                        uni_policy_col.set(idx);
+                                                    }
+                                                },
+                                                {uni_policy_col_options.into_iter()}
+                                            }
+                                            span { style: "font-size: 0.78rem; color: var(--muted); margin-left: 6px;", "Form" }
+                                            select {
+                                                aria_label: "Unicode normalization form",
+                                                title: "Canonical (NFC/NFD) or compatibility (NFKC/NFKD) Unicode normalization form",
+                                                style: "font-size: 0.82rem; padding: 2px 6px;",
+                                                value: "{uni_norm_form().as_str()}",
+                                                onchange: move |evt| {
+                                                    if let Ok(f) = refiners_core::unicode_norm::NormForm::parse(&evt.value()) {
+                                                        uni_norm_form.set(f);
+                                                    }
+                                                },
+                                                for form in refiners_core::unicode_norm::NormForm::ALL {
+                                                    option { key: "{form.as_str()}", value: "{form.as_str()}", "{form.label()}" }
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                style: "{APP_BUTTON_STYLE} font-size: 0.82rem;",
+                                                title: "Normalize string cells in the target column (undoable)",
+                                                onclick: move |_| {
+                                                    let col = safe_uni_col;
+                                                    let form = uni_norm_form();
+                                                    let res = {
+                                                        let g = grid.peek();
+                                                        refiners_core::unicode_norm::normalize_col_unicode(&g, col, form)
+                                                    };
+                                                    match res {
+                                                        Ok((_, 0)) => {
+                                                            let msg = format!("already normalized in {} (0 cells changed)", form.label());
+                                                            uni_policy_status.set(msg.clone());
+                                                            uni_policy_status_kind.set(0);
+                                                            set_sts(status, status_is_error, msg, false);
+                                                        }
+                                                        Ok((vals, changed)) => match apply_col_values_undoable(grid, history, grid_data_rev, col, vals) {
+                                                            Ok(applied) => {
+                                                                let msg = format!("normalized {applied} cell(s) to {} (undoable)", form.label());
+                                                                uni_policy_status.set(msg.clone());
+                                                                uni_policy_status_kind.set(0);
+                                                                set_sts(status, status_is_error, format!("{msg} — {changed} matched"), false);
+                                                            }
+                                                            Err(e) => {
+                                                                let msg = format!("normalize failed: {e}");
+                                                                uni_policy_status.set(msg.clone());
+                                                                uni_policy_status_kind.set(2);
+                                                                set_sts(status, status_is_error, msg, true);
+                                                            }
+                                                        },
+                                                        Err(e) => {
+                                                            let msg = format!("normalize failed: {e}");
+                                                            uni_policy_status.set(msg.clone());
+                                                            uni_policy_status_kind.set(2);
+                                                            set_sts(status, status_is_error, msg, true);
+                                                        }
+                                                    }
+                                                },
+                                                "Normalize"
+                                            }
+                                        }
+                                        // Row 2: character substitution palette + paired quotes
+                                        div {
+                                            style: "display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.82rem;",
+                                            span { style: "font-size: 0.78rem; color: var(--muted); min-width: 96px;", "Substitutions" }
+                                            select {
+                                                aria_label: "Character substitution family",
+                                                title: "Typographic or invisible character family to standardize",
+                                                style: "font-size: 0.82rem; padding: 2px 6px;",
+                                                value: "{uni_sub_family().as_str()}",
+                                                onchange: move |evt| {
+                                                    if let Ok(fam) = refiners_core::unicode_norm::CharSubFamily::parse(&evt.value()) {
+                                                        uni_sub_family.set(fam);
+                                                        uni_sub_preset_idx.set(0);
+                                                    }
+                                                },
+                                                for fam in refiners_core::unicode_norm::CharSubFamily::ALL {
+                                                    option { key: "{fam.as_str()}", value: "{fam.as_str()}", "{fam.label()}" }
+                                                }
+                                            }
+                                            {
+                                                let fam = uni_sub_family();
+                                                let presets = fam.presets();
+                                                let sel_idx = uni_sub_preset_idx().min(presets.len().saturating_sub(1));
+                                                rsx! {
+                                                    select {
+                                                        aria_label: "Normative replacement",
+                                                        title: "Replacement target for the selected character family",
+                                                        style: "font-size: 0.82rem; padding: 2px 6px;",
+                                                        value: "{sel_idx}",
+                                                        onchange: move |evt| {
+                                                            if let Ok(idx) = evt.value().parse::<usize>() {
+                                                                uni_sub_preset_idx.set(idx);
+                                                            }
+                                                        },
+                                                        for (idx, (label, _)) in presets.iter().enumerate() {
+                                                            option { key: "{fam.as_str()}-{idx}", value: "{idx}", "{label}" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                style: "{APP_BUTTON_STYLE} font-size: 0.82rem;",
+                                                title: "Apply the selected normative character substitution across the target column (undoable)",
+                                                onclick: move |_| {
+                                                    let col = safe_uni_col;
+                                                    let fam = uni_sub_family();
+                                                    let presets = fam.presets();
+                                                    let idx = uni_sub_preset_idx().min(presets.len().saturating_sub(1));
+                                                    let (label, repl) = presets[idx];
+                                                    let res = {
+                                                        let g = grid.peek();
+                                                        refiners_core::unicode_norm::apply_char_sub_col(&g, col, fam, repl)
+                                                    };
+                                                    match res {
+                                                        Ok((_, 0)) => {
+                                                            let msg = format!("no {} variants changed", fam.label());
+                                                            uni_policy_status.set(msg.clone());
+                                                            uni_policy_status_kind.set(0);
+                                                            set_sts(status, status_is_error, msg, false);
+                                                        }
+                                                        Ok((vals, _)) => match apply_col_values_undoable(grid, history, grid_data_rev, col, vals) {
+                                                            Ok(applied) => {
+                                                                let msg = format!("replaced {} → {label} in {applied} cell(s) (undoable)", fam.label());
+                                                                uni_policy_status.set(msg.clone());
+                                                                uni_policy_status_kind.set(0);
+                                                                set_sts(status, status_is_error, msg, false);
+                                                            }
+                                                            Err(e) => {
+                                                                let msg = format!("substitution failed: {e}");
+                                                                uni_policy_status.set(msg.clone());
+                                                                uni_policy_status_kind.set(2);
+                                                                set_sts(status, status_is_error, msg, true);
+                                                            }
+                                                        },
+                                                        Err(e) => {
+                                                            let msg = format!("substitution failed: {e}");
+                                                            uni_policy_status.set(msg.clone());
+                                                            uni_policy_status_kind.set(2);
+                                                            set_sts(status, status_is_error, msg, true);
+                                                        }
+                                                    }
+                                                },
+                                                "Apply"
+                                            }
+                                            span { style: "font-size: 0.78rem; color: var(--muted); margin-left: 6px;", "Paired quotes" }
+                                            select {
+                                                aria_label: "Paired quotes",
+                                                title: "Convert straight or mixed double quotes into matched open/close pairs",
+                                                style: "font-size: 0.82rem; padding: 2px 6px;",
+                                                value: "{uni_quote_style().as_str()}",
+                                                onchange: move |evt| {
+                                                    if let Ok(qs) = refiners_core::unicode_norm::QuotePairStyle::parse(&evt.value()) {
+                                                        uni_quote_style.set(qs);
+                                                    }
+                                                },
+                                                for qs in refiners_core::unicode_norm::QuotePairStyle::ALL {
+                                                    option { key: "{qs.as_str()}", value: "{qs.as_str()}", "{qs.label()}" }
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                style: "{APP_BUTTON_STYLE} font-size: 0.82rem;",
+                                                title: "Apply paired double-quote delimiters to the target column (undoable)",
+                                                onclick: move |_| {
+                                                    let col = safe_uni_col;
+                                                    let style = uni_quote_style();
+                                                    let res = {
+                                                        let g = grid.peek();
+                                                        refiners_core::unicode_norm::apply_paired_quotes_col(&g, col, style)
+                                                    };
+                                                    match res {
+                                                        Ok((_, 0)) => {
+                                                            let msg = format!("quotes already match {} (0 cells changed)", style.label());
+                                                            uni_policy_status.set(msg.clone());
+                                                            uni_policy_status_kind.set(0);
+                                                            set_sts(status, status_is_error, msg, false);
+                                                        }
+                                                        Ok((vals, _)) => match apply_col_values_undoable(grid, history, grid_data_rev, col, vals) {
+                                                            Ok(applied) => {
+                                                                let msg = format!("paired quotes ({}) updated {applied} cell(s) (undoable)", style.label());
+                                                                uni_policy_status.set(msg.clone());
+                                                                uni_policy_status_kind.set(0);
+                                                                set_sts(status, status_is_error, msg, false);
+                                                            }
+                                                            Err(e) => {
+                                                                let msg = format!("paired quotes failed: {e}");
+                                                                uni_policy_status.set(msg.clone());
+                                                                uni_policy_status_kind.set(2);
+                                                                set_sts(status, status_is_error, msg, true);
+                                                            }
+                                                        },
+                                                        Err(e) => {
+                                                            let msg = format!("paired quotes failed: {e}");
+                                                            uni_policy_status.set(msg.clone());
+                                                            uni_policy_status_kind.set(2);
+                                                            set_sts(status, status_is_error, msg, true);
+                                                        }
+                                                    }
+                                                },
+                                                "Apply quotes"
+                                            }
+                                        }
+                                        // Row 3: declarative character policy audit & apply
+                                        div {
+                                            style: "display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.82rem;",
+                                            span { style: "font-size: 0.78rem; color: var(--muted); min-width: 96px;", "Char policy" }
+                                            select {
+                                                aria_label: "Character policy preset",
+                                                title: "{uni_policy_preset().description()}",
+                                                style: "font-size: 0.82rem; padding: 2px 6px;",
+                                                value: "{uni_policy_preset().as_str()}",
+                                                onchange: move |evt| {
+                                                    if let Ok(p) = refiners_core::unicode_norm::CharPolicyPreset::parse(&evt.value()) {
+                                                        uni_policy_preset.set(p);
+                                                    }
+                                                },
+                                                for preset in refiners_core::unicode_norm::CharPolicyPreset::ALL {
+                                                    option {
+                                                        key: "{preset.as_str()}",
+                                                        value: "{preset.as_str()}",
+                                                        title: "{preset.description()}",
+                                                        "{preset.label()}"
+                                                    }
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                style: "{APP_BUTTON_STYLE} font-size: 0.82rem;",
+                                                title: "Inspect the target column against the selected policy without modifying cells",
+                                                onclick: move |_| {
+                                                    let col = safe_uni_col;
+                                                    let pol = refiners_core::unicode_norm::CharPolicy::from_preset(uni_policy_preset());
+                                                    let res = {
+                                                        let g = grid.peek();
+                                                        refiners_core::unicode_norm::audit_col_char_policy(&g, col, &pol)
+                                                    };
+                                                    match res {
+                                                        Ok(rep) => {
+                                                            let kind = if rep.has_issues() { 1 } else { 0 };
+                                                            uni_policy_status.set(rep.summary());
+                                                            uni_policy_status_kind.set(kind);
+                                                        }
+                                                        Err(e) => {
+                                                            let msg = format!("audit failed: {e}");
+                                                            uni_policy_status.set(msg.clone());
+                                                            uni_policy_status_kind.set(2);
+                                                            set_sts(status, status_is_error, msg, true);
+                                                        }
+                                                    }
+                                                },
+                                                "Audit"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                style: "{APP_BUTTON_STYLE} font-size: 0.82rem;",
+                                                title: "Apply the selected policy's pre-authorized substitutions and normalization (undoable)",
+                                                onclick: move |_| {
+                                                    let col = safe_uni_col;
+                                                    let pol = refiners_core::unicode_norm::CharPolicy::from_preset(uni_policy_preset());
+                                                    let res = {
+                                                        let g = grid.peek();
+                                                        refiners_core::unicode_norm::apply_char_policy_col(&g, col, &pol)
+                                                    };
+                                                    match res {
+                                                        Ok((_, 0)) => {
+                                                            let msg = format!("{}: 0 cells changed", pol.name);
+                                                            uni_policy_status.set(msg.clone());
+                                                            uni_policy_status_kind.set(0);
+                                                            set_sts(status, status_is_error, msg, false);
+                                                        }
+                                                        Ok((vals, _)) => match apply_col_values_undoable(grid, history, grid_data_rev, col, vals) {
+                                                            Ok(applied) => {
+                                                                let msg = format!("{}: updated {applied} cell(s) (undoable)", pol.name);
+                                                                uni_policy_status.set(msg.clone());
+                                                                uni_policy_status_kind.set(0);
+                                                                set_sts(status, status_is_error, msg, false);
+                                                            }
+                                                            Err(e) => {
+                                                                let msg = format!("policy apply failed: {e}");
+                                                                uni_policy_status.set(msg.clone());
+                                                                uni_policy_status_kind.set(2);
+                                                                set_sts(status, status_is_error, msg, true);
+                                                            }
+                                                        },
+                                                        Err(e) => {
+                                                            let msg = format!("policy apply failed: {e}");
+                                                            uni_policy_status.set(msg.clone());
+                                                            uni_policy_status_kind.set(2);
+                                                            set_sts(status, status_is_error, msg, true);
+                                                        }
+                                                    }
+                                                },
+                                                "Apply policy"
+                                            }
+                                        }
+                                        // Status / audit output
+                                        if !uni_policy_status().is_empty() {
+                                            if uni_policy_status_kind() == 2 {
+                                                p {
+                                                    role: "alert",
+                                                    style: "margin: 2px 0 0; font-size: 0.78rem; color: var(--cell-error-fg); font-variant-numeric: tabular-nums;",
+                                                    span { role: "img", aria_label: "Error", style: "margin-right: 4px; font-weight: 700;", "⚠" }
+                                                    "{uni_policy_status}"
+                                                }
+                                            } else if uni_policy_status_kind() == 1 {
+                                                p {
+                                                    role: "status",
+                                                    aria_live: "polite",
+                                                    style: "margin: 2px 0 0; font-size: 0.78rem; color: var(--cell-error-fg); background: var(--cell-error-bg); padding: 4px 8px; border-radius: var(--radius-control); font-variant-numeric: tabular-nums;",
+                                                    span { role: "img", aria_label: "Policy issues found", style: "margin-right: 4px; font-weight: 700;", "⚠" }
+                                                    "{uni_policy_status}"
+                                                }
+                                            } else {
+                                                p {
+                                                    role: "status",
+                                                    aria_live: "polite",
+                                                    style: "margin: 2px 0 0; font-size: 0.78rem; color: var(--text); font-variant-numeric: tabular-nums;",
+                                                    "{uni_policy_status}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     }
@@ -4736,16 +7868,16 @@ pub fn app() -> Element {
                                 }
                             }
                             details { style: "position: relative; margin-left: auto;",
-                                summary { class: "refiners-chip", style: "list-style: none;", "GREL help ▾" }
-                                div { style: "position: absolute; top: calc(100% + 4px); right: 0; z-index: 40; width: 460px; max-width: 90vw; max-height: 320px; overflow-y: auto; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 10px; box-shadow: 0 6px 20px rgba(0,0,0,0.2);",
+                                summary { class: "refiners-chip", style: "list-style: none;", title: "GREL function reference (Esc to close)", "GREL help ▾" }
+                                div { style: "position: absolute; top: calc(100% + 5px); right: 0; z-index: 40; width: 460px; max-width: 90vw; max-height: 320px; overflow-y: auto; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-menu, 8px); padding: 10px 12px; box-shadow: var(--shadow-menu, 0 10px 30px rgba(0,0,0,0.14));",
                                     pre { style: "margin: 0; font-family: ui-monospace, monospace; font-size: 0.72rem; white-space: pre-wrap; line-height: 1.4;", "{state::grel_reference_text()}" }
                                 }
                             }
                         }
-                        if let Err(msg) = &live_grel_syntax {
-                            p { style: "margin: 0 0 6px; font-size: 0.78rem; color: #b00020;", "{msg}" }
+                        if let Err(msg) = &*live_grel_syntax.read() {
+                            p { id: "transform-expr-syntax", role: "alert", style: "margin: 0 0 6px; font-size: 0.78rem; color: #b00020;", "{msg}" }
                         } else {
-                            p { style: "margin: 0 0 6px; font-size: 0.78rem; color: #067d06;", "No syntax error." }
+                            p { id: "transform-expr-syntax", role: "status", style: "margin: 0 0 6px; font-size: 0.78rem; color: #067d06;", "No syntax error." }
                         }
                         div { style: "{BAR_STYLE}",
                             label { "Column:" }
@@ -4763,6 +7895,8 @@ pub fn app() -> Element {
                             input {
                                 id: "transform-expr",
                                 r#type: "text",
+                                aria_invalid: "{live_grel_syntax.read().is_err()}",
+                                aria_describedby: "transform-expr-syntax",
                                 style: "flex:1; min-width: 200px; font-family: ui-monospace, monospace;",
                                 placeholder: "e.g. value, rowIndex, cells.dept (Up/Down for history)",
                                 value: "{expr}",
@@ -4770,10 +7904,10 @@ pub fn app() -> Element {
                                     expr_history.write().reset_cursor();
                                     let next_expr = evt.value();
                                     expr.set(next_expr.clone());
-                                    let col = transform_col();
-                                    let policy = on_error();
-                                    let g = grid.read();
-                                    let filter = view_state().filter;
+                                    let col = *transform_col.peek();
+                                    let policy = *on_error.peek();
+                                    let g = grid.peek();
+                                    let filter = view_state.peek().filter.clone();
                                     let res = match filter {
                                         Some(filter) => state::preview_facet_filter_transform(
                                             &g,
@@ -4825,6 +7959,7 @@ pub fn app() -> Element {
                             }
                             label { "On error:" }
                             select {
+                                aria_label: "Transform error policy",
                                 style: "{BUTTON_STYLE}",
                                 onchange: move |evt| {
                                     if let Some(policy) = state::on_error_from_label(&evt.value()) {
@@ -4841,35 +7976,42 @@ pub fn app() -> Element {
                             button {
                                 style: "{APP_BUTTON_STYLE}",
                                 onclick: move |_| {
-                                    let col = transform_col();
-                                    let expression = expr();
-                                    let policy = on_error();
-                                    let g = grid.read();
-                                    let filter = view_state().filter;
-                                    let total = match &filter {
-                                        Some(filter) => state::matching_view_rows(
-                                            &g,
-                                            &state::facet_filter_selection(filter),
-                                        )
-                                        .map(|rows| rows.len())
-                                        .unwrap_or(g.len()),
-                                        None => g.len(),
-                                    };
-                                    let result = match filter {
-                                        Some(filter) => state::preview_facet_filter_transform(
-                                            &g,
-                                            &filter,
-                                            col,
-                                            &expression,
-                                            policy,
-                                            state::TRANSFORM_PREVIEW_LIMIT,
-                                        ),
-                                        None => state::preview_transform(
-                                            &g,
-                                            col,
-                                            &expression,
-                                            policy,
-                                            state::TRANSFORM_PREVIEW_LIMIT,
+                                    let col = *transform_col.peek();
+                                    let expression = expr.peek().clone();
+                                    let policy = *on_error.peek();
+                                    let g = grid.peek();
+                                    let filter = view_state.peek().filter.clone();
+                                    let (total, result) = match filter {
+                                        Some(filter) => {
+                                            let matched = state::matching_view_rows(
+                                                &g,
+                                                &state::facet_filter_selection(&filter),
+                                            );
+                                            match matched {
+                                                Ok(rows) => {
+                                                    let total = rows.len();
+                                                    let res = state::preview_rows_slice(
+                                                        &g,
+                                                        &rows,
+                                                        col,
+                                                        &expression,
+                                                        policy,
+                                                        state::TRANSFORM_PREVIEW_LIMIT,
+                                                    );
+                                                    (total, res)
+                                                }
+                                                Err(e) => (g.len(), Err(e)),
+                                            }
+                                        }
+                                        None => (
+                                            g.len(),
+                                            state::preview_transform(
+                                                &g,
+                                                col,
+                                                &expression,
+                                                policy,
+                                                state::TRANSFORM_PREVIEW_LIMIT,
+                                            ),
                                         ),
                                     };
                                     match result {
@@ -4879,19 +8021,28 @@ pub fn app() -> Element {
                                                 .column_model()
                                                 .names()
                                                 .get(col)
-                                                .cloned()
-                                                .unwrap_or_default();
+                                                .map(String::as_str)
+                                                .unwrap_or("");
                                             transform_preview_rows.set(rows);
-                                            transform_preview_status.set(format!(
-                                                "preview (non-mutating) — first {shown} of {total} rows in column '{col_name}'; nothing applied"
-                                            ));
-                                            transform_preview_status_is_error.set(false);
+                                            set_sts(
+                                                transform_preview_status,
+                                                transform_preview_status_is_error,
+                                                format!(
+                                                    "preview (non-mutating) — first {shown} of {total} rows in column '{col_name}'; nothing applied"
+                                                ),
+                                                false,
+                                            );
                                         }
                                         Err(e) => {
-                                            transform_preview_rows.set(Vec::new());
-                                            transform_preview_status
-                                                .set(format!("preview failed: {e}"));
-                                            transform_preview_status_is_error.set(true);
+                                            if !transform_preview_rows.peek().is_empty() {
+                                                transform_preview_rows.set(Vec::new());
+                                            }
+                                            set_sts(
+                                                transform_preview_status,
+                                                transform_preview_status_is_error,
+                                                format!("preview failed: {e}"),
+                                                true,
+                                            );
                                         }
                                     }
                                 },
@@ -4900,41 +8051,64 @@ pub fn app() -> Element {
                             button {
                                 style: "{APP_BUTTON_STYLE}",
                                 onclick: move |_| {
-                                    let col = transform_col();
-                                    let expression = expr();
-                                    let mut g = grid.write();
-                                    let mut h = history.write();
-                                    let filter = view_state().filter;
+                                    let col = *transform_col.peek();
+                                    let expression = expr.peek().clone();
+                                    let policy = *on_error.peek();
+                                    let filter = view_state.peek().filter.clone();
                                     let filtered = filter.is_some();
                                     let result = match filter {
-                                        Some(filter) => state::apply_facet_filter_transform(
-                                            &mut g,
-                                            &mut h,
-                                            &filter,
-                                            col,
-                                            &expression,
-                                            on_error(),
-                                        ),
-                                        None => state::apply_transform(
-                                            &mut g,
-                                            &mut h,
-                                            col,
-                                            &expression,
-                                            on_error(),
-                                        ),
+                                        Some(filter) => {
+                                            let mut g = grid.write();
+                                            let mut h = history.write();
+                                            state::apply_facet_filter_transform(
+                                                &mut g,
+                                                &mut h,
+                                                &filter,
+                                                col,
+                                                &expression,
+                                                policy,
+                                            )
+                                        }
+                                        None => {
+                                            let changes = {
+                                                let g = grid.peek();
+                                                state::compute_transform_changes(
+                                                    &g,
+                                                    col,
+                                                    &expression,
+                                                    policy,
+                                                )
+                                            };
+                                            match changes {
+                                                Ok(new_values) if new_values.is_empty() => Ok(0),
+                                                Ok(new_values) => {
+                                                    let mut g = grid.write();
+                                                    let mut h = history.write();
+                                                    state::apply_precomputed_changes_with_recipe(
+                                                        &mut g,
+                                                        &mut h,
+                                                        col,
+                                                        new_values,
+                                                        &expression,
+                                                        policy,
+                                                    )
+                                                }
+                                                Err(e) => Err(e),
+                                            }
+                                        }
                                     };
                                     match result {
                                         Ok(n) => {
-                                            // Remember the expression for the
-                                            // "show the code" panel (the
-                                            // recorded operation does not store
-                                            // expressions).
+                                            if n > 0 {
+                                                bump_rev(grid_data_rev);
+                                            }
+                                            let g = grid.peek();
                                             let col_name = g
                                                 .column_model()
                                                 .names()
                                                 .get(col)
-                                                .cloned()
-                                                .unwrap_or_default();
+                                                .map(String::as_str)
+                                                .unwrap_or("");
                                             last_expression.set(Some((
                                                 if filtered {
                                                     format!("filtered transform on column '{col_name}'")
@@ -4944,38 +8118,61 @@ pub fn app() -> Element {
                                                 expression.clone(),
                                             )));
                                             expr_history.write().push(&expression);
-                                            // Show the first few resulting values in the current view.
-                                            let row_indices = state::grid_view_row_indices(&g, &view_state())
-                                                .unwrap_or_else(|_| (0..g.len()).collect());
-                                            let preview = row_indices
-                                                .iter()
-                                                .take(5)
-                                                .map(|&r| {
-                                                    g.row(r)
-                                                        .ok()
-                                                        .and_then(|row| row.get(col))
-                                                        .map(|c| c.value().to_string())
-                                                        .unwrap_or_default()
-                                                })
-                                                .collect::<Vec<_>>()
-                                                .join(", ");
-                                            transform_preview.set(format!(
-                                                "first resulting values: [{preview}]"
-                                            ));
-                                            // The applied transform
-                                            // invalidates any preview
-                                            // snapshot.
-                                            transform_preview_rows.set(Vec::new());
-                                            transform_preview_status.set(String::new());
-                                            status.set(format!(
-                                                "applied transform to {n} cell(s) in column {col}"
-                                            ));
-                                            status_is_error.set(false);
+                                            let vs = view_state.peek();
+                                            let preview = if !vs.has_any_filter() && !vs.has_any_sort() {
+                                                (0..5.min(g.len()))
+                                                    .map(|r| {
+                                                        g.row(r)
+                                                            .ok()
+                                                            .and_then(|row| row.get(col))
+                                                            .map(|c| c.value().to_string())
+                                                            .unwrap_or_default()
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            } else {
+                                                let row_indices = state::grid_view_row_indices(&g, &vs)
+                                                    .unwrap_or_else(|_| (0..5.min(g.len())).collect());
+                                                row_indices
+                                                    .iter()
+                                                    .take(5)
+                                                    .map(|&r| {
+                                                        g.row(r)
+                                                            .ok()
+                                                            .and_then(|row| row.get(col))
+                                                            .map(|c| c.value().to_string())
+                                                            .unwrap_or_default()
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            };
+                                            let next_preview = format!("first resulting values: [{preview}]");
+                                            if *transform_preview.peek() != next_preview {
+                                                transform_preview.set(next_preview);
+                                            }
+                                            if !transform_preview_rows.peek().is_empty() {
+                                                transform_preview_rows.set(Vec::new());
+                                            }
+                                            if !transform_preview_status.peek().is_empty() {
+                                                transform_preview_status.set(String::new());
+                                            }
+                                            set_sts(
+                                                status,
+                                                status_is_error,
+                                                format!("applied transform to {n} cell(s) in column {col}"),
+                                                false,
+                                            );
                                         }
                                         Err(e) => {
-                                            transform_preview.set(String::new());
-                                            status.set(format!("transform failed: {e}"));
-                                            status_is_error.set(true);
+                                            if !transform_preview.peek().is_empty() {
+                                                transform_preview.set(String::new());
+                                            }
+                                            set_sts(
+                                                status,
+                                                status_is_error,
+                                                format!("transform failed: {e}"),
+                                                true,
+                                            );
                                         }
                                     }
                                 },
@@ -4983,18 +8180,12 @@ pub fn app() -> Element {
                             }
                         }
                         // ---- live transform preview region (parity
-                        // §1.4): renders inside the already-gated
-                        // transform panel, so it inherits that gate ----
-                        if has_preview_status {
-                        div { style: "border: 1px solid #ddd; border-radius: 4px; padding: 6px; margin: 6px 0; background: #f8f8f8;",
-                            p { style: "{preview_status_style}", "{preview_status_text}" }
-                            if has_preview_rows {
-                                div { style: "font-family: ui-monospace, monospace; font-size: 0.8rem;",
-                                    div { style: "color: #666;", "row | before → after" }
-                                    {preview_row_elements.into_iter()}
-                                }
-                            }
-                        }
+                        // §1.4): isolated component so Preview updates
+                        // never re-render the full root `app()` tree ----
+                        TransformPreviewBox {
+                            rows: transform_preview_rows,
+                            status: transform_preview_status,
+                            is_error: transform_preview_status_is_error,
                         }
                         div { style: "{BAR_STYLE}",
                             label { "Common transforms:" }
@@ -5023,22 +8214,33 @@ pub fn app() -> Element {
                                 style: "{APP_BUTTON_STYLE}",
                                 disabled: move_left_disabled,
                                 onclick: move |_| {
-                                    let index = col_op_col();
+                                    let index = *col_op_col.peek();
                                     let mut g = grid.write();
                                     let mut h = history.write();
                                     match state::move_column_by(&mut g, &mut h, index, -1) {
                                         Ok(to) => {
-                                            view_state.set(state::GridViewState::default());
-                                            col_op_col.set(to);
-                                            clusters.set(Vec::new());
-                                            cluster_ran.set(false);
-                                            recon_facets.set(None);
-                                            status.set(format!("moved column to index {to}"));
-                                            status_is_error.set(false);
+                                            bump_rev(grid_data_rev);
+                                            bump_rev(grid_schema_rev);
+                                            let default_vs = state::GridViewState::default();
+                                            if *view_state.peek() != default_vs {
+                                                view_state.set(default_vs);
+                                            }
+                                            if *col_op_col.peek() != to {
+                                                col_op_col.set(to);
+                                            }
+                                            if !clusters.peek().is_empty() {
+                                                clusters.set(Vec::new());
+                                            }
+                                            if *cluster_ran.peek() {
+                                                cluster_ran.set(false);
+                                            }
+                                            if recon_facets.peek().is_some() {
+                                                recon_facets.set(None);
+                                            }
+                                            set_sts(status, status_is_error, format!("moved column to index {to}"), false);
                                         }
                                         Err(e) => {
-                                            status.set(format!("move failed: {e}"));
-                                            status_is_error.set(true);
+                                            set_sts(status, status_is_error, format!("move failed: {e}"), true);
                                         }
                                     }
                                 },
@@ -5048,22 +8250,33 @@ pub fn app() -> Element {
                                 style: "{APP_BUTTON_STYLE}",
                                 disabled: move_right_disabled,
                                 onclick: move |_| {
-                                    let index = col_op_col();
+                                    let index = *col_op_col.peek();
                                     let mut g = grid.write();
                                     let mut h = history.write();
                                     match state::move_column_by(&mut g, &mut h, index, 1) {
                                         Ok(to) => {
-                                            view_state.set(state::GridViewState::default());
-                                            col_op_col.set(to);
-                                            clusters.set(Vec::new());
-                                            cluster_ran.set(false);
-                                            recon_facets.set(None);
-                                            status.set(format!("moved column to index {to}"));
-                                            status_is_error.set(false);
+                                            bump_rev(grid_data_rev);
+                                            bump_rev(grid_schema_rev);
+                                            let default_vs = state::GridViewState::default();
+                                            if *view_state.peek() != default_vs {
+                                                view_state.set(default_vs);
+                                            }
+                                            if *col_op_col.peek() != to {
+                                                col_op_col.set(to);
+                                            }
+                                            if !clusters.peek().is_empty() {
+                                                clusters.set(Vec::new());
+                                            }
+                                            if *cluster_ran.peek() {
+                                                cluster_ran.set(false);
+                                            }
+                                            if recon_facets.peek().is_some() {
+                                                recon_facets.set(None);
+                                            }
+                                            set_sts(status, status_is_error, format!("moved column to index {to}"), false);
                                         }
                                         Err(e) => {
-                                            status.set(format!("move failed: {e}"));
-                                            status_is_error.set(true);
+                                            set_sts(status, status_is_error, format!("move failed: {e}"), true);
                                         }
                                     }
                                 },
@@ -5078,7 +8291,12 @@ pub fn app() -> Element {
                                     let mut h = history.write();
                                     match state::remove_column_at(&mut g, &mut h, index) {
                                         Ok(()) => {
-                                            view_state.set(state::GridViewState::default());
+                                            bump_rev(grid_data_rev);
+                                            bump_rev(grid_schema_rev);
+                                            let default_vs = state::GridViewState::default();
+                                            if *view_state.peek() != default_vs {
+                                                view_state.set(default_vs);
+                                            }
                                             // Clamp every column selector into
                                             // the new width and drop stale
                                             // cluster results.
@@ -5087,9 +8305,18 @@ pub fn app() -> Element {
                                             if transform_col() >= w { transform_col.set(w - 1); }
                                             if cluster_col() >= w { cluster_col.set(w - 1); }
                                             if col_op_col() >= w { col_op_col.set(w - 1); }
-                                            clusters.set(Vec::new());
-                                            cluster_ran.set(false);
-                                            recon_facets.set(None);
+                                            if !remove_cols_selected.peek().is_empty() {
+                                                remove_cols_selected.set(std::collections::BTreeSet::new());
+                                            }
+                                            if !clusters.peek().is_empty() {
+                                                clusters.set(Vec::new());
+                                            }
+                                            if *cluster_ran.peek() {
+                                                cluster_ran.set(false);
+                                            }
+                                            if recon_facets.peek().is_some() {
+                                                recon_facets.set(None);
+                                            }
                                             status.set(format!("removed column {index}"));
                                             status_is_error.set(false);
                                         }
@@ -5106,6 +8333,7 @@ pub fn app() -> Element {
                             label { "Add based on this column — name:" }
                             input {
                                 r#type: "text",
+                                aria_label: "New column name",
                                 style: "{BUTTON_STYLE}",
                                 value: "{new_col_name}",
                                 oninput: move |evt| new_col_name.set(evt.value()),
@@ -5113,6 +8341,7 @@ pub fn app() -> Element {
                             label { "Expression:" }
                             input {
                                 r#type: "text",
+                                aria_label: "New column GREL expression",
                                 style: "flex:1; min-width: 160px; font-family: ui-monospace, monospace;",
                                 value: "{new_col_expr}",
                                 oninput: move |evt| new_col_expr.set(evt.value()),
@@ -5127,7 +8356,13 @@ pub fn app() -> Element {
                                     let mut h = history.write();
                                     match state::add_column_based_on(&mut g, &mut h, source, &name, &expr, on_error()) {
                                         Ok(index) => {
-                                            view_state.set(state::GridViewState::default());
+                                            bump_rev(grid_data_rev);
+                                            bump_rev(grid_schema_rev);
+                                            let default_vs = state::GridViewState::default();
+                                            let view_is_default = *view_state.read() == default_vs;
+                                            if !view_is_default {
+                                                view_state.set(default_vs);
+                                            }
                                             // Remember the expression for the
                                             // "show the code" panel.
                                             let source_name = g
@@ -5142,10 +8377,20 @@ pub fn app() -> Element {
                                                 ),
                                                 expr.clone(),
                                             )));
-                                            col_op_col.set(index);
-                                            clusters.set(Vec::new());
-                                            cluster_ran.set(false);
-                                            recon_facets.set(None);
+                                            if col_op_col() != index {
+                                                col_op_col.set(index);
+                                            }
+                                            let has_clusters = !clusters.read().is_empty();
+                                            if has_clusters {
+                                                clusters.set(Vec::new());
+                                            }
+                                            if cluster_ran() {
+                                                cluster_ran.set(false);
+                                            }
+                                            let has_recon_facets = recon_facets.read().is_some();
+                                            if has_recon_facets {
+                                                recon_facets.set(None);
+                                            }
                                             status.set(format!("added column '{name}' at index {index}"));
                                             status_is_error.set(false);
                                         }
@@ -5161,6 +8406,7 @@ pub fn app() -> Element {
                         div { style: "{BAR_STYLE} align-items: flex-start;",
                             label { "All column names (one per line):" }
                             textarea {
+                                aria_label: "All column names, one per line",
                                 style: "flex:1; min-width: 220px; height: 76px; font-family: ui-monospace, monospace;",
                                 value: "{bulk_column_names}",
                                 oninput: move |evt| bulk_column_names.set(evt.value()),
@@ -5186,20 +8432,36 @@ pub fn app() -> Element {
                                     };
                                     let mut g = grid.write();
                                     let mut h = history.write();
-                                    let old_names = g.column_model().names().to_vec();
+                                    let has_labels = !facet_value_labels.peek().is_empty();
+                                    let old_names = if has_labels {
+                                        g.column_model().names().to_vec()
+                                    } else {
+                                        Vec::new()
+                                    };
                                     match state::rename_columns(&mut g, &mut h, &names) {
                                         Ok(changed) => {
-                                            let new_names = g.column_model().names().to_vec();
-                                            let migrated = state::migrate_facet_value_labels(
-                                                &facet_value_labels(),
-                                                &old_names,
-                                                &new_names,
-                                            );
-                                            facet_value_labels.set(migrated);
+                                            if changed > 0 {
+                                                bump_rev(grid_schema_rev);
+                                            }
+                                            let new_names = g.column_model().names();
+                                            if has_labels {
+                                                let migrated = state::migrate_facet_value_labels(
+                                                    &facet_value_labels.peek(),
+                                                    &old_names,
+                                                    new_names,
+                                                );
+                                                facet_value_labels.set(migrated);
+                                            }
                                             bulk_column_names.set(new_names.join("\n"));
-                                            clusters.set(Vec::new());
-                                            cluster_ran.set(false);
-                                            recon_facets.set(None);
+                                            if !clusters.peek().is_empty() {
+                                                clusters.set(Vec::new());
+                                            }
+                                            if *cluster_ran.peek() {
+                                                cluster_ran.set(false);
+                                            }
+                                            if recon_facets.peek().is_some() {
+                                                recon_facets.set(None);
+                                            }
                                             status.set(format!("renamed {changed} column(s) as one undoable operation"));
                                             status_is_error.set(false);
                                         }
@@ -5216,20 +8478,36 @@ pub fn app() -> Element {
                                 onclick: move |_| {
                                     let mut g = grid.write();
                                     let mut h = history.write();
-                                    let old_names = g.column_model().names().to_vec();
+                                    let has_labels = !facet_value_labels.peek().is_empty();
+                                    let old_names = if has_labels {
+                                        g.column_model().names().to_vec()
+                                    } else {
+                                        Vec::new()
+                                    };
                                     match state::clean_column_names(&mut g, &mut h) {
                                         Ok(changed) => {
-                                            let new_names = g.column_model().names().to_vec();
-                                            let migrated = state::migrate_facet_value_labels(
-                                                &facet_value_labels(),
-                                                &old_names,
-                                                &new_names,
-                                            );
-                                            facet_value_labels.set(migrated);
+                                            if changed > 0 {
+                                                bump_rev(grid_schema_rev);
+                                            }
+                                            let new_names = g.column_model().names();
+                                            if has_labels {
+                                                let migrated = state::migrate_facet_value_labels(
+                                                    &facet_value_labels.peek(),
+                                                    &old_names,
+                                                    new_names,
+                                                );
+                                                facet_value_labels.set(migrated);
+                                            }
                                             bulk_column_names.set(new_names.join("\n"));
-                                            clusters.set(Vec::new());
-                                            cluster_ran.set(false);
-                                            recon_facets.set(None);
+                                            if !clusters.peek().is_empty() {
+                                                clusters.set(Vec::new());
+                                            }
+                                            if *cluster_ran.peek() {
+                                                cluster_ran.set(false);
+                                            }
+                                            if recon_facets.peek().is_some() {
+                                                recon_facets.set(None);
+                                            }
                                             status.set(format!("cleaned {changed} column name(s) as one undoable operation"));
                                             status_is_error.set(false);
                                         }
@@ -5240,6 +8518,65 @@ pub fn app() -> Element {
                                     }
                                 },
                                 "Clean column names"
+                            }
+                        }
+                        details { style: "margin-top: 6px; border-top: 1px solid var(--border); padding-top: 6px;",
+                            summary { style: "cursor: pointer; font-size: 0.84rem; font-weight: 600;", "Remove multiple columns ({multi_remove_count} selected)" }
+                            div { style: "{BAR_STYLE}",
+                                {multi_remove_checks.into_iter()}
+                            }
+                            div { style: "{BAR_STYLE}",
+                                button {
+                                    r#type: "button",
+                                    style: "{APP_BUTTON_STYLE}",
+                                    disabled: multi_remove_disabled,
+                                    title: "{multi_remove_title}",
+                                    onclick: move |_| {
+                                        let width = grid.read().column_model().len();
+                                        let indices: Vec<usize> = remove_cols_selected
+                                            .read()
+                                            .iter()
+                                            .copied()
+                                            .filter(|&i| i < width)
+                                            .collect();
+                                        let outcome = {
+                                            let mut g = grid.write();
+                                            let mut h = history.write();
+                                            state::remove_columns_at(&mut g, &mut h, &indices)
+                                                .map(|count| (count, g.column_model().names().join("\n")))
+                                        };
+                                        match outcome {
+                                            Ok((count, joined_names)) => {
+                                                if count > 0 {
+                                                    bump_rev(grid_data_rev);
+                                                    bump_rev(grid_schema_rev);
+                                                }
+                                                clamp_after_history_change(&grid.read(), load_targets);
+                                                remove_cols_selected.set(std::collections::BTreeSet::new());
+                                                bulk_column_names.set(joined_names);
+                                                status.set(format!(
+                                                    "removed {count} column(s) as one undoable operation"
+                                                ));
+                                                status_is_error.set(false);
+                                            }
+                                            Err(e) => {
+                                                status.set(format!("multi-remove failed: {e}"));
+                                                status_is_error.set(true);
+                                            }
+                                        }
+                                    },
+                                    "Remove selected ({multi_remove_count})"
+                                }
+                                if multi_remove_count > 0 {
+                                    button {
+                                        r#type: "button",
+                                        style: "{APP_BUTTON_STYLE}",
+                                        onclick: move |_| {
+                                            remove_cols_selected.set(std::collections::BTreeSet::new());
+                                        },
+                                        "Clear selection"
+                                    }
+                                }
                             }
                         }
                     }
@@ -5261,6 +8598,7 @@ pub fn app() -> Element {
                             }
                             label { "Action:" }
                             select {
+                                aria_label: "Data protection action",
                                 style: "{BUTTON_STYLE}",
                                 onchange: move |evt| {
                                     if let Some(action) = state::ProtectionActionKind::from_label(&evt.value()) {
@@ -5283,6 +8621,7 @@ pub fn app() -> Element {
                                 label { "{protection_first_label}" }
                                 input {
                                     r#type: "text",
+                                    aria_label: "{protection_first_label}",
                                     style: "{BUTTON_STYLE} width: 100px;",
                                     value: "{protection_first_parameter}",
                                     oninput: move |evt| protection_first_parameter.set(evt.value()),
@@ -5291,6 +8630,7 @@ pub fn app() -> Element {
                                     label { "{protection_second_label}" }
                                     input {
                                         r#type: "text",
+                                        aria_label: "{protection_second_label}",
                                         style: "{BUTTON_STYLE} width: 100px;",
                                         value: "{protection_second_parameter}",
                                         oninput: move |evt| protection_second_parameter.set(evt.value()),
@@ -5311,6 +8651,7 @@ pub fn app() -> Element {
                                 label { "Columns (0-based, comma-separated):" }
                                 input {
                                     r#type: "text",
+                                    aria_label: "Small-group suppression columns",
                                     style: "{BUTTON_STYLE} width: 130px;",
                                     placeholder: "0,2,3",
                                     value: "{protection_suppression_columns}",
@@ -5319,6 +8660,7 @@ pub fn app() -> Element {
                                 label { "Threshold:" }
                                 input {
                                     r#type: "number",
+                                    aria_label: "Small-group suppression threshold",
                                     min: "2",
                                     style: "{BUTTON_STYLE} width: 70px;",
                                     value: "{protection_threshold}",
@@ -5386,6 +8728,9 @@ pub fn app() -> Element {
                                         seal_history,
                                     ) {
                                         Ok((report, mapping)) => {
+                                            bump_rev(grid_data_rev);
+                                            bump_rev(grid_schema_rev);
+                                            bump_rev(grid_row_mark_rev);
                                             protection_mapping.set(mapping);
                                             view_state.set(state::GridViewState::default());
                                             clusters.set(Vec::new());
@@ -5440,6 +8785,7 @@ pub fn app() -> Element {
                             }
                             label { "Provider:" }
                             select {
+                                aria_label: "AI provider",
                                 style: "{BUTTON_STYLE}",
                                 disabled: ai_busy(),
                                 onchange: move |evt| {
@@ -5465,6 +8811,7 @@ pub fn app() -> Element {
                             label { "Endpoint:" }
                             input {
                                 r#type: "text",
+                                aria_label: "AI endpoint URL",
                                 style: "flex:1; min-width: 240px; font-family: ui-monospace, monospace;",
                                 disabled: ai_busy(),
                                 value: "{ai_endpoint}",
@@ -5480,6 +8827,7 @@ pub fn app() -> Element {
                             label { "Model:" }
                             input {
                                 r#type: "text",
+                                aria_label: "AI model name",
                                 style: "{BUTTON_STYLE} width: 130px;",
                                 disabled: ai_busy(),
                                 value: "{ai_model}",
@@ -5490,6 +8838,7 @@ pub fn app() -> Element {
                             label { "API key (session only):" }
                             input {
                                 r#type: "password",
+                                aria_label: "AI API key (session only)",
                                 autocomplete: "off",
                                 style: "flex:1; min-width: 180px;",
                                 disabled: ai_busy(),
@@ -5512,6 +8861,7 @@ pub fn app() -> Element {
                                 label { "Exact allowed host:" }
                                 input {
                                     r#type: "text",
+                                    aria_label: "Exact allowed remote AI host",
                                     style: "{BUTTON_STYLE} width: 180px;",
                                     placeholder: "api.example.com",
                                     disabled: ai_busy(),
@@ -5531,6 +8881,7 @@ pub fn app() -> Element {
                         }
                         div { style: "{BAR_STYLE}",
                             textarea {
+                                aria_label: "AI chat prompt",
                                 style: "flex:1; min-width: 280px; min-height: 72px;",
                                 placeholder: "Ask for a deterministic cleaning suggestion; do not paste personal data or credentials",
                                 disabled: ai_busy(),
@@ -5624,6 +8975,7 @@ pub fn app() -> Element {
                         div { style: "{BAR_STYLE}",
                             label { "Base column:" }
                             select {
+                                aria_label: "Fetch URLs base column",
                                 style: "{BUTTON_STYLE}",
                                 onchange: move |evt| {
                                     if let Ok(i) = evt.value().parse::<usize>() {
@@ -5635,6 +8987,7 @@ pub fn app() -> Element {
                             label { "New column:" }
                             input {
                                 r#type: "text",
+                                aria_label: "Fetch URLs new column name",
                                 style: "{BUTTON_STYLE}",
                                 value: "{fetch_column_name}",
                                 oninput: move |evt| fetch_column_name.set(evt.value()),
@@ -5643,6 +8996,7 @@ pub fn app() -> Element {
                         div { style: "{BAR_STYLE}",
                             label { "Session headers (one Name: value per line):" }
                             textarea {
+                                aria_label: "Fetch URLs session headers",
                                 style: "flex:1; min-width: 260px; min-height: 48px; font-family: ui-monospace, monospace;",
                                 rows: 2,
                                 placeholder: "Authorization: Bearer …",
@@ -5654,6 +9008,7 @@ pub fn app() -> Element {
                             label { "URL expression (GREL):" }
                             input {
                                 r#type: "text",
+                                aria_label: "URL GREL expression",
                                 style: "flex:1; min-width: 160px; font-family: ui-monospace, monospace;",
                                 value: "{fetch_expression}",
                                 oninput: move |evt| fetch_expression.set(evt.value()),
@@ -5728,6 +9083,8 @@ pub fn app() -> Element {
                                                 let mut h = history.write();
                                                 match h.execute(op, &mut g) {
                                                     Ok(()) => {
+                                                        bump_rev(grid_data_rev);
+                                                        bump_rev(grid_schema_rev);
                                                         view_state.set(state::GridViewState::default());
                                                         fetch_status.set(format!(
                                                             "added column — {summary} (undoable via the header buttons)"
@@ -5785,7 +9142,7 @@ pub fn app() -> Element {
                                         });
                                     },
                                     option { value: "all", selected: search_col().is_none(), "All columns" }
-                                    for (idx, col_name) in grid_snapshot.column_model().names().iter().enumerate() {
+                                    for (idx, col_name) in column_names.iter().enumerate() {
                                         option {
                                             key: "{idx}",
                                             value: "{idx}",
@@ -5814,6 +9171,7 @@ pub fn app() -> Element {
                                 label { "Lo:" }
                                 input {
                                     r#type: "text",
+                                    aria_label: "Numeric search lower bound",
                                     style: "{BUTTON_STYLE} width: 90px;",
                                     value: "{search_lo}",
                                     oninput: move |evt| search_lo.set(evt.value()),
@@ -5821,6 +9179,7 @@ pub fn app() -> Element {
                                 label { "Hi:" }
                                 input {
                                     r#type: "text",
+                                    aria_label: "Numeric search upper bound",
                                     style: "{BUTTON_STYLE} width: 90px;",
                                     value: "{search_hi}",
                                     oninput: move |evt| search_hi.set(evt.value()),
@@ -5830,16 +9189,95 @@ pub fn app() -> Element {
                                 style: "{APP_BUTTON_STYLE}",
                                 disabled: search_busy(),
                                 onclick: move |_| {
-                                    // Clone in the FnMut body, before the
-                                    // async block (E0507 guard).
+                                    let numeric = search_numeric();
+                                    let use_duckdb = duckdb_available();
+                                    // Fast synchronous path: avoid cloning the entire Grid or
+                                    // triggering an intermediate "searching…" render when the
+                                    // query runs directly in Rust without any `.await`.
+                                    if !numeric {
+                                        let query_owned = search_query();
+                                        let query = query_owned.trim();
+                                        if query.is_empty() {
+                                            search_hits.set(Vec::new());
+                                            search_status.set("search failed: enter a search query".to_string());
+                                            search_status_is_error.set(true);
+                                            return;
+                                        }
+                                        let use_regex = search_regex();
+                                        let selected_raw = search_col();
+                                        let needs_duckdb = use_duckdb && !use_regex && {
+                                            let col_count = grid.peek().column_model().len();
+                                            selected_raw.filter(|&c| c < col_count).is_none()
+                                        };
+                                        if !needs_duckdb {
+                                            let result = {
+                                                let g = grid.peek();
+                                                let column_count = g.column_model().len();
+                                                let selected_col =
+                                                    selected_raw.filter(|&c| c < column_count);
+                                                if selected_col.is_some() || use_regex {
+                                                    state::core_search_hits_filtered(
+                                                        &g,
+                                                        query,
+                                                        selected_col,
+                                                        use_regex,
+                                                    )
+                                                } else {
+                                                    Ok(state::core_search_hits(&g, query))
+                                                }
+                                            };
+                                            match result {
+                                                Ok(hits) => {
+                                                    let n = hits.len();
+                                                    search_hits.set(hits);
+                                                    search_status.set(format!(
+                                                        "{n} hit{}",
+                                                        if n == 1 { "" } else { "s" }
+                                                    ));
+                                                    search_status_is_error.set(false);
+                                                }
+                                                Err(e) => {
+                                                    search_hits.set(Vec::new());
+                                                    search_status
+                                                        .set(format!("search failed: {e}"));
+                                                    search_status_is_error.set(true);
+                                                }
+                                            }
+                                            return;
+                                        }
+                                    } else if !use_duckdb {
+                                        let result = (|| -> Result<Vec<crate::duckdb::SearchHit>, String> {
+                                            let lo = state::parse_numeric_bound(&search_lo())?;
+                                            let hi = state::parse_numeric_bound(&search_hi())?;
+                                            let g = grid.peek();
+                                            state::core_numeric_range_hits(&g, lo, hi)
+                                        })();
+                                        match result {
+                                            Ok(hits) => {
+                                                let n = hits.len();
+                                                search_hits.set(hits);
+                                                search_status.set(format!(
+                                                    "{n} hit{}",
+                                                    if n == 1 { "" } else { "s" }
+                                                ));
+                                                search_status_is_error.set(false);
+                                            }
+                                            Err(e) => {
+                                                search_hits.set(Vec::new());
+                                                search_status
+                                                    .set(format!("search failed: {e}"));
+                                                search_status_is_error.set(true);
+                                            }
+                                        }
+                                        return;
+                                    }
+                                    // Async DuckDB path: clone the Grid before entering async move.
                                     let snapshot = grid.read().clone();
-                                    async move {
+                                    let _ = spawn(async move {
                                         search_busy.set(true);
                                         search_status.set("searching…".to_string());
                                         search_status_is_error.set(false);
-                                        let numeric = search_numeric();
-                                        let column_count =
-                                            snapshot.column_model().len();
+                                        let column_count = snapshot.column_model().len();
                                         let result: Result<
                                             Vec<crate::duckdb::SearchHit>,
                                             String,
@@ -5851,21 +9289,11 @@ pub fn app() -> Element {
                                                 let hi = state::parse_numeric_bound(
                                                     &search_hi(),
                                                 )?;
-                                                if !duckdb_available() {
-                                                    // No-DuckDB fallback: the
-                                                    // core scan (GREL toNumber
-                                                    // coercion; see
-                                                    // core_numeric_range_hits'
-                                                    // docs for the semantic
-                                                    // differences vs the
-                                                    // engine path).
-                                                    return state::core_numeric_range_hits(
-                                                        &snapshot, lo, hi,
-                                                    );
-                                                }
-                                                crate::duckdb::load_grid_batched(
+                                                let rev = grid_rev();
+                                                crate::duckdb::ensure_grid_loaded(
                                                     &snapshot,
                                                     "refine_search",
+                                                    rev,
                                                 )
                                                 .await
                                                 .map_err(|e| e.to_string())?;
@@ -5882,45 +9310,23 @@ pub fn app() -> Element {
                                             } else {
                                                 let query = search_query();
                                                 let query = query.trim();
-                                                if query.is_empty() {
-                                                    return Err(
-                                                        "enter a search query".to_string()
-                                                    );
-                                                }
-                                                let selected_col = search_col()
-                                                    .filter(|&c| c < column_count);
-                                                let use_regex = search_regex();
-                                                if selected_col.is_some() || use_regex {
-                                                    state::core_search_hits_filtered(
-                                                        &snapshot,
-                                                        query,
-                                                        selected_col,
-                                                        use_regex,
-                                                    )
-                                                } else if duckdb_available() {
-                                                    crate::duckdb::load_grid_batched(
-                                                        &snapshot,
-                                                        "refine_search",
-                                                    )
-                                                    .await
-                                                    .map_err(|e| e.to_string())?;
-                                                    let json = crate::duckdb::cross_column_search_json(
-                                                        "refine_search",
-                                                        column_count,
-                                                        query,
-                                                    )
-                                                    .await
-                                                    .map_err(|e| e.to_string())?;
-                                                    crate::duckdb::parse_search_results(&json)
-                                                        .map_err(|e| e.to_string())
-                                                } else {
-                                                    // No-DuckDB fallback: the
-                                                    // core cross-column search
-                                                    // (same triple shape).
-                                                    Ok(state::core_search_hits(
-                                                        &snapshot, query,
-                                                    ))
-                                                }
+                                                let rev = grid_rev();
+                                                crate::duckdb::ensure_grid_loaded(
+                                                    &snapshot,
+                                                    "refine_search",
+                                                    rev,
+                                                )
+                                                .await
+                                                .map_err(|e| e.to_string())?;
+                                                let json = crate::duckdb::cross_column_search_json(
+                                                    "refine_search",
+                                                    column_count,
+                                                    query,
+                                                )
+                                                .await
+                                                .map_err(|e| e.to_string())?;
+                                                crate::duckdb::parse_search_results(&json)
+                                                    .map_err(|e| e.to_string())
                                             }
                                         }
                                         .await;
@@ -5942,7 +9348,7 @@ pub fn app() -> Element {
                                             }
                                         }
                                         search_busy.set(false);
-                                    }
+                                    });
                                 },
                                 "Search"
                             }
@@ -6115,6 +9521,8 @@ pub fn app() -> Element {
                                                             .execute(*op, &mut grid.write());
                                                         match exec_res {
                                                             Ok(()) => {
+                                                                bump_rev(grid_data_rev);
+                                                                bump_rev(grid_schema_rev);
                                                                 let msg = format!(
                                                                     "SQL edit applied: {changed_cells} cell(s) updated (undoable)"
                                                                 );
@@ -6284,13 +9692,13 @@ pub fn app() -> Element {
                         }
                         if has_sql_result {
                             div { style: "overflow-x: auto; max-height: 320px; overflow-y: auto;",
-                                table { style: "border-collapse: collapse; font-size: 0.85rem;",
+                                table { aria_label: "SQL query results", style: "border-collapse: collapse; font-size: 0.85rem;",
                                     thead { tr { {sql_head_cells.into_iter()} } }
                                     tbody { {sql_body_rows.into_iter()} }
                                 }
                             }
                         }
-                        p { style: "{sql_status_style}", "{sql_status}" }
+                        p { role: if sql_status_is_error() { "alert" } else { "status" }, style: "{sql_status_style}", "{sql_status}" }
                     }
                     }
                     // ---- reconciliation: service connection ----
@@ -6301,12 +9709,14 @@ pub fn app() -> Element {
                             label { "Service URL:" }
                             input {
                                 r#type: "text",
+                                aria_label: "Reconciliation service URL",
                                 style: "flex:1; min-width: 220px; font-family: ui-monospace, monospace;",
                                 value: "{recon_service_url}",
                                 oninput: move |evt| recon_service_url.set(evt.value()),
                             }
                             label { "API version:" }
                             select {
+                                aria_label: "Reconciliation API version",
                                 style: "{BUTTON_STYLE}",
                                 onchange: move |evt| {
                                     if let Ok(version) = refiners_core::ReconVersionChoice::parse(&evt.value()) {
@@ -6383,6 +9793,7 @@ pub fn app() -> Element {
                         div { style: "{BAR_STYLE}",
                             label { "Session headers (one Name: value per line):" }
                             textarea {
+                                aria_label: "Reconciliation session headers",
                                 style: "flex:1; min-width: 260px; min-height: 48px; font-family: ui-monospace, monospace;",
                                 rows: 2,
                                 placeholder: "Authorization: Bearer …",
@@ -6390,12 +9801,13 @@ pub fn app() -> Element {
                                 oninput: move |evt| recon_headers.set(evt.value()),
                             }
                         }
-                        p { style: "{recon_status_style} white-space: pre-wrap;", "{recon_status}" }
+                        p { role: if recon_status_is_error() { "alert" } else { "status" }, style: "{recon_status_style} white-space: pre-wrap;", "{recon_status}" }
                         p { style: "{HINT_STYLE} white-space: pre-wrap;", "{manifest_summary_text}" }
                         div { style: "{BAR_STYLE}",
                             label { "Type filter (optional):" }
                             input {
                                 r#type: "text",
+                                aria_label: "Reconciliation type filter",
                                 style: "{BUTTON_STYLE} width: 90px;",
                                 placeholder: "e.g. Q5 (human)",
                                 value: "{recon_type_id}",
@@ -6404,6 +9816,7 @@ pub fn app() -> Element {
                             label { "Candidate limit:" }
                             input {
                                 r#type: "number",
+                                aria_label: "Reconciliation candidate limit",
                                 style: "{BUTTON_STYLE} width: 70px;",
                                 value: "{recon_limit}",
                                 oninput: move |evt| recon_limit.set(evt.value()),
@@ -6488,6 +9901,9 @@ pub fn app() -> Element {
                                             let mut h = history.write();
                                             match state::apply_recon_results(&mut g, &mut h, col, results) {
                                                 Ok(n) => {
+                                                    if n > 0 {
+                                                        bump_rev(grid_data_rev);
+                                                    }
                                                     recon_facets.set(None);
                                                     recon_status.set(format!(
                                                         "reconciled {n} cell(s) in column {col} ({with_candidates} with candidates) — pick a row below and judge"
@@ -6624,6 +10040,8 @@ pub fn app() -> Element {
                                             ) {
                                                 Ok(op) => match h.execute(op, &mut g) {
                                                     Ok(()) => {
+                                                        bump_rev(grid_data_rev);
+                                                        bump_rev(grid_schema_rev);
                                                         // Column indices after
                                                         // `col` shifted: reset
                                                         // derived panel/view state
@@ -6683,6 +10101,7 @@ pub fn app() -> Element {
                             label { "Row:" }
                             input {
                                 r#type: "number",
+                                aria_label: "Reconciliation row index",
                                 style: "{BUTTON_STYLE} width: 70px;",
                                 value: "{judge_row}",
                                 oninput: move |evt| {
@@ -6719,6 +10138,7 @@ pub fn app() -> Element {
                         div { style: "{BAR_STYLE}",
                             label { "Copy recon from column:" }
                             select {
+                                aria_label: "Source column to copy reconciliation from",
                                 style: "{BUTTON_STYLE}",
                                 onchange: move |evt| {
                                     if let Ok(i) = evt.value().parse::<usize>() {
@@ -6736,6 +10156,9 @@ pub fn app() -> Element {
                                     let mut h = history.write();
                                     match state::copy_recon_between_columns(&mut g, &mut h, from, to) {
                                         Ok(n) => {
+                                            if n > 0 {
+                                                bump_rev(grid_data_rev);
+                                            }
                                             recon_facets.set(None);
                                             status.set(format!(
                                                 "copied recon from column {from} to column {to} ({n} cell(s))"
@@ -6756,13 +10179,14 @@ pub fn app() -> Element {
                     // ---- export section (below the transform bar) ----
                     if export_visible && main_tab() == state::MainTab::Export {
                     ExportPanel {
-                        grid: grid_snapshot.clone(),
-                        history: history.read().clone(),
+                        grid,
+                        grid_rev,
+                        history,
                         kind: export_kind,
                         view_rows: export_view_row_indices,
                         view_active: has_view_filter || has_view_sort,
                         view_valid,
-                        all_row_count: grid_snapshot.len(),
+                        all_row_count: snapshot_row_count,
                         // #1011: the facet column's value-label overlay
                         // is applied to the facet exports.
                         facet_labels: facet_value_labels()
@@ -6782,7 +10206,8 @@ pub fn app() -> Element {
                         div { style: "{BAR_STYLE}",
                             input {
                                 r#type: "file",
-                                accept: ".csv,.tsv,.json,.ndjson,.jsonl,.xml,.ttl,.fwf,.sql,.txt,.mrc,.marc,.marcxml,.marcjson,.xlsx,.xls,.xlsm,.xlsb,.ods,.zip,.tar.gz,.gz",
+                                aria_label: "Import data file",
+                                accept: ".csv,.tsv,.json,.ndjson,.jsonl,.xml,.ttl,.nt,.ntriples,.rdf,.owl,.jsonld,.fwf,.sql,.px,.wiki,.wikitext,.txt,.mrc,.marc,.marcxml,.marcjson,.xlsx,.xls,.xlsm,.xlsb,.ods,.zip,.tar.gz,.gz,.zst,.tar.zst,.tzst,.parquet",
                                 onchange: move |evt| async move {
                                     invalidate_import_preview();
                                     let Some(file) = evt.files().first().cloned() else {
@@ -6810,6 +10235,10 @@ pub fn app() -> Element {
                                             let detected =
                                                 state::detect_format(&name, &preview);
                                             import_format.set(detected);
+                                            if detected == state::ImportFormatKind::RdfTurtle {
+                                                import_rdf_format
+                                                    .set(state::rdf_format_for_file(&name));
+                                            }
                                             import_file_name.set(name.clone());
                                             let textarea_text =
                                                 state::import_textarea_text(detected, &bytes);
@@ -6844,6 +10273,7 @@ pub fn app() -> Element {
                         div { style: "{BAR_STYLE}",
                             label { "Format:" }
                             select {
+                                aria_label: "Import format",
                                 style: "{BUTTON_STYLE}",
                                 onchange: move |evt| {
                                     if let Some(f) =
@@ -6865,6 +10295,7 @@ pub fn app() -> Element {
                             ) {
                                 label { "Encoding:" }
                                 select {
+                                    aria_label: "Import file encoding",
                                     style: "{BUTTON_STYLE}",
                                     title: "Encoding used to decode the picked file's raw bytes; pasted content ignores this",
                                     onchange: move |evt| {
@@ -6882,6 +10313,7 @@ pub fn app() -> Element {
                             div { style: "{BAR_STYLE}",
                                 label { "Header row:" }
                                 select {
+                                    aria_label: "CSV header row mode",
                                     style: "{BUTTON_STYLE}",
                                     onchange: move |evt| {
                                         if let Some(mode) = state::CsvHeaderMode::from_label(&evt.value()) {
@@ -6895,6 +10327,7 @@ pub fn app() -> Element {
                                     label { "Header row number (1-based):" }
                                     input {
                                         r#type: "number",
+                                        aria_label: "CSV header row number",
                                         min: "1",
                                         style: "{BUTTON_STYLE}",
                                         value: "{import_csv_header_row}",
@@ -6909,6 +10342,7 @@ pub fn app() -> Element {
                                 label { "Discard initial N row(s):" }
                                 input {
                                     r#type: "number",
+                                    aria_label: "CSV rows to skip",
                                     min: "0",
                                     style: "{BUTTON_STYLE}",
                                     value: "{import_csv_skip_rows}",
@@ -6937,6 +10371,7 @@ pub fn app() -> Element {
                                 label { "Record path (JSON segments):" }
                                 input {
                                     r#type: "text",
+                                    aria_label: "JSON record path",
                                     style: "flex: 1; min-width: 180px; font-family: ui-monospace, monospace;",
                                     placeholder: "[\"payload\",\"rows\"]",
                                     value: "{import_json_record_path}",
@@ -6948,6 +10383,7 @@ pub fn app() -> Element {
                                 label { "Max depth:" }
                                 input {
                                     r#type: "number",
+                                    aria_label: "JSON max depth",
                                     min: "0",
                                     style: "{BUTTON_STYLE}",
                                     value: "{import_json_max_depth}",
@@ -6979,6 +10415,7 @@ pub fn app() -> Element {
                                 label { "Record element/path:" }
                                 input {
                                     r#type: "text",
+                                    aria_label: "XML record element or path",
                                     style: "flex: 1; min-width: 180px; font-family: ui-monospace, monospace;",
                                     placeholder: "row or root/row",
                                     value: "{import_xml_record_element}",
@@ -7019,6 +10456,7 @@ pub fn app() -> Element {
                                 label { "Sheet name:" }
                                 input {
                                     r#type: "text",
+                                    aria_label: "Spreadsheet sheet name",
                                     style: "width: 130px;",
                                     placeholder: "blank = use index",
                                     value: "{import_xls_sheet_name}",
@@ -7030,6 +10468,7 @@ pub fn app() -> Element {
                                 label { "Sheet index:" }
                                 input {
                                     r#type: "number",
+                                    aria_label: "Spreadsheet sheet index",
                                     min: "0",
                                     style: "width: 64px;",
                                     disabled: !import_xls_sheet_name().trim().is_empty(),
@@ -7044,6 +10483,7 @@ pub fn app() -> Element {
                                 label { "Header rows:" }
                                 input {
                                     r#type: "number",
+                                    aria_label: "Spreadsheet header rows",
                                     min: "0",
                                     style: "width: 64px;",
                                     value: "{import_xls_header_rows}",
@@ -7085,6 +10525,7 @@ pub fn app() -> Element {
                                 label { "Join separator:" }
                                 input {
                                     r#type: "text",
+                                    aria_label: "MARC join separator",
                                     style: "{BUTTON_STYLE}",
                                     value: "{marc_join_separator}",
                                     oninput: move |evt| {
@@ -7105,7 +10546,94 @@ pub fn app() -> Element {
                                 }
                             }
                         }
+                        if import_format() == state::ImportFormatKind::RdfTurtle {
+                            div { style: "{BAR_STYLE}",
+                                label { "RDF syntax:" }
+                                select {
+                                    aria_label: "RDF import syntax",
+                                    style: "{BUTTON_STYLE}",
+                                    onchange: move |evt| {
+                                        if let Some(fmt) = state::rdf_format_from_label(&evt.value()) {
+                                            import_rdf_format.set(fmt);
+                                            invalidate_import_preview();
+                                        }
+                                    },
+                                    {import_rdf_format_options.into_iter()}
+                                }
+                            }
+                            p { style: "{HINT_STYLE}",
+                                "Imports local RDF files or pasted text via refiners-core (Turtle, N-Triples, RDF/XML, JSON-LD)."
+                            }
+                        }
+                        if import_format() == state::ImportFormatKind::Orcid {
+                            div { style: "{BAR_STYLE}",
+                                label { "File format:" }
+                                select {
+                                    aria_label: "ORCID file format",
+                                    style: "{BUTTON_STYLE}",
+                                    onchange: move |evt| {
+                                        if let Some(fmt) =
+                                            state::OrcidFileFormat::from_label(&evt.value())
+                                        {
+                                            import_orcid_file_format.set(fmt);
+                                            invalidate_import_preview();
+                                        }
+                                    },
+                                    {import_orcid_file_format_options.into_iter()}
+                                }
+                                label { "Section:" }
+                                select {
+                                    aria_label: "ORCID section",
+                                    style: "{BUTTON_STYLE}",
+                                    onchange: move |evt| {
+                                        import_orcid_section.set(evt.value());
+                                        invalidate_import_preview();
+                                    },
+                                    {import_orcid_section_options.into_iter()}
+                                }
+                                if import_orcid_file_format() != state::OrcidFileFormat::Xml {
+                                    label { "JSON root:" }
+                                    select {
+                                        aria_label: "ORCID JSON root kind",
+                                        style: "{BUTTON_STYLE}",
+                                        onchange: move |evt| {
+                                            import_orcid_json_kind.set(evt.value());
+                                            invalidate_import_preview();
+                                        },
+                                        {import_orcid_json_kind_options.into_iter()}
+                                    }
+                                }
+                            }
+                            p { style: "{HINT_STYLE}",
+                                "Offline ORCID v3.0 file upload only (.xml / .json). Parses locally via refiners-core::orcid with no live ORCID API calls."
+                            }
+                        }
+                        if import_format() == state::ImportFormatKind::PcAxis {
+                            p { style: "{HINT_STYLE}",
+                                "PC-Axis (.px) statistical cube text; pick a .px file or paste PC-Axis content."
+                            }
+                        }
+                        if import_format() == state::ImportFormatKind::Wikitext {
+                            p { style: "{HINT_STYLE}",
+                                "MediaWiki wikitext table (.wiki / .wikitext or {{| ... |}}); pick a file or paste wikitext."
+                            }
+                        }
+                        if import_format() == state::ImportFormatKind::Zstd {
+                            p { style: "{HINT_STYLE}",
+                                "Zstd-compressed file (.csv.zst, .tsv.zst, .json.zst) or .tar.zst / .tzst archive; pick a file above (binary, bounded decompression)."
+                            }
+                        }
+                        if import_format() == state::ImportFormatKind::Parquet {
+                            p { style: "{HINT_STYLE}",
+                                if duckdb_available() {
+                                    "Local .parquet file upload via DuckDB-WASM read_parquet (OPFS/VFS). Pick a file above and click Import; preview is not available for Parquet."
+                                } else {
+                                    "Parquet import requires DuckDB-WASM. Enable DuckDB in the Projects panel first, then pick a .parquet file and click Import."
+                                }
+                            }
+                        }
                         textarea {
+                            aria_label: "Pasted data to import",
                             style: "width: 100%; height: 90px; font-family: ui-monospace, monospace; box-sizing: border-box;",
                             placeholder: "name,dept\nAlice,Engineering\nBob,Sales",
                             value: "{import_buffer}",
@@ -7155,8 +10683,10 @@ pub fn app() -> Element {
                                     if matches!(
                                         format,
                                         state::ImportFormatKind::Marc
+                                            | state::ImportFormatKind::Orcid
                                             | state::ImportFormatKind::Spreadsheet
                                             | state::ImportFormatKind::Archive
+                                            | state::ImportFormatKind::Zstd
                                     ) {
                                         return match state::parse_configured_import(
                                             &config,
@@ -7173,8 +10703,9 @@ pub fn app() -> Element {
                                                     History::new(),
                                                     String::new(),
                                                 );
+                                                main_tab.set(state::MainTab::Data);
                                                 status.set(format!(
-                                                    "imported {rows} rows ({}) via the core importer (history cleared)",
+                                                    "{rows} rows · {}",
                                                     format.label()
                                                 ));
                                                 status_is_error.set(false);
@@ -7184,6 +10715,93 @@ pub fn app() -> Element {
                                                 status_is_error.set(true);
                                             }
                                         };
+                                    }
+                                    // Local Parquet import: DuckDB-WASM
+                                    // reads the uploaded file via OPFS +
+                                    // VFS `read_parquet` and reconstructs
+                                    // the grid from row objects (same
+                                    // shape as file-source sampling).
+                                    if format == state::ImportFormatKind::Parquet {
+                                        if !duckdb_available() {
+                                            status.set(
+                                                "import failed: enable DuckDB in the Projects panel to import .parquet files"
+                                                    .to_string(),
+                                            );
+                                            status_is_error.set(true);
+                                            return;
+                                        }
+                                        let bytes = import_file_bytes();
+                                        if bytes.is_empty() {
+                                            status.set(
+                                                "import failed: pick a local .parquet file with the file picker"
+                                                    .to_string(),
+                                            );
+                                            status_is_error.set(true);
+                                            return;
+                                        }
+                                        let opfs_name = ".import-upload.parquet";
+                                        let vfs_path = "/import-input.parquet";
+                                        let table = "refine_parquet_import";
+                                        io_busy.set(true);
+                                        progress.set(Some(state::ProgressState {
+                                            done: 0,
+                                            total: 0,
+                                            label: "parquet import".to_string(),
+                                            elapsed_ms: 0.0,
+                                        }));
+                                        status.set(
+                                            "uploading .parquet file to OPFS and reading via DuckDB…"
+                                                .to_string(),
+                                        );
+                                        status_is_error.set(false);
+                                        let result: Result<Grid, String> = async {
+                                            refiners_web::projects::write_opfs_bytes(
+                                                opfs_name,
+                                                &bytes,
+                                            )
+                                            .await?;
+                                            crate::duckdb::register_opfs_file(opfs_name, vfs_path)
+                                                .await
+                                                .map_err(|e| e.to_string())?;
+                                            crate::duckdb::parquet_read_json(vfs_path, table)
+                                                .await
+                                                .map_err(|e| e.to_string())?;
+                                            let select_sql =
+                                                state::json_engine_select_sql(table)?;
+                                            let rows_json = crate::duckdb::query(&select_sql)
+                                                .await
+                                                .map_err(|e| e.to_string())?;
+                                            refiners_core::importer::parse_project_grid_json(
+                                                &rows_json,
+                                            )
+                                            .map_err(|e| e.to_string())
+                                        }
+                                        .await;
+                                        let _ = crate::duckdb::drop_vfs_file(vfs_path).await;
+                                        let _ =
+                                            refiners_web::projects::delete_opfs_file(opfs_name)
+                                                .await;
+                                        progress.set(None);
+                                        io_busy.set(false);
+                                        match result {
+                                            Ok(g) => {
+                                                let rows = g.len();
+                                                apply_loaded_grid(
+                                                    &load_targets,
+                                                    g,
+                                                    History::new(),
+                                                    String::new(),
+                                                );
+                                                main_tab.set(state::MainTab::Data);
+                                                status.set(format!("{rows} rows · Parquet"));
+                                                status_is_error.set(false);
+                                            }
+                                            Err(e) => {
+                                                status.set(format!("parquet import failed: {e}"));
+                                                status_is_error.set(true);
+                                            }
+                                        }
+                                        return;
                                     }
                                     // Engine-path import: large browser
                                     // JSON/CSV/TSV files route through the
@@ -7396,8 +11014,10 @@ pub fn app() -> Element {
                                                     History::new(),
                                                     String::new(),
                                                 );
+                                                main_tab.set(state::MainTab::Data);
                                                 status.set(format!(
-                                                    "imported {rows} rows via the DuckDB engine path (history cleared; engine type inference applies){engine_enc_note}"
+                                                    "{rows} rows{}",
+                                                    state::short_encoding_tag(&engine_enc_note)
                                                 ));
                                                 status_is_error.set(false);
                                             }
@@ -7455,19 +11075,11 @@ pub fn app() -> Element {
                                                 History::new(),
                                                 String::new(),
                                             );
+                                            main_tab.set(state::MainTab::Data);
+                                            let _ = (preview_used, routed, &config);
                                             status.set(format!(
-                                                "imported {rows} rows via the {}{enc_note}",
-                                                if preview_used || config.requires_rust() {
-                                                    "Rust importer (configured options/preview; history cleared)"
-                                                } else if routed == crate::duckdb::ImportPath::Engine {
-                                                    // The router preferred the
-                                                    // engine path for this size,
-                                                    // but the engine flow did not
-                                                    // run: DuckDB is unavailable.
-                                                    "Rust importer (history cleared; the router preferred the engine path for this size, but DuckDB is unavailable)"
-                                                } else {
-                                                    "Rust importer (history cleared)"
-                                                }
+                                                "{rows} rows{}",
+                                                state::short_encoding_tag(&enc_note)
                                             ));
                                             status_is_error.set(false);
                                         }
@@ -7503,6 +11115,9 @@ pub fn app() -> Element {
                                     let mut h = history.write();
                                     match state::append_grid_rows(&mut g, &mut h, &incoming) {
                                         Ok(appended) => {
+                                            if appended > 0 {
+                                                bump_rev(grid_data_rev);
+                                            }
                                             clusters.set(Vec::new());
                                             cluster_ran.set(false);
                                             recon_facets.set(None);
@@ -7519,19 +11134,19 @@ pub fn app() -> Element {
                             }
                         }
                         if import_preview_visible {
-                            div { style: "border: 1px solid #ddd; border-radius: 4px; padding: 6px; margin: 6px 0; background: #f8f8f8;",
+                            div { style: "border: 1px solid var(--border); border-radius: 4px; padding: 6px; margin: 6px 0; background: var(--surface-alt);",
                                 if !import_preview_summary.is_empty() {
-                                    p { style: "{STATUS_OK_STYLE}", "{import_preview_summary}" }
+                                    p { role: "status", aria_live: "polite", style: "{STATUS_OK_STYLE}", "{import_preview_summary}" }
                                 }
                                 if !import_preview_error.is_empty() {
-                                    p { style: "{STATUS_ERR_STYLE}", "{import_preview_error}" }
+                                    p { role: "alert", style: "{STATUS_ERR_STYLE}", "{import_preview_error}" }
                                 }
                                 if !import_preview_column_elements.is_empty() {
                                     div { style: "overflow-x: auto; max-height: 320px; overflow-y: auto;",
-                                        table { style: "border-collapse: collapse; font-size: 0.85rem;",
+                                        table { aria_label: "Import preview", style: "border-collapse: collapse; font-size: 0.85rem;",
                                             thead {
                                                 tr {
-                                                    th { style: "{PROFILE_HEAD_STYLE}", "Row" }
+                                                    th { scope: "col", style: "{PROFILE_HEAD_STYLE}", "Row" }
                                                     {import_preview_column_elements.into_iter()}
                                                 }
                                             }
@@ -7546,6 +11161,7 @@ pub fn app() -> Element {
                         div { style: "{BAR_STYLE}",
                             label { "Source:" }
                             select {
+                                aria_label: "Sample source",
                                 style: "{BUTTON_STYLE}",
                                 onchange: move |evt| sample_source.set(evt.value()),
                                 option { value: "grid", selected: sample_source() == "grid", "current grid" }
@@ -7554,6 +11170,7 @@ pub fn app() -> Element {
                             if sample_source() == "file" {
                                 input {
                                     r#type: "file",
+                                    aria_label: "Sample input file",
                                     accept: ".csv,.tsv,.parquet",
                                     onchange: move |evt| async move {
                                         let Some(file) = evt.files().first().cloned() else {
@@ -7581,6 +11198,7 @@ pub fn app() -> Element {
                         div { style: "{BAR_STYLE}",
                             label { "Sample rows:" }
                             select {
+                                aria_label: "Sample method",
                                 style: "{BUTTON_STYLE}",
                                 onchange: move |evt| sample_method.set(evt.value()),
                                 option { value: "first", selected: sample_method() == "first", "first N" }
@@ -7591,6 +11209,7 @@ pub fn app() -> Element {
                             }
                             input {
                                 r#type: "text",
+                                aria_label: "Sample size",
                                 style: "{BUTTON_STYLE} width: 70px;",
                                 placeholder: "size",
                                 title: "Row count, stride or percent depending on the method",
@@ -7599,6 +11218,7 @@ pub fn app() -> Element {
                             }
                             input {
                                 r#type: "text",
+                                aria_label: "Sample random seed (optional)",
                                 style: "{BUTTON_STYLE} width: 90px;",
                                 placeholder: "seed (opt.)",
                                 title: "Optional seed for repeatable reservoir/bernoulli samples",
@@ -7857,17 +11477,46 @@ pub fn app() -> Element {
                         }
                     }
                     }
-                    // ---- terminal query console: the
-                    // 'sql' command is the SQL panel's capability in
-                    // console form, so the terminal shares the
-                    // sql-input module gate (fail-open, one
-                    // resolution point) instead of a new module id.
-                    if sql_panel_visible && main_tab() == state::MainTab::Sql {
-                    TerminalPanel {
-                        grid: grid_snapshot.clone(),
-                        duckdb_available: duckdb_available(),
+                }
+            }
+            if sql_panel_visible {
+                div { class: "refiners-term-bar",
+                    button {
+                        r#type: "button",
+                        style: "{APP_BUTTON_STYLE}",
+                        aria_expanded: "{term_open()}",
+                        aria_controls: "terminal-drawer-container",
+                        onclick: move |_| term_open.set(!term_open()),
+                        if term_open() { "Terminal ▾" } else { "Terminal ▸" }
                     }
+                    span { style: "{HINT_STYLE}", "Console (help, columns, grel, load, sql)" }
+                }
+                if term_open() {
+                    div { id: "terminal-drawer-container", style: "padding: 0 14px 12px;",
+                        TerminalSync {
+                            grid,
+                            grid_mode,
+                            grid_data_rev,
+                            grid_schema_rev,
+                            grid_row_mark_rev,
+                            duckdb_available: duckdb_available(),
+                        }
                     }
+                }
+            }
+            }
+            if replace_open() {
+                ReplacePanel {
+                    grid,
+                    history,
+                    grid_data_rev,
+                    default_col: facet_col(),
+                    on_close: move |_| {
+                        replace_open.set(false);
+                        focus_element_by_id("header-replace-btn");
+                    },
+                    status,
+                    status_is_error,
                 }
             }
             footer { class: "refiners-footer",

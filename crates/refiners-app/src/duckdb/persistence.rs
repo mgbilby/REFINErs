@@ -104,7 +104,6 @@ use std::fmt;
 
 use refiners_core::importer::{MAX_COLUMNS, MAX_IMPORT_BYTES, MAX_IMPORT_ROWS, MAX_TOTAL_CELLS};
 use refiners_core::{Cell, CellExtData, CellValue, ColumnModel, Grid, GridMode, Recon, RefineError, Row};
-use refiners_export::sql_exporter::escape_identifier;
 use refiners_web::projects::validate_project_name;
 use refiners_web::CellDto;
 use serde_json::Value;
@@ -376,9 +375,12 @@ pub struct LoadedProjectDb {
 /// [`validate_project_name`] rules (no separators/control characters,
 /// length cap, reserved names).
 pub fn normalize_project_name(name: &str) -> Result<String, PersistenceError> {
+    const SUFFIX: &str = ".duckdb";
     let trimmed = name.trim();
-    let stripped = if trimmed.to_lowercase().ends_with(".duckdb") {
-        &trimmed[..trimmed.len() - ".duckdb".len()]
+    let stripped = if trimmed.len() >= SUFFIX.len()
+        && trimmed.as_bytes()[trimmed.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX.as_bytes())
+    {
+        &trimmed[..trimmed.len() - SUFFIX.len()]
     } else {
         trimmed
     };
@@ -387,20 +389,31 @@ pub fn normalize_project_name(name: &str) -> Result<String, PersistenceError> {
 
 /// The OPFS file name for a normalized project name.
 pub fn project_file_name(name: &str) -> String {
-    format!("{name}.duckdb")
+    let mut out = String::with_capacity(name.len() + ".duckdb".len());
+    out.push_str(name);
+    out.push_str(".duckdb");
+    out
 }
 
 /// The native `opfs://` database path for a normalized project name.
 /// Path semantics beyond the flat file name are a Track B
 /// verification item (see the module docs).
 pub fn opfs_db_path(name: &str) -> String {
-    format!("opfs://{}", project_file_name(name))
+    let mut out = String::with_capacity("opfs://".len() + name.len() + ".duckdb".len());
+    out.push_str("opfs://");
+    out.push_str(name);
+    out.push_str(".duckdb");
+    out
 }
 
 /// The worker-VFS database path for a normalized project name (the
 /// fallback mechanism).
 pub fn vfs_db_path(name: &str) -> String {
-    format!("/{}", project_file_name(name))
+    let mut out = String::with_capacity(1 + name.len() + ".duckdb".len());
+    out.push('/');
+    out.push_str(name);
+    out.push_str(".duckdb");
+    out
 }
 
 /// Parses an OPFS root file name back into a project name for listing:
@@ -613,18 +626,35 @@ pub fn load_button_state(input: &PersistenceButtonInput) -> ButtonState {
 /// Encodes one cell value as [`CellDto`] JSON text. Non-finite numbers
 /// are rejected (see the module docs' fidelity limitations).
 fn encode_cell(value: &CellValue, row: usize, col: usize) -> Result<String, PersistenceError> {
-    let dto = match value {
-        CellValue::Null => CellDto::Null,
-        CellValue::String(s) => CellDto::String(s.clone()),
-        CellValue::Number(n) if n.is_finite() => CellDto::Number(*n),
-        CellValue::Number(_) => {
-            return Err(PersistenceError::NonFiniteNumber { row, col });
+    match value {
+        CellValue::Null => Ok("\"null\"".to_string()),
+        CellValue::Boolean(true) => Ok("{\"boolean\":true}".to_string()),
+        CellValue::Boolean(false) => Ok("{\"boolean\":false}".to_string()),
+        CellValue::Number(n) if n.is_finite() => {
+            let mut out = Vec::with_capacity(24);
+            out.extend_from_slice(b"{\"number\":");
+            serde_json::to_writer(&mut out, n)
+                .map_err(|e| PersistenceError::EncodeFailed(e.to_string()))?;
+            out.push(b'}');
+            // serde_json::to_writer emits valid ASCII/UTF-8.
+            String::from_utf8(out).map_err(|e| PersistenceError::EncodeFailed(e.to_string()))
         }
-        CellValue::Boolean(b) => CellDto::Boolean(*b),
-        CellValue::Date(iso) => CellDto::Date(iso.clone()),
-        CellValue::Error(msg) => CellDto::Error(msg.clone()),
-    };
-    serde_json::to_string(&dto).map_err(|e| PersistenceError::EncodeFailed(e.to_string()))
+        CellValue::Number(_) => Err(PersistenceError::NonFiniteNumber { row, col }),
+        CellValue::String(s) => encode_tagged_str("{\"string\":", s),
+        CellValue::Date(iso) => encode_tagged_str("{\"date\":", iso),
+        CellValue::Error(msg) => encode_tagged_str("{\"error\":", msg),
+    }
+}
+
+/// Encodes `{"<tag>":"<json-escaped value>"}` into a single pre-sized buffer.
+fn encode_tagged_str(prefix: &str, value: &str) -> Result<String, PersistenceError> {
+    let mut out = Vec::with_capacity(prefix.len() + value.len() + 3);
+    out.extend_from_slice(prefix.as_bytes());
+    serde_json::to_writer(&mut out, value)
+        .map_err(|e| PersistenceError::EncodeFailed(e.to_string()))?;
+    out.push(b'}');
+    // serde_json::to_writer emits valid UTF-8 and prefix/'}' are ASCII.
+    String::from_utf8(out).map_err(|e| PersistenceError::EncodeFailed(e.to_string()))
 }
 
 /// Shapes a grid into long-format cell rows for the `"cells"` table.
@@ -675,27 +705,25 @@ pub fn meta_rows(meta: &PersistenceMeta) -> Vec<(String, String)> {
         GridMode::Rows => "rows",
         GridMode::Records => "records",
     };
-    let mut rows = vec![
-        ("format_version".to_string(), meta.format_version.to_string()),
-        (
-            "engine_version".to_string(),
-            serde_json::to_string(&meta.engine_version)
-                .expect("string serialization cannot fail"),
-        ),
-        ("row_count".to_string(), meta.row_count.to_string()),
-        (
-            "columns".to_string(),
-            serde_json::to_string(&meta.columns).expect("string vec serialization cannot fail"),
-        ),
-        (
-            "key_column_index".to_string(),
-            meta.key_column_index.to_string(),
-        ),
-        (
-            "mode".to_string(),
-            serde_json::to_string(mode).expect("string serialization cannot fail"),
-        ),
-    ];
+    let mut rows = Vec::with_capacity(6 + usize::from(meta.history_json.is_some()));
+    rows.push(("format_version".to_string(), meta.format_version.to_string()));
+    rows.push((
+        "engine_version".to_string(),
+        serde_json::to_string(&meta.engine_version).expect("string serialization cannot fail"),
+    ));
+    rows.push(("row_count".to_string(), meta.row_count.to_string()));
+    rows.push((
+        "columns".to_string(),
+        serde_json::to_string(&meta.columns).expect("string vec serialization cannot fail"),
+    ));
+    rows.push((
+        "key_column_index".to_string(),
+        meta.key_column_index.to_string(),
+    ));
+    rows.push((
+        "mode".to_string(),
+        serde_json::to_string(mode).expect("string serialization cannot fail"),
+    ));
     if let Some(history) = &meta.history_json {
         rows.push((
             "history_json".to_string(),
@@ -707,96 +735,228 @@ pub fn meta_rows(meta: &PersistenceMeta) -> Vec<(String, String)> {
 
 // ----- SQL generation (module-generated only; fixed table names) -----
 
+/// Appends a double-quoted SQL identifier directly into `out` without
+/// allocating intermediate `String`s. Fast path copies names without `"`
+/// in a single `push_str`.
+fn write_escaped_identifier(out: &mut String, name: &str) {
+    out.push('"');
+    if !name.contains('"') {
+        out.push_str(name);
+    } else {
+        let mut rest = name;
+        while let Some(pos) = rest.find('"') {
+            out.push_str(&rest[..pos]);
+            out.push_str("\"\"");
+            rest = &rest[pos + 1..];
+        }
+        out.push_str(rest);
+    }
+    out.push('"');
+}
+
+/// Appends one `PersistenceRow` VALUES tuple directly into `out` using
+/// `super::write_escaped_literal` (zero per-cell heap allocations).
+fn write_persistence_row_tuple(out: &mut String, r: &PersistenceRow) {
+    use fmt::Write;
+    let _ = write!(out, "({}, {}, ", r.row_idx, r.col_idx);
+    super::write_escaped_literal(out, &r.value_json);
+    out.push_str(", ");
+    match r.recon_json.as_deref() {
+        Some(recon) => super::write_escaped_literal(out, recon),
+        None => out.push_str("NULL"),
+    }
+    out.push_str(", ");
+    match r.ext_json.as_deref() {
+        Some(ext) => super::write_escaped_literal(out, ext),
+        None => out.push_str("NULL"),
+    }
+    out.push(')');
+}
+
+/// Appends the DDL statements creating (or replacing) the persistence tables.
+fn append_persistence_schema_sql(out: &mut Vec<String>) {
+    let mut cells_ddl = String::with_capacity(140 + CELLS_TABLE.len());
+    cells_ddl.push_str("CREATE OR REPLACE TABLE ");
+    write_escaped_identifier(&mut cells_ddl, CELLS_TABLE);
+    cells_ddl.push_str(
+        " (\"row_idx\" INTEGER, \"col_idx\" INTEGER, \"value\" VARCHAR, \"recon\" VARCHAR, \"ext\" VARCHAR);",
+    );
+
+    let mut meta_ddl = String::with_capacity(72 + META_TABLE.len());
+    meta_ddl.push_str("CREATE OR REPLACE TABLE ");
+    write_escaped_identifier(&mut meta_ddl, META_TABLE);
+    meta_ddl.push_str(" (\"key\" VARCHAR, \"value\" VARCHAR);");
+
+    out.push(cells_ddl);
+    out.push(meta_ddl);
+}
+
 /// The DDL statements creating (or replacing) the persistence tables.
 pub fn persistence_schema_sql() -> Vec<String> {
-    let cells = escape_identifier(CELLS_TABLE);
-    let meta = escape_identifier(META_TABLE);
-    vec![
-        format!(
-            "CREATE OR REPLACE TABLE {cells} (\"row_idx\" INTEGER, \"col_idx\" INTEGER, \"value\" VARCHAR, \"recon\" VARCHAR, \"ext\" VARCHAR);"
-        ),
-        format!("CREATE OR REPLACE TABLE {meta} (\"key\" VARCHAR, \"value\" VARCHAR);"),
-    ]
+    let mut out = Vec::with_capacity(2);
+    append_persistence_schema_sql(&mut out);
+    out
+}
+
+/// Streams batched cell INSERT statements directly into `out`, packed
+/// under [`super::MAX_LOAD_STATEMENT_LEN`] with a single reusable row
+/// buffer (exact same splitting behavior as `super::pack_statements`).
+fn append_persistence_insert_sql(out: &mut Vec<String>, rows: &[PersistenceRow]) {
+    if rows.is_empty() {
+        return;
+    }
+    let mut prefix = String::with_capacity(76 + CELLS_TABLE.len());
+    prefix.push_str("INSERT INTO ");
+    write_escaped_identifier(&mut prefix, CELLS_TABLE);
+    prefix.push_str(" (\"row_idx\", \"col_idx\", \"value\", \"recon\", \"ext\") VALUES ");
+
+    let est_bytes: usize = rows
+        .iter()
+        .map(|r| {
+            r.value_json.len()
+                + r.recon_json.as_deref().map_or(4, |s| s.len() + 2)
+                + r.ext_json.as_deref().map_or(4, |s| s.len() + 2)
+                + 18
+        })
+        .sum();
+    let total_est = prefix.len().saturating_add(est_bytes).saturating_add(2);
+    let est_stmt_cap = total_est.min(super::MAX_LOAD_STATEMENT_LEN);
+    out.reserve(total_est.div_ceil(super::MAX_LOAD_STATEMENT_LEN).max(1));
+
+    let mut current = String::with_capacity(est_stmt_cap);
+    current.push_str(&prefix);
+    let mut row_buf = String::with_capacity(128);
+    let mut in_statement = 0usize;
+
+    for r in rows {
+        row_buf.clear();
+        write_persistence_row_tuple(&mut row_buf, r);
+
+        let added = row_buf.len() + usize::from(in_statement > 0);
+        // +1 accounts for the terminating ';'.
+        if in_statement > 0 && current.len() + added + 1 > super::MAX_LOAD_STATEMENT_LEN {
+            current.push(';');
+            let next_cap = est_stmt_cap.max(prefix.len().saturating_add(row_buf.len()).saturating_add(2));
+            out.push(std::mem::replace(
+                &mut current,
+                String::with_capacity(next_cap),
+            ));
+            current.push_str(&prefix);
+            in_statement = 0;
+        }
+        if in_statement > 0 {
+            current.push(',');
+        }
+        current.push_str(&row_buf);
+        in_statement += 1;
+    }
+    if in_statement > 0 {
+        current.push(';');
+        out.push(current);
+    }
 }
 
 /// The batched INSERT statements loading cell rows, packed under
-/// [`super::MAX_LOAD_STATEMENT_LEN`] by the shared `pack_statements`.
-/// JSON text goes through [`super::escape_literal`] (apostrophes
+/// [`super::MAX_LOAD_STATEMENT_LEN`] matching `pack_statements`.
+/// JSON text goes through `super::write_escaped_literal` (apostrophes
 /// doubled — validated against the DuckDB CLI).
 pub fn persistence_insert_sql(rows: &[PersistenceRow]) -> Vec<String> {
-    let prefix = format!(
-        "INSERT INTO {} (\"row_idx\", \"col_idx\", \"value\", \"recon\", \"ext\") VALUES ",
-        escape_identifier(CELLS_TABLE)
-    );
-    let tuples: Vec<String> = rows
+    let mut out = Vec::new();
+    append_persistence_insert_sql(&mut out, rows);
+    out
+}
+
+/// Streams batched meta INSERT statements directly into `out`, packed
+/// under [`super::MAX_LOAD_STATEMENT_LEN`] with a single reusable row
+/// buffer (exact same splitting behavior as `super::pack_statements`).
+fn append_persistence_meta_insert_sql(out: &mut Vec<String>, meta: &PersistenceMeta) {
+    let rows = meta_rows(meta);
+    if rows.is_empty() {
+        return;
+    }
+    let mut prefix = String::with_capacity(48 + META_TABLE.len());
+    prefix.push_str("INSERT INTO ");
+    write_escaped_identifier(&mut prefix, META_TABLE);
+    prefix.push_str(" (\"key\", \"value\") VALUES ");
+
+    let est_bytes: usize = rows
         .iter()
-        .map(|r| {
-            let recon = r
-                .recon_json
-                .as_deref()
-                .map(super::escape_literal)
-                .unwrap_or_else(|| "NULL".to_string());
-            let ext = r
-                .ext_json
-                .as_deref()
-                .map(super::escape_literal)
-                .unwrap_or_else(|| "NULL".to_string());
-            format!(
-                "({}, {}, {}, {}, {})",
-                r.row_idx,
-                r.col_idx,
-                super::escape_literal(&r.value_json),
-                recon,
-                ext
-            )
-        })
-        .collect();
-    super::pack_statements(&prefix, &tuples)
+        .map(|(k, v)| k.len() + v.len() + 9)
+        .sum();
+    let total_est = prefix.len().saturating_add(est_bytes).saturating_add(2);
+    let est_stmt_cap = total_est.min(super::MAX_LOAD_STATEMENT_LEN);
+    out.reserve(total_est.div_ceil(super::MAX_LOAD_STATEMENT_LEN).max(1));
+
+    let mut current = String::with_capacity(est_stmt_cap);
+    current.push_str(&prefix);
+    let mut row_buf = String::with_capacity(128);
+    let mut in_statement = 0usize;
+
+    for (k, v) in &rows {
+        row_buf.clear();
+        row_buf.push('(');
+        super::write_escaped_literal(&mut row_buf, k);
+        row_buf.push_str(", ");
+        super::write_escaped_literal(&mut row_buf, v);
+        row_buf.push(')');
+
+        let added = row_buf.len() + usize::from(in_statement > 0);
+        // +1 accounts for the terminating ';'.
+        if in_statement > 0 && current.len() + added + 1 > super::MAX_LOAD_STATEMENT_LEN {
+            current.push(';');
+            let next_cap = est_stmt_cap.max(prefix.len().saturating_add(row_buf.len()).saturating_add(2));
+            out.push(std::mem::replace(
+                &mut current,
+                String::with_capacity(next_cap),
+            ));
+            current.push_str(&prefix);
+            in_statement = 0;
+        }
+        if in_statement > 0 {
+            current.push(',');
+        }
+        current.push_str(&row_buf);
+        in_statement += 1;
+    }
+    if in_statement > 0 {
+        current.push(';');
+        out.push(current);
+    }
 }
 
 /// The batched INSERT statements loading the meta rows.
 pub fn persistence_meta_insert_sql(meta: &PersistenceMeta) -> Vec<String> {
-    let prefix = format!(
-        "INSERT INTO {} (\"key\", \"value\") VALUES ",
-        escape_identifier(META_TABLE)
-    );
-    let tuples: Vec<String> = meta_rows(meta)
-        .iter()
-        .map(|(k, v)| {
-            format!(
-                "({}, {})",
-                super::escape_literal(k),
-                super::escape_literal(v)
-            )
-        })
-        .collect();
-    super::pack_statements(&prefix, &tuples)
+    let mut out = Vec::new();
+    append_persistence_meta_insert_sql(&mut out, meta);
+    out
 }
 
 /// The SELECT reading all cell rows back, in grid order.
 pub fn persistence_select_sql() -> String {
-    format!(
-        "SELECT \"row_idx\", \"col_idx\", \"value\", \"recon\", \"ext\" FROM {} ORDER BY \"row_idx\", \"col_idx\"",
-        escape_identifier(CELLS_TABLE)
-    )
+    let mut out = String::with_capacity(104 + CELLS_TABLE.len());
+    out.push_str("SELECT \"row_idx\", \"col_idx\", \"value\", \"recon\", \"ext\" FROM ");
+    write_escaped_identifier(&mut out, CELLS_TABLE);
+    out.push_str(" ORDER BY \"row_idx\", \"col_idx\"");
+    out
 }
 
 /// The SELECT reading the meta rows back.
 pub fn persistence_meta_select_sql() -> String {
-    format!(
-        "SELECT \"key\", \"value\" FROM {}",
-        escape_identifier(META_TABLE)
-    )
+    let mut out = String::with_capacity(32 + META_TABLE.len());
+    out.push_str("SELECT \"key\", \"value\" FROM ");
+    write_escaped_identifier(&mut out, META_TABLE);
+    out
 }
 
 /// The full statement list for a save: one transaction wrapping the
 /// schema, cell inserts and meta inserts (atomicity — see the module
 /// docs).
 pub fn persistence_save_statements(rows: &[PersistenceRow], meta: &PersistenceMeta) -> Vec<String> {
-    let mut statements = vec![BEGIN_STATEMENT.to_string()];
-    statements.extend(persistence_schema_sql());
-    statements.extend(persistence_insert_sql(rows));
-    statements.extend(persistence_meta_insert_sql(meta));
+    let mut statements = Vec::with_capacity(5);
+    statements.push(BEGIN_STATEMENT.to_string());
+    append_persistence_schema_sql(&mut statements);
+    append_persistence_insert_sql(&mut statements, rows);
+    append_persistence_meta_insert_sql(&mut statements, meta);
     statements.push(COMMIT_STATEMENT.to_string());
     statements
 }
@@ -895,7 +1055,8 @@ pub fn parse_persistence_meta(json: &str) -> Result<PersistenceMeta, Persistence
     let rows = value
         .as_array()
         .ok_or_else(|| PersistenceError::InvalidJson("expected a JSON array of meta rows".to_string()))?;
-    let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
         let obj = row
             .as_object()
@@ -1235,17 +1396,30 @@ pub async fn save_project_db(
         .await
         .map_err(DuckDbError::Failed)?;
     let run_result: Result<(), DuckDbError> = async {
-        for chunk in super::chunk_load_statements(
-            &statements,
-            super::MAX_STATEMENTS_PER_BATCH,
-            super::MAX_BATCH_BYTES,
-        ) {
-            let json = serde_json::to_string(&chunk).map_err(|e| {
+        let max_statements = super::MAX_STATEMENTS_PER_BATCH.max(1);
+        let max_bytes = super::MAX_BATCH_BYTES.max(1);
+        let mut start = 0usize;
+        while start < statements.len() {
+            let mut end = start;
+            let mut chunk_bytes = 0usize;
+            while end < statements.len() {
+                let stmt_len = statements[end].len();
+                if end > start
+                    && (end - start >= max_statements
+                        || chunk_bytes.saturating_add(stmt_len) > max_bytes)
+                {
+                    break;
+                }
+                chunk_bytes = chunk_bytes.saturating_add(stmt_len);
+                end += 1;
+            }
+            let json = serde_json::to_string(&statements[start..end]).map_err(|e| {
                 DuckDbError::Failed(format!("failed to serialize batch: {e}"))
             })?;
             bindings::run_persistent_batch(&json)
                 .await
                 .map_err(DuckDbError::Failed)?;
+            start = end;
         }
         Ok(())
     }
@@ -1438,8 +1612,9 @@ mod tests {
         assert_eq!(rows[2].col_idx, 2);
     }
 
+    // persistence rows carries recon and ext data
     #[test]
-    fn persistence_rows_carries_recon_and_ext_data() {
+    fn persist_rows_carries_recon_and_ext_data() {
         let mut c = cell(CellValue::string("x"));
         c.set_recon(Some(matched_recon()));
         c.set_ext_data(Some(sample_ext()));
@@ -1452,8 +1627,9 @@ mod tests {
         assert!(ext_json.contains("prop-1"));
     }
 
+    // persistence rows rejects non finite numbers
     #[test]
-    fn persistence_rows_rejects_non_finite_numbers() {
+    fn persist_rows_rej_non_finite_nums() {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let g = grid_with_cells(
                 &["a", "b"],
@@ -1850,8 +2026,9 @@ mod tests {
 
     // ----- SQL generation (DuckDB CLI-validated shapes) -----
 
+    // schema and select sql match cli validated shapes
     #[test]
-    fn schema_and_select_sql_match_cli_validated_shapes() {
+    fn schema_select_sql_match_cli_validated() {
         assert_eq!(
             persistence_schema_sql(),
             vec![
@@ -1913,8 +2090,9 @@ mod tests {
         assert!(statements.iter().any(|s| s.starts_with("INSERT INTO \"meta\"")));
     }
 
+    // generated statements pass the single statement guard
     #[test]
-    fn generated_statements_pass_the_single_statement_guard() {
+    fn generated_statements_pass_single() {
         let g = grid_with_cells(
             &["a"],
             vec![vec![cell(CellValue::string("x;y"))]],
@@ -2129,8 +2307,9 @@ mod tests {
     // ----- host stubs -----
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host stubs validate then report unavailable
     #[test]
-    fn host_stubs_validate_then_report_unavailable() {
+    fn host_stubs_vld_then_report_unavailable() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

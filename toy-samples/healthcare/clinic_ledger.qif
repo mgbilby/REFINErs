@@ -1,0 +1,28 @@
+!Type:Bank
+D02/01/2025
+T-420.50
+PSample Medical Supplies
+MGloves and test strips
+LSupplies:Clinic
+C*
+^
+D02/03/2025
+T-1,150.00
+PDemo Lab Equipment Rental
+MFever monitor calibration
+LEquipment:Lease
+C*
+^
+D02/05/2025
+T2,500.00
+PCommunity Health Grant
+MQ1 synthetic operating stipend
+LIncome:Grants
+C*
+^
+D02/09/2025
+T-89.99
+PExample Telecom
+MClinic phone line
+LUtilities:Phone
+^

@@ -720,6 +720,89 @@ mod wasm_impl {
         Ok(())
     }
 
+    /// Reads raw bytes from a binary OPFS file (such as `.duckdb`).
+    /// Returns `Ok(None)` on `NotFoundError`.
+    async fn try_read_binary_file(
+        dir: &web_sys::FileSystemDirectoryHandle,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let handle_value = match JsFuture::from(dir.get_file_handle(name)).await {
+            Ok(v) => v,
+            Err(e) => {
+                if js_error_name(&e) == "NotFoundError" {
+                    return Ok(None);
+                }
+                return Err(js_err(&format!("cannot open '{name}'"), e));
+            }
+        };
+        let handle: web_sys::FileSystemFileHandle = handle_value
+            .dyn_into()
+            .map_err(|_| format!("'{name}' is not a file"))?;
+        let file: web_sys::File = JsFuture::from(handle.get_file())
+            .await
+            .map_err(|e| js_err(&format!("cannot read '{name}'"), e))?
+            .dyn_into()
+            .map_err(|_| format!("'{name}' did not resolve to a File"))?;
+        let size = file.size() as usize;
+        if size > refiners_core::importer::MAX_IMPORT_BYTES {
+            return Err(format!(
+                "'{name}' is {size} bytes, exceeding the {}-byte budget",
+                refiners_core::importer::MAX_IMPORT_BYTES
+            ));
+        }
+        let buf = JsFuture::from(file.array_buffer())
+            .await
+            .map_err(|e| js_err(&format!("cannot read '{name}' bytes"), e))?;
+        Ok(Some(js_sys::Uint8Array::new(&buf).to_vec()))
+    }
+
+    /// Renames a DuckDB-persisted project (`<old>.duckdb` -> `<new>.duckdb`),
+    /// mirroring [`rename_project`]: validates both names, checks the target
+    /// does not exist, reads the source bytes and optional `facet_labels`
+    /// sidecar before writing anything, checks storage quota, writes the new
+    /// files, and only then removes the old `.duckdb` file (and old sidecar
+    /// when no same-named JSON project still uses it).
+    pub async fn rename_duckdb_project(old_name: &str, new_name: &str) -> Result<(), String> {
+        let old_trimmed = old_name.trim();
+        let new_trimmed = new_name.trim();
+        let old_file = duckdb_file_name(old_trimmed);
+        let new_file = duckdb_file_name(new_trimmed);
+        if !is_duckdb_file_name(&old_file) {
+            return Err(format!("'{old_name}' is not a valid DuckDB project name"));
+        }
+        if !is_duckdb_file_name(&new_file) {
+            return Err(format!("'{new_name}' is not a valid DuckDB project name"));
+        }
+        if old_trimmed == new_trimmed {
+            return Err("the new name matches the current name".to_string());
+        }
+        let dir = opfs_root().await?;
+        if opfs_file_exists(&dir, &new_file).await {
+            return Err(format!("a DuckDB project named '{new_trimmed}' already exists"));
+        }
+        let Some(bytes) = try_read_binary_file(&dir, &old_file).await? else {
+            return Err(format!("project '{old_trimmed}' does not exist"));
+        };
+        let old_norm = validate_project_name(old_trimmed).ok();
+        let new_norm = validate_project_name(new_trimmed).ok();
+        let labels_json = if let Some(ref old_n) = old_norm {
+            try_read_text_file(&dir, &facet_labels_file_name(old_n))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let labels_len = labels_json.as_deref().map_or(0, str::len);
+        crate::quota::ensure_space(bytes.len().saturating_add(labels_len)).await?;
+        write_opfs_bytes(&new_file, &bytes).await?;
+        if let (Some(sidecar), Some(ref new_n)) = (&labels_json, &new_norm) {
+            write_text_file(&dir, &facet_labels_file_name(new_n), sidecar).await?;
+        }
+        delete_duckdb_project(old_trimmed).await?;
+        Ok(())
+    }
+
     /// Renames a project: reads the grid (and sidecars when present),
     /// writes them under the new name, then deletes the old files. The
     /// source is read fully before anything is written, and the old
@@ -936,8 +1019,8 @@ mod wasm_impl {
 #[cfg(target_arch = "wasm32")]
 pub use wasm_impl::{
     delete_duckdb_project, delete_opfs_file, delete_project, duplicate_project, list_projects,
-    list_root_files, load_project, load_settings, load_templates, rename_project, save_project,
-    save_settings, save_templates, write_opfs_bytes,
+    list_root_files, load_project, load_settings, load_templates, rename_duckdb_project,
+    rename_project, save_project, save_settings, save_templates, write_opfs_bytes,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -977,6 +1060,11 @@ pub async fn rename_project(_old_name: &str, _new_name: &str) -> Result<(), Stri
 
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn delete_duckdb_project(_name: &str) -> Result<(), String> {
+    Err(unavailable())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn rename_duckdb_project(_old_name: &str, _new_name: &str) -> Result<(), String> {
     Err(unavailable())
 }
 
@@ -1031,8 +1119,9 @@ mod tests {
         assert_eq!(validate_project_name("my project 2").unwrap(), "my project 2");
     }
 
+    // validate strips typed extension case insensitively
     #[test]
-    fn validate_strips_typed_extension_case_insensitively() {
+    fn vld_strips_typed_ext_case_insensitively() {
         assert_eq!(validate_project_name("foo.json").unwrap(), "foo");
         assert_eq!(validate_project_name("Foo.JSON").unwrap(), "Foo");
     }
@@ -1156,8 +1245,9 @@ mod tests {
         assert!(settings_from_json(&oversized).is_err());
     }
 
+    // templates codec round trips and validates
     #[test]
-    fn templates_codec_round_trips_and_validates() {
+    fn tmpls_codec_round_trips_and_vld() {
         let mut templates = std::collections::BTreeMap::new();
         templates.insert(
             "rows as list".to_string(),
@@ -1197,8 +1287,9 @@ mod tests {
         assert!(templates_from_json(&oversized).is_err());
     }
 
+    // templates file is not a project and its name is reserved
     #[test]
-    fn templates_file_is_not_a_project_and_its_name_is_reserved() {
+    fn tmpls_file_not_proj_name_reserved() {
         assert!(!is_project_file(TEMPLATES_FILE));
         assert!(validate_project_name("export_templates").is_err());
         assert!(validate_project_name("export_templates.json").is_err());

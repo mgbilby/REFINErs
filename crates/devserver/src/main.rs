@@ -34,6 +34,47 @@ async fn force_content_type(req: Request, next: Next) -> Response {
     res
 }
 
+/// Content-Security-Policy applied to responses served by `devserver`.
+///
+/// `'unsafe-inline'` is required in `script-src` for Trunk's injected
+/// inline loader and the service-worker registration script in
+/// `index.html`, and in `style-src` for Dioxus inline styles and the
+/// base `<style>` tag. `'wasm-unsafe-eval'` permits WebAssembly
+/// instantiation (app + DuckDB-WASM) without enabling JS `eval`.
+/// `blob:` allows DuckDB-WASM worker glue, and `data:` in `img-src`
+/// allows `data:image/svg+xml` preview images.
+const DEV_CSP: &str = concat!(
+    "default-src 'self'; ",
+    "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; ",
+    "style-src 'self' 'unsafe-inline'; ",
+    "img-src 'self' data: blob:; ",
+    "worker-src 'self' blob:; ",
+    "connect-src 'self' blob: https: http:; ",
+    "object-src 'none'; ",
+    "base-uri 'self'; ",
+    "frame-ancestors 'none'",
+);
+
+/// Adds defensive HTTP security headers to every served response.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(DEV_CSP),
+    );
+    res
+}
+
 #[tokio::main]
 async fn main() {
     let mut dir = PathBuf::from("./crates/refiners-web/static");
@@ -60,7 +101,8 @@ async fn main() {
 
     let app = Router::new()
         .fallback_service(ServeDir::new(&dir))
-        .layer(middleware::from_fn(force_content_type));
+        .layer(middleware::from_fn(force_content_type))
+        .layer(middleware::from_fn(security_headers));
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
     let listener = match tokio::net::TcpListener::bind(addr).await {

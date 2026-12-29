@@ -512,8 +512,9 @@ mod tests {
         assert!(compare_text_facet(&core, json).is_ok());
     }
 
+    // text facet detects order value and count mismatches
     #[test]
-    fn text_facet_detects_order_value_and_count_mismatches() {
+    fn text_fct_detects_order_val_cnt() {
         let core = vec![("a".to_string(), 2usize), ("b".to_string(), 1)];
         // Swapped order.
         let json = r#"[{"value":"b","count":1},{"value":"a","count":2}]"#;
@@ -605,8 +606,9 @@ mod tests {
         assert!(compare_numeric_facet(&core, stats_json, buckets_json).is_ok());
     }
 
+    // numeric facet empty stats map nan to null
     #[test]
-    fn numeric_facet_empty_stats_map_nan_to_null() {
+    fn num_fct_emp_stats_map_nan_to_null() {
         let core = stats(0, 3, 2, f64::NAN, f64::NAN, f64::NAN, vec![]);
         let stats_json =
             r#"[{"count":0,"null_count":3,"non_numeric_count":2,"min":null,"max":null,"mean":null}]"#;
@@ -629,8 +631,9 @@ mod tests {
         ));
     }
 
+    // numeric facet degenerate single bucket passes
     #[test]
-    fn numeric_facet_degenerate_single_bucket_passes() {
+    fn num_fct_degenerate_single_bucket_passes() {
         let core = stats(2, 0, 0, 7.0, 7.0, 7.0, vec![(7.0, 7.0, 2)]);
         let stats_json =
             r#"[{"count":2,"null_count":0,"non_numeric_count":0,"min":7,"max":7,"mean":7}]"#;
@@ -655,8 +658,9 @@ mod tests {
         ));
     }
 
+    // numeric facet detects count and bucket mismatches
     #[test]
-    fn numeric_facet_detects_count_and_bucket_mismatches() {
+    fn num_fct_detects_cnt_bucket_mismatches() {
         let core = stats(2, 1, 0, 1.0, 3.0, 2.0, vec![(1.0, 2.0, 1), (2.0, 3.0, 1)]);
         let buckets_json =
             r#"[{"idx":0,"lo":1,"hi":2,"c":1},{"idx":1,"lo":2,"hi":3,"c":1}]"#;
@@ -706,8 +710,9 @@ mod tests {
 
     // Host-target only: on wasm32 these are the real proof runs.
     #[cfg(not(target_arch = "wasm32"))]
+    // prove stubs run the core facet then report unavailable
     #[test]
-    fn prove_stubs_run_the_core_facet_then_report_unavailable() {
+    fn prove_stubs_run_core_fct_then_report() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -758,8 +763,9 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    // buckets sweep host stub runs each count then reports unavailable
     #[test]
-    fn buckets_sweep_host_stub_runs_each_count_then_reports_unavailable() {
+    fn buckets_sweep_host_stub_runs_each_cnt() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

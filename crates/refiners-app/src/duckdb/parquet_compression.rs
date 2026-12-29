@@ -284,8 +284,9 @@ mod tests {
 
     // ----- exact generator shapes (CLI-validated, s13d.sql) -----
 
+    // ordered download sql preserves insertion order
     #[test]
-    fn ordered_download_sql_preserves_insertion_order() {
+    fn ordered_download_sql_keep_insertion() {
         let sql = parquet_compressed_export_sql_ordered(
             "t",
             "/out.parquet",
@@ -414,8 +415,9 @@ mod tests {
     // ----- host stubs -----
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host stubs validate then report unavailable
     #[test]
-    fn host_stubs_validate_then_report_unavailable() {
+    fn host_stubs_vld_then_report_unavailable() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

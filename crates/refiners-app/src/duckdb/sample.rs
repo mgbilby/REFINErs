@@ -433,8 +433,9 @@ mod tests {
 
     // ----- exact generator shapes (CLI-validated, s11f.sql) -----
 
+    // reservoir rows shapes match cli validated sql
     #[test]
-    fn reservoir_rows_shapes_match_cli_validated_sql() {
+    fn reservoir_rows_shapes_match_cli() {
         assert_eq!(
             sample_sql(
                 &csv_source(),
@@ -459,8 +460,9 @@ mod tests {
         );
     }
 
+    // reservoir percent shapes match cli validated sql
     #[test]
-    fn reservoir_percent_shapes_match_cli_validated_sql() {
+    fn reservoir_percent_shapes_match_cli() {
         assert_eq!(
             sample_sql(
                 &table_source(),
@@ -511,8 +513,9 @@ mod tests {
         );
     }
 
+    // every kth and first shapes match cli validated sql
     #[test]
-    fn every_kth_and_first_shapes_match_cli_validated_sql() {
+    fn every_kth_first_shapes_match_cli() {
         assert_eq!(
             sample_sql(&parquet_source(), &SampleMethod::EveryKth { k: 3 }).unwrap(),
             "SELECT * EXCLUDE (rn) FROM (SELECT *, row_number() OVER () AS rn FROM \
@@ -524,8 +527,9 @@ mod tests {
         );
     }
 
+    // read csv tab delimiter uses the escape literal
     #[test]
-    fn read_csv_tab_delimiter_uses_the_escape_literal() {
+    fn read_csv_tab_delim_uses_the_esc_literal() {
         let source = SampleSource::ReadCsv {
             path: "/input.tsv".to_string(),
             header: true,
@@ -546,8 +550,9 @@ mod tests {
         assert!(sql.ends_with("USING SAMPLE reservoir(3 ROWS) REPEATABLE(42)"));
     }
 
+    // into table shape matches cli validated sql
     #[test]
-    fn into_table_shape_matches_cli_validated_sql() {
+    fn into_table_shape_match_cli_validated_sql() {
         assert_eq!(
             sample_into_table_sql(
                 &table_source(),
@@ -562,8 +567,9 @@ mod tests {
         );
     }
 
+    // escaping applies to paths and table names
     #[test]
-    fn escaping_applies_to_paths_and_table_names() {
+    fn esc_applies_to_paths_and_table_names() {
         let source = SampleSource::ReadCsv {
             path: "/O'Brien.csv".to_string(),
             header: false,
@@ -664,8 +670,9 @@ mod tests {
     // ----- host stubs -----
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host stubs validate then report unavailable
     #[test]
-    fn host_stubs_validate_then_report_unavailable() {
+    fn host_stubs_vld_then_report_unavailable() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

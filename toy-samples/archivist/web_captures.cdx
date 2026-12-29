@@ -1,0 +1,7 @@
+ CDX N b a m s k r M S V g
+# Synthetic web-archive capture index (RFC 2606 example.org)
+org,example)/ 20240115120000 https://example.org/ text/html 200 SHA1DEMO0001 - - 2048 0 demo-2024.warc.gz
+org,example)/about 20240201083000 https://example.org/about text/html 200 SHA1DEMO0002 - - 1536 2048 demo-2024.warc.gz
+org,example)/old 20240310154500 https://example.org/old text/html 301 SHA1DEMO0003 https://example.org/new - 312 3584 demo-2024.warc.gz
+org,example)/catalog 20240420091000 {"url":"https://example.org/catalog","mime":"application/json","status":"200","digest":"SHA1DEMO0004","length":"4096"}
+org,example)/missing 20240505172200 {"url":"https://example.org/missing","mime":"text/html","status":"404","digest":"SHA1DEMO0005","length":"512"}

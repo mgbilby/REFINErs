@@ -53,35 +53,71 @@ impl Default for QuartoExportOptions<'_> {
     }
 }
 
+const MAX_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
+
+#[inline]
+fn estimate_markdown_capacity(row_count: usize, col_count: usize, extra: usize) -> usize {
+    row_count
+        .saturating_add(2)
+        .saturating_mul(col_count)
+        .saturating_mul(16)
+        .saturating_add(extra)
+        .min(MAX_PREALLOC_BYTES)
+        .min(crate::MAX_EXPORT_OUTPUT_BYTES)
+}
+
+/// Single-pass GFM cell escaping directly into `out`, copying clean runs
+/// by slice. All escaped bytes are ASCII (`< 0x80`), so byte offsets are
+/// always valid UTF-8 boundaries.
+fn escape_markdown_into(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let repl = match bytes[i] {
+            b'\\' => "\\\\",
+            b'|' => "\\|",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'\r' => {
+                out.push_str(&text[start..i]);
+                out.push_str("<br>");
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+                continue;
+            }
+            b'\n' => "<br>",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&text[start..i]);
+        out.push_str(repl);
+        i += 1;
+        start = i;
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+}
+
 /// Escapes cell or header text for safe inclusion in a GFM pipe table.
 ///
 /// Replaces `\` → `\\`, `|` → `\|`, `<` → `&lt;`, `>` → `&gt;`, and
 /// normalizes `\r\n`, `\r`, and `\n` to `<br>`.
 pub fn escape_markdown_cell(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '|' => out.push_str("\\|"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    let _ = chars.next();
-                }
-                out.push_str("<br>");
-            }
-            '\n' => out.push_str("<br>"),
-            _ => out.push(c),
-        }
-    }
+    escape_markdown_into(&mut out, text);
     out
 }
 
-/// Encodes `value` as a safe double-quoted YAML scalar.
-fn yaml_double_quoted(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
+/// Writes `value` as a safe double-quoted YAML scalar directly into `out`.
+fn write_yaml_double_quoted(out: &mut String, value: &str) {
     out.push('"');
     for c in value.chars() {
         match c {
@@ -97,56 +133,91 @@ fn yaml_double_quoted(value: &str) -> String {
         }
     }
     out.push('"');
-    out
 }
 
-fn format_cell(value: &CellValue) -> String {
+#[inline]
+fn write_cell_markdown(out: &mut String, value: &CellValue, num_buf: &mut String) {
     match value {
-        CellValue::Null => String::new(),
-        CellValue::Error(msg) => format!("(error: {})", escape_markdown_cell(msg)),
-        other => escape_markdown_cell(&other.to_string()),
+        CellValue::Null => {}
+        CellValue::String(s) => escape_markdown_into(out, s),
+        CellValue::Number(n) => {
+            num_buf.clear();
+            let _ = write!(num_buf, "{n}");
+            // f64 Display output never contains \, |, <, >, \r, or \n.
+            out.push_str(num_buf);
+        }
+        CellValue::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        // Validated ISO-8601 UTC strings never contain markdown-escaped chars.
+        CellValue::Date(iso) => out.push_str(iso),
+        CellValue::Error(msg) => {
+            out.push_str("(error: ");
+            escape_markdown_into(out, msg);
+            out.push(')');
+        }
     }
 }
 
-fn write_row<'a>(out: &mut String, cells: impl IntoIterator<Item = &'a str>) {
-    out.push('|');
-    for cell in cells {
-        out.push(' ');
-        out.push_str(cell);
-        out.push_str(" |");
-    }
-    out.push('\n');
-}
-
-fn write_markdown_table(out: &mut String, grid: &Grid, rows: &[&Row]) {
+fn write_markdown_table_capped(
+    writer: &mut crate::capped::CappedWriter<Vec<u8>>,
+    grid: &Grid,
+    rows: &[&Row],
+    row_buf: &mut String,
+    num_buf: &mut String,
+) -> std::io::Result<()> {
     let names = grid.column_model().names();
     if names.is_empty() {
-        return;
+        return Ok(());
     }
 
-    let headers: Vec<String> = names.iter().map(|n| escape_markdown_cell(n)).collect();
-    write_row(out, headers.iter().map(String::as_str));
+    row_buf.clear();
+    row_buf.push('|');
+    for name in names {
+        row_buf.push(' ');
+        escape_markdown_into(row_buf, name);
+        row_buf.push_str(" |");
+    }
+    row_buf.push('\n');
+    std::io::Write::write_all(writer, row_buf.as_bytes())?;
 
-    let seps = std::iter::repeat_n("---", names.len());
-    write_row(out, seps);
+    row_buf.clear();
+    row_buf.push('|');
+    for _ in 0..names.len() {
+        row_buf.push_str(" --- |");
+    }
+    row_buf.push('\n');
+    std::io::Write::write_all(writer, row_buf.as_bytes())?;
 
     for row in rows {
-        let rendered: Vec<String> = row.cells().iter().map(|c| format_cell(c.value())).collect();
-        write_row(out, rendered.iter().map(String::as_str));
+        row_buf.clear();
+        row_buf.push('|');
+        for cell in row.cells() {
+            row_buf.push(' ');
+            write_cell_markdown(row_buf, cell.value(), num_buf);
+            row_buf.push_str(" |");
+        }
+        row_buf.push('\n');
+        std::io::Write::write_all(writer, row_buf.as_bytes())?;
     }
+    Ok(())
 }
 
 /// Exports the grid (or the given row subset) as a GFM Markdown table,
 /// bounded by [`crate::MAX_EXPORT_OUTPUT_BYTES`].
 pub fn export_markdown(grid: &Grid, rows: Option<&[usize]>) -> Result<String, ExportError> {
     let selected = selected_rows(grid, rows)?;
-    let bytes = crate::capped::collect_capped(|w| {
-        let mut out = String::new();
-        write_markdown_table(&mut out, grid, &selected);
-        std::io::Write::write_all(w, out.as_bytes())?;
-        Ok(())
-    })?;
-    Ok(String::from_utf8(bytes)?)
+    let cols = grid.column_model().len();
+    let limit = crate::MAX_EXPORT_OUTPUT_BYTES;
+    let est = estimate_markdown_capacity(selected.len(), cols, 0);
+    let mut writer = crate::capped::CappedWriter::new(Vec::with_capacity(est), limit);
+    let mut row_buf = String::with_capacity(cols.saturating_mul(16).min(MAX_PREALLOC_BYTES));
+    let mut num_buf = String::with_capacity(32);
+
+    let res = write_markdown_table_capped(&mut writer, grid, &selected, &mut row_buf, &mut num_buf);
+    if writer.tripped() {
+        return Err(ExportError::OutputLimit { limit });
+    }
+    res?;
+    Ok(String::from_utf8(writer.into_inner())?)
 }
 
 /// Exports the grid (or the given row subset) as a Quarto (`.qmd`)
@@ -154,20 +225,35 @@ pub fn export_markdown(grid: &Grid, rows: Option<&[usize]>) -> Result<String, Ex
 /// bounded by [`crate::MAX_EXPORT_OUTPUT_BYTES`].
 pub fn export_quarto(grid: &Grid, opts: &QuartoExportOptions<'_>) -> Result<String, ExportError> {
     let selected = selected_rows(grid, opts.rows)?;
-    let bytes = crate::capped::collect_capped(|w| {
-        let mut out = String::new();
-        let _ = writeln!(out, "---");
-        let _ = writeln!(out, "title: {}", yaml_double_quoted(opts.title));
-        let _ = writeln!(out, "format: {}", yaml_double_quoted(opts.format));
-        let _ = writeln!(out, "---");
-        if !grid.column_model().names().is_empty() {
-            out.push('\n');
-            write_markdown_table(&mut out, grid, &selected);
-        }
-        std::io::Write::write_all(w, out.as_bytes())?;
-        Ok(())
-    })?;
-    Ok(String::from_utf8(bytes)?)
+    let cols = grid.column_model().len();
+    let front_matter_est = opts.title.len().saturating_add(opts.format.len()).saturating_add(32);
+    let limit = crate::MAX_EXPORT_OUTPUT_BYTES;
+    let est = estimate_markdown_capacity(selected.len(), cols, front_matter_est);
+    let mut writer = crate::capped::CappedWriter::new(Vec::with_capacity(est), limit);
+    let mut row_buf = String::with_capacity(
+        cols.saturating_mul(16)
+            .max(front_matter_est)
+            .min(MAX_PREALLOC_BYTES),
+    );
+    let mut num_buf = String::with_capacity(32);
+
+    row_buf.push_str("---\ntitle: ");
+    write_yaml_double_quoted(&mut row_buf, opts.title);
+    row_buf.push_str("\nformat: ");
+    write_yaml_double_quoted(&mut row_buf, opts.format);
+    row_buf.push_str("\n---\n");
+    if cols > 0 {
+        row_buf.push('\n');
+    }
+
+    let res = std::io::Write::write_all(&mut writer, row_buf.as_bytes()).and_then(|()| {
+        write_markdown_table_capped(&mut writer, grid, &selected, &mut row_buf, &mut num_buf)
+    });
+    if writer.tripped() {
+        return Err(ExportError::OutputLimit { limit });
+    }
+    res?;
+    Ok(String::from_utf8(writer.into_inner())?)
 }
 
 #[cfg(test)]
@@ -176,8 +262,9 @@ mod tests {
     use crate::testutil::grid;
     use refiners_core::CellValue;
 
+    // escapes pipes backslashes angle brackets and newlines
     #[test]
-    fn escapes_pipes_backslashes_angle_brackets_and_newlines() {
+    fn escapes_pipes_backslashes_angle_brackets() {
         assert_eq!(
             escape_markdown_cell("a|b\\c<script>x\r\ny\rz\n"),
             "a\\|b\\\\c&lt;script&gt;x<br>y<br>z<br>"
@@ -205,8 +292,9 @@ mod tests {
         assert_eq!(md, expected);
     }
 
+    // exports row subset and rejects out of bounds
     #[test]
-    fn exports_row_subset_and_rejects_out_of_bounds() {
+    fn exports_row_subset_and_rejects_oob() {
         let g = grid(
             &["name"],
             vec![
@@ -221,8 +309,9 @@ mod tests {
         assert!(matches!(err, ExportError::Core(_)));
     }
 
+    // exports quarto with safe yaml front matter
     #[test]
-    fn exports_quarto_with_safe_yaml_front_matter() {
+    fn expts_quarto_with_safe_yaml_front_matter() {
         let g = grid(&["col"], vec![vec![CellValue::string("val")]]);
         let qmd = export_quarto(
             &g,

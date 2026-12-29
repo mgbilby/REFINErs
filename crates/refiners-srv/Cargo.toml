@@ -1,6 +1,6 @@
 [package]
 name = "refiners-srv"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = true
 license.workspace = true
@@ -10,20 +10,28 @@ description = "Authenticated loopback-only native HTTP/MCP server with persisten
 [features]
 default = ["duckdb-native"]
 duckdb-native = ["refiners-core/duckdb-native"]
+parquet = ["refiners-core/parquet"]
+differential-snapshots = ["refiners-core/differential-snapshots"]
+sqlite-conn = ["dep:rusqlite"]
+postgres-conn = ["dep:tokio-postgres"]
+mysql-conn = ["dep:mysql_async"]
 
 [dependencies]
-refiners-core = { version = "0.1.0", path = "../refiners-core" }
-refiners-export = { version = "0.1.0", path = "../refiners-export" }
-refiners-web = { version = "0.1.0", path = "../refiners-web" }
+refiners-core = { version = "0.2.0", path = "../refiners-core" }
+refiners-export = { version = "0.2.0", path = "../refiners-export" }
+refiners-web = { version = "0.2.0", path = "../refiners-web" }
 axum = "0.8"
 bytes = "1"
 futures-util = "0.3"
 getrandom = "0.4"
+mysql_async = { version = "0.37", optional = true, default-features = false, features = ["minimal-rust"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rusqlite = { version = "0.32", optional = true, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"] }
+tokio-postgres = { version = "0.7", optional = true }
 url = "2"
 
 [dev-dependencies]

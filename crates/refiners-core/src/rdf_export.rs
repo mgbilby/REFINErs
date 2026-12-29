@@ -74,8 +74,11 @@
 //! the serializer finishes; very large grids should prefer the
 //! N-Triples or Turtle paths.
 
+use std::fmt::Write as _;
+
 use crate::error::RefineError;
 use crate::grid::Grid;
+use crate::value::CellValue;
 use oxrdf::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Triple};
 
 /// Options controlling the RDF renderers ([`grid_to_ntriples`],
@@ -100,6 +103,27 @@ impl Default for RdfExportOptions {
     }
 }
 
+/// Borrows a cell's rendered text without allocating for `String`,
+/// `Date`, `Error`, or `Boolean`; numbers format into `num_buf`.
+fn cell_display<'a>(value: &'a CellValue, num_buf: &'a mut String) -> &'a str {
+    match value {
+        CellValue::Null => "",
+        CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => s.as_str(),
+        CellValue::Boolean(b) => {
+            if *b {
+                "true"
+            } else {
+                "false"
+            }
+        }
+        CellValue::Number(n) => {
+            num_buf.clear();
+            let _ = write!(num_buf, "{n}");
+            num_buf.as_str()
+        }
+    }
+}
+
 /// Renders the grid as N-Triples according to the module-doc mapping:
 /// one triple per non-blank, non-error cell, one line per triple,
 /// each line terminated by `\n`. An empty grid (or a grid with no
@@ -107,71 +131,85 @@ impl Default for RdfExportOptions {
 pub fn grid_to_ntriples(grid: &Grid, options: &RdfExportOptions) -> String {
     let key_col = grid.column_model().key_column_index();
     let names = grid.column_model().names();
-    let mut out = String::new();
+
+    // Pre-escape predicate IRIs once across all rows.
+    let predicates: Vec<String> = names
+        .iter()
+        .map(|name| {
+            let mut p = String::with_capacity(options.predicate_prefix.len() + name.len() + 2);
+            p.push('<');
+            p.push_str(&options.predicate_prefix);
+            push_escape_iri(&mut p, name);
+            p.push('>');
+            p
+        })
+        .collect();
+
+    let est = grid
+        .len()
+        .saturating_mul(names.len())
+        .saturating_mul(80);
+    let mut out = String::with_capacity(est);
+    let mut subject_buf = String::with_capacity(options.subject_prefix.len() + 48);
+    let mut num_buf = String::with_capacity(32);
+
     for (row_index, row) in grid.rows().iter().enumerate() {
         // The subject: the key cell's text under the subject prefix,
         // or a blank node when the key cell is blank.
-        let key_cell = row.get(key_col).expect("row width invariant");
-        let subject = if key_cell.value().is_blank() {
-            format!("_:row{row_index}")
+        let key_value = row.get(key_col).expect("row width invariant").value();
+        subject_buf.clear();
+        if key_value.is_blank() {
+            let _ = write!(subject_buf, "_:row{row_index}");
         } else {
-            format!(
-                "<{}{}>",
-                options.subject_prefix,
-                escape_iri(&key_cell.value().to_string())
-            )
-        };
+            let key_text = cell_display(key_value, &mut num_buf);
+            subject_buf.push('<');
+            subject_buf.push_str(&options.subject_prefix);
+            push_escape_iri(&mut subject_buf, key_text);
+            subject_buf.push('>');
+        }
         for (col_index, cell) in row.cells().iter().enumerate() {
             let value = cell.value();
             // Blank and error cells emit no triple.
             if value.is_blank() || value.is_error() {
                 continue;
             }
-            let predicate = format!(
-                "<{}{}>",
-                options.predicate_prefix,
-                escape_iri(&names[col_index])
-            );
-            let object = format!("\"{}\"", escape_literal(&value.to_string()));
-            out.push_str(&subject);
+            let text = cell_display(value, &mut num_buf);
+            out.push_str(&subject_buf);
             out.push(' ');
-            out.push_str(&predicate);
-            out.push(' ');
-            out.push_str(&object);
-            out.push_str(".\n");
+            out.push_str(&predicates[col_index]);
+            out.push_str(" \"");
+            push_escape_literal(&mut out, text);
+            out.push_str("\".\n");
         }
     }
     out
 }
 
-/// Escapes a string for an N-Triples IRI reference (inside `<>`):
-/// ASCII alphanumerics and the RFC 3987 unreserved/sub-delim
+/// Appends an N-Triples IRI-escaped string directly into `out`
+/// (inside `<>`): ASCII alphanumerics and RFC 3987 unreserved/sub-delim
 /// punctuation are kept, everything else becomes `\uXXXX` (or
 /// `\UXXXXXXXX` for astral characters).
-fn escape_iri(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn push_escape_iri(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             'A'..='Z' | 'a'..='z' | '0'..='9' => out.push(ch),
             '-' | '.' | '_' | '~' | ':' | '/' | '?' | '#' | '[' | ']' | '@' | '!' | '$' | '&'
             | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' | '%' => out.push(ch),
             c if (c as u32) < 0x10000 => {
-                out.push_str(&format!("\\u{:04X}", c as u32));
+                let _ = write!(out, "\\u{:04X}", c as u32);
             }
             c => {
-                out.push_str(&format!("\\U{:08X}", c as u32));
+                let _ = write!(out, "\\U{:08X}", c as u32);
             }
         }
     }
-    out
 }
 
-/// Escapes a string for an N-Triples plain literal (inside `""`):
-/// `\`, `"`, newline, carriage return and tab get their short escapes,
-/// other control characters become `\u00XX`; non-ASCII text is kept
-/// raw (N-Triples is UTF-8).
-fn escape_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// Appends an N-Triples plain-literal-escaped string directly into `out`
+/// (inside `""`): `\`, `"`, newline, carriage return and tab get their
+/// short escapes, other control characters become `\u00XX`; non-ASCII
+/// text is kept raw (N-Triples is UTF-8).
+fn push_escape_literal(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -180,12 +218,11 @@ fn escape_literal(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 || (c as u32) == 0x7F => {
-                out.push_str(&format!("\\u{:04X}", c as u32));
+                let _ = write!(out, "\\u{:04X}", c as u32);
             }
             c => out.push(c),
         }
     }
-    out
 }
 
 /// RDF serialization syntaxes accepted by [`grid_to_rdf`].
@@ -303,7 +340,7 @@ fn rdf_export_error(error: impl std::fmt::Display) -> RefineError {
 /// `predicate_prefix`, and objects are plain string literals (the
 /// `xsd:string` typed form, which oxrdf normalizes to a simple
 /// literal — the same term the parsers produce for `"text"`).
-/// Appended text is sanitized with [`sanitize_iri_text`]; invalid
+/// Appended text is sanitized with [`push_sanitized_iri_text`]; invalid
 /// prefixes or unsanitizable input surface as
 /// [`RefineError::Expression`].
 fn grid_triple_stream(
@@ -312,23 +349,37 @@ fn grid_triple_stream(
 ) -> Result<Vec<Triple>, RefineError> {
     let key_col = grid.column_model().key_column_index();
     let names = grid.column_model().names();
-    let mut triples = Vec::new();
+
+    // Pre-build validated predicate NamedNodes once across all rows.
+    let mut predicates: Vec<NamedNode> = Vec::with_capacity(names.len());
+    let mut iri_buf = String::with_capacity(options.predicate_prefix.len() + 64);
+    for name in names {
+        iri_buf.clear();
+        iri_buf.push_str(&options.predicate_prefix);
+        push_sanitized_iri_text(&mut iri_buf, name);
+        predicates.push(NamedNode::new(iri_buf.as_str()).map_err(rdf_export_error)?);
+    }
+
+    let mut triples = Vec::with_capacity(grid.len().saturating_mul(names.len()));
+    let mut num_buf = String::with_capacity(32);
     for (row_index, row) in grid.rows().iter().enumerate() {
         // The subject: the key cell's text under the subject prefix,
         // or a blank node when the key cell is blank.
-        let key_cell = row.get(key_col).expect("row width invariant");
-        let subject: NamedOrBlankNode = if key_cell.value().is_blank() {
-            BlankNode::new(format!("row{row_index}"))
+        let key_value = row.get(key_col).expect("row width invariant").value();
+        let subject: NamedOrBlankNode = if key_value.is_blank() {
+            iri_buf.clear();
+            let _ = write!(iri_buf, "row{row_index}");
+            BlankNode::new(iri_buf.as_str())
                 .map_err(rdf_export_error)?
                 .into()
         } else {
-            NamedNode::new(format!(
-                "{}{}",
-                options.subject_prefix,
-                sanitize_iri_text(&key_cell.value().to_string())
-            ))
-            .map_err(rdf_export_error)?
-            .into()
+            let key_text = cell_display(key_value, &mut num_buf);
+            iri_buf.clear();
+            iri_buf.push_str(&options.subject_prefix);
+            push_sanitized_iri_text(&mut iri_buf, key_text);
+            NamedNode::new(iri_buf.as_str())
+                .map_err(rdf_export_error)?
+                .into()
         };
         for (col_index, cell) in row.cells().iter().enumerate() {
             let value = cell.value();
@@ -336,38 +387,21 @@ fn grid_triple_stream(
             if value.is_blank() || value.is_error() {
                 continue;
             }
-            let predicate = NamedNode::new(format!(
-                "{}{}",
-                options.predicate_prefix,
-                sanitize_iri_text(&names[col_index])
-            ))
-            .map_err(rdf_export_error)?;
-            let object =
-                Literal::new_typed_literal(value.to_string(), oxrdf::vocab::xsd::STRING);
-            triples.push(Triple::new(subject.clone(), predicate, object));
+            let text = cell_display(value, &mut num_buf);
+            let object = Literal::new_typed_literal(text, oxrdf::vocab::xsd::STRING);
+            triples.push(Triple::new(
+                subject.clone(),
+                predicates[col_index].clone(),
+                object,
+            ));
         }
     }
     Ok(triples)
 }
 
-/// Sanitizes arbitrary text (a key-cell rendering or a column name)
-/// for appending to an IRI prefix on the serializer-based paths.
-///
-/// RFC 3987-valid characters are kept raw — unreserved, sub-delims,
-/// `:`, `@`, `/`, `?`, `#`, plus `ucschar` non-ASCII — and
-/// everything else (space, `"` `<` `>` `{` `}` `|` `\` `^` backtick,
-/// `%`, `[` `]`, controls, DEL, private-use) is percent-encoded per
-/// UTF-8 byte. `[` `]` are encoded although the direct N-Triples
-/// escaper keeps them raw: RFC 3987 only allows them inside an
-/// IP-literal host, and the validated `NamedNode` constructor
-/// (oxiri) rejects them in path position, which is where the
-/// appended text lands. Encoding `%` itself guarantees the result
-/// is a valid IRI whenever the prefix is, which the constructor
-/// then confirms. This deliberately differs from the direct
-/// [`grid_to_ntriples`] `\uXXXX` escaping (see the module docs):
-/// those escapes are N-Triples syntax, not IRI text.
-fn sanitize_iri_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// Appends RFC 3987-sanitized IRI text directly into `out`,
+/// percent-encoding invalid UTF-8 bytes without per-byte `format!`.
+fn push_sanitized_iri_text(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             'A'..='Z' | 'a'..='z' | '0'..='9' => out.push(ch),
@@ -377,13 +411,11 @@ fn sanitize_iri_text(s: &str) -> String {
             c => {
                 let mut buf = [0u8; 4];
                 for byte in c.encode_utf8(&mut buf).as_bytes() {
-                    out.push('%');
-                    out.push_str(&format!("{byte:02X}"));
+                    let _ = write!(out, "%{byte:02X}");
                 }
             }
         }
     }
-    out
 }
 
 /// RFC 3987 `ucschar`: the non-ASCII ranges valid raw in an IRI.
@@ -495,8 +527,9 @@ mod tests {
         Grid::with_rows(cm, rows).unwrap()
     }
 
+    // basic mapping one triple per non blank cell
     #[test]
-    fn basic_mapping_one_triple_per_non_blank_cell() {
+    fn basic_mapping_one_triple_per_non_blank() {
         let g = grid(
             &["name", "age"],
             vec![
@@ -563,8 +596,9 @@ mod tests {
         );
     }
 
+    // error and empty string cells emit no triple
     #[test]
-    fn error_and_empty_string_cells_emit_no_triple() {
+    fn err_and_emp_txt_cells_emit_no_triple() {
         let g = grid(
             &["k", "v"],
             vec![vec![
@@ -702,8 +736,9 @@ mod tests {
         assert_eq!(parse_jsonld(&out), alice_bob_triples());
     }
 
+    // turtle and rdfxml parse to the same triple set
     #[test]
-    fn turtle_and_rdfxml_parse_to_the_same_triple_set() {
+    fn turtle_rdfxml_parse_same_triple_set() {
         let g = alice_bob_grid();
         let options = RdfExportOptions::default();
         assert_eq!(
@@ -712,8 +747,9 @@ mod tests {
         );
     }
 
+    // blank key rows round trip as blank subjects in all formats
     #[test]
-    fn blank_key_rows_round_trip_as_blank_subjects_in_all_formats() {
+    fn blank_key_rows_rt_blank_subjects_fmts() {
         let g = grid(
             &["k", "v"],
             vec![
@@ -759,8 +795,9 @@ mod tests {
         }
     }
 
+    // serializer paths percent encode unsafe iri text
     #[test]
-    fn serializer_paths_percent_encode_unsafe_iri_text() {
+    fn serializer_paths_percent_encode_unsafe() {
         // Key cell `a"b` -> %22; column "co l" -> %20; column "100%"
         // -> %25 (the percent sign itself is encoded); column
         // "a[b" -> %5B (brackets are only valid in IP-literal hosts,
@@ -803,8 +840,9 @@ mod tests {
         assert_eq!(parse_turtle(&out), expected);
     }
 
+    // rdfxml rejects predicates without an xml name local part
     #[test]
-    fn rdfxml_rejects_predicates_without_an_xml_name_local_part() {
+    fn rdfxml_rej_predicates_wo_xml_name_local() {
         // A digit-leading column name leaves the serializer's IRI
         // split with an empty local part; without pre-validation the
         // serializer would emit an invalid element name silently.
@@ -864,8 +902,9 @@ mod tests {
         );
     }
 
+    // empty grid renders empty documents in all formats
     #[test]
-    fn empty_grid_renders_empty_documents_in_all_formats() {
+    fn emp_grid_renders_emp_docs_in_all_fmts() {
         let g = grid(&["a"], vec![]);
         let options = RdfExportOptions::default();
         assert!(parse_turtle(&grid_to_turtle(&g, &options).unwrap()).is_empty());
@@ -873,8 +912,9 @@ mod tests {
         assert!(parse_jsonld(&grid_to_jsonld(&g, &options).unwrap()).is_empty());
     }
 
+    // turtle export reimports through import rdf
     #[test]
-    fn turtle_export_reimports_through_import_rdf() {
+    fn turtle_expt_reimports_through_imp_rdf() {
         let g = grid(
             &["name", "age"],
             vec![

@@ -1,0 +1,22 @@
+version: 1
+# Synthetic clinic staff LDAP directory (RFC 2606 example.org)
+dn: uid=dr_alpha,ou=clinicians,
+ dc=example,dc=org
+cn: Dr. Alpha Demo
+title: Primary Care Physician
+mail: alpha.demo@example.org
+mail: a.demo@example.org
+telephoneNumber: +1-555-0110
+jpegPhoto:: /9j/4AAQSkZJRg==
+
+dn: uid=nurse_beta,ou=nursing,dc=example,dc=org
+cn: Nurse Beta Demo
+title: Triage Coordinator
+mail: beta.demo@example.org
+telephoneNumber: +1-555-0111
+
+dn: uid=lab_gamma,ou=diagnostics,dc=example,dc=org
+cn: Gamma Demo
+title: Lab Director
+mail: gamma.demo@example.org
+telephoneNumber: +1-555-0112

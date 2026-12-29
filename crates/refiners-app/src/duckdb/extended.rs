@@ -129,14 +129,48 @@
 //! `serde_json` is already a refiners-app dependency
 //! and is used by `extended_compare.rs` only.
 
-use refiners_core::{CellValue, Grid, RefineError};
-use refiners_export::sql_exporter::escape_identifier;
+use std::fmt::Write as _;
 
-use super::{number_column, text_column, DuckDbError};
+use refiners_core::{CellValue, Grid, RefineError};
+
+use super::DuckDbError;
 #[cfg(target_arch = "wasm32")]
 use super::bindings;
 #[cfg(target_arch = "wasm32")]
 use super::validate_query;
+
+/// Appends a double-quoted SQL identifier directly into `out` without
+/// allocating intermediate `String`s. Fast path copies names without `"`
+/// in a single `push_str`.
+fn write_escaped_identifier(out: &mut String, name: &str) {
+    out.push('"');
+    if !name.contains('"') {
+        out.push_str(name);
+    } else {
+        let mut rest = name;
+        while let Some(pos) = rest.find('"') {
+            out.push_str(&rest[..pos]);
+            out.push_str("\"\"");
+            rest = &rest[pos + 1..];
+        }
+        out.push_str(rest);
+    }
+    out.push('"');
+}
+
+/// Appends `"c{col_index}"` directly into `out` with zero allocations.
+fn write_text_column(out: &mut String, col_index: usize) {
+    out.push_str("\"c");
+    let _ = write!(out, "{col_index}");
+    out.push('"');
+}
+
+/// Appends `"c{col_index}__num"` directly into `out` with zero allocations.
+fn write_number_column(out: &mut String, col_index: usize) {
+    out.push_str("\"c");
+    let _ = write!(out, "{col_index}");
+    out.push_str("__num\"");
+}
 
 /// The default facet ordering (count descending, then value ascending)
 /// is [`super::text_facet_sql`]; this delegate exists so all
@@ -150,21 +184,38 @@ pub fn text_facet_by_count_sql(table: &str, col_index: usize) -> String {
 /// stddev). All statistics are JSON `null` when the column has no
 /// finite numbers; `stddev` is also `null` for a single value.
 pub fn column_agg_sql(table: &str, col_index: usize) -> String {
-    let table_sql = escape_identifier(table);
-    let num = number_column(col_index);
-    format!(
-        "SELECT COUNT({num}) AS \"count\", SUM({num}) AS \"sum\", AVG({num}) AS \"mean\", MIN({num}) AS \"min\", MAX({num}) AS \"max\", STDDEV({num}) AS \"stddev\" FROM {table_sql}"
-    )
+    let mut out = String::with_capacity(192 + table.len());
+    out.push_str("SELECT COUNT(");
+    write_number_column(&mut out, col_index);
+    out.push_str(") AS \"count\", SUM(");
+    write_number_column(&mut out, col_index);
+    out.push_str(") AS \"sum\", AVG(");
+    write_number_column(&mut out, col_index);
+    out.push_str(") AS \"mean\", MIN(");
+    write_number_column(&mut out, col_index);
+    out.push_str(") AS \"min\", MAX(");
+    write_number_column(&mut out, col_index);
+    out.push_str(") AS \"max\", STDDEV(");
+    write_number_column(&mut out, col_index);
+    out.push_str(") AS \"stddev\" FROM ");
+    write_escaped_identifier(&mut out, table);
+    out
 }
 
 /// Text facet with choices ordered by value ascending (byte-wise UTF-8,
 /// matching Rust's `str` ordering). Same counts as the default facet.
 pub fn text_facet_by_name_sql(table: &str, col_index: usize) -> String {
-    let table_sql = escape_identifier(table);
-    let col = text_column(col_index);
-    format!(
-        "SELECT {col} AS \"value\", COUNT(*) AS \"count\" FROM {table_sql} WHERE {col} IS NOT NULL GROUP BY {col} ORDER BY \"value\" ASC"
-    )
+    let mut out = String::with_capacity(128 + table.len());
+    out.push_str("SELECT ");
+    write_text_column(&mut out, col_index);
+    out.push_str(" AS \"value\", COUNT(*) AS \"count\" FROM ");
+    write_escaped_identifier(&mut out, table);
+    out.push_str(" WHERE ");
+    write_text_column(&mut out, col_index);
+    out.push_str(" IS NOT NULL GROUP BY ");
+    write_text_column(&mut out, col_index);
+    out.push_str(" ORDER BY \"value\" ASC");
+    out
 }
 
 /// Inverted text facet: per distinct non-null value, the count of
@@ -172,11 +223,19 @@ pub fn text_facet_by_name_sql(table: &str, col_index: usize) -> String {
 /// non-matching for every value). Ordered by non-matching count
 /// descending, then value ascending.
 pub fn text_facet_inverted_sql(table: &str, col_index: usize) -> String {
-    let table_sql = escape_identifier(table);
-    let col = text_column(col_index);
-    format!(
-        "SELECT {col} AS \"value\", (SELECT COUNT(*) FROM {table_sql}) - COUNT(*) AS \"non_matching\" FROM {table_sql} WHERE {col} IS NOT NULL GROUP BY {col} ORDER BY \"non_matching\" DESC, \"value\" ASC"
-    )
+    let mut out = String::with_capacity(192 + table.len().saturating_mul(2));
+    out.push_str("SELECT ");
+    write_text_column(&mut out, col_index);
+    out.push_str(" AS \"value\", (SELECT COUNT(*) FROM ");
+    write_escaped_identifier(&mut out, table);
+    out.push_str(") - COUNT(*) AS \"non_matching\" FROM ");
+    write_escaped_identifier(&mut out, table);
+    out.push_str(" WHERE ");
+    write_text_column(&mut out, col_index);
+    out.push_str(" IS NOT NULL GROUP BY ");
+    write_text_column(&mut out, col_index);
+    out.push_str(" ORDER BY \"non_matching\" DESC, \"value\" ASC");
+    out
 }
 
 /// Log-scale numeric buckets over positive finite numbers only. One row
@@ -186,16 +245,28 @@ pub fn text_facet_inverted_sql(table: &str, col_index: usize) -> String {
 /// no rows when there are no positive values. `bucket_count` is clamped
 /// to at least 1.
 pub fn numeric_facet_log_buckets_sql(table: &str, col_index: usize, bucket_count: usize) -> String {
-    let table_sql = escape_identifier(table);
-    let num = number_column(col_index);
     let n = bucket_count.max(1);
-    format!(
-        "WITH \"stats\" AS (SELECT MIN({num}) AS mn, MAX({num}) AS mx FROM {table_sql} WHERE {num} > 0), \
-         \"params\" AS (SELECT mn, mx, log10(mn) AS lmin, log10(mx) AS lmax, CASE WHEN mn IS NULL THEN 0 WHEN mx = mn THEN 1 ELSE {n} END AS n_eff, CASE WHEN mn IS NULL OR mx = mn THEN 0.0 ELSE (log10(mx) - log10(mn)) / {n} END AS width FROM \"stats\"), \
-         \"marked\" AS (SELECT CASE WHEN mx = mn THEN 0 ELSE LEAST(GREATEST(CAST(FLOOR((log10({num}) - lmin) / width) AS BIGINT), 0), n_eff - 1) END AS idx FROM {table_sql}, \"params\" WHERE {num} > 0), \
-         \"counts\" AS (SELECT idx, COUNT(*) AS c FROM \"marked\" GROUP BY idx) \
-         SELECT r.\"range\" AS idx, CASE WHEN mx = mn THEN mn ELSE power(10, lmin + r.\"range\" * width) END AS lo, CASE WHEN r.\"range\" = n_eff - 1 THEN mx ELSE power(10, lmin + (r.\"range\" + 1) * width) END AS hi, COALESCE(counts.c, 0) AS c FROM \"params\" CROSS JOIN range(0, (SELECT n_eff FROM \"params\")) AS r LEFT JOIN \"counts\" ON counts.idx = r.\"range\" ORDER BY r.\"range\""
-    )
+    let mut out = String::with_capacity(896 + table.len().saturating_mul(2));
+    out.push_str("WITH \"stats\" AS (SELECT MIN(");
+    write_number_column(&mut out, col_index);
+    out.push_str(") AS mn, MAX(");
+    write_number_column(&mut out, col_index);
+    out.push_str(") AS mx FROM ");
+    write_escaped_identifier(&mut out, table);
+    out.push_str(" WHERE ");
+    write_number_column(&mut out, col_index);
+    out.push_str(" > 0), \"params\" AS (SELECT mn, mx, log10(mn) AS lmin, log10(mx) AS lmax, CASE WHEN mn IS NULL THEN 0 WHEN mx = mn THEN 1 ELSE ");
+    let _ = write!(out, "{n}");
+    out.push_str(" END AS n_eff, CASE WHEN mn IS NULL OR mx = mn THEN 0.0 ELSE (log10(mx) - log10(mn)) / ");
+    let _ = write!(out, "{n}");
+    out.push_str(" END AS width FROM \"stats\"), \"marked\" AS (SELECT CASE WHEN mx = mn THEN 0 ELSE LEAST(GREATEST(CAST(FLOOR((log10(");
+    write_number_column(&mut out, col_index);
+    out.push_str(") - lmin) / width) AS BIGINT), 0), n_eff - 1) END AS idx FROM ");
+    write_escaped_identifier(&mut out, table);
+    out.push_str(", \"params\" WHERE ");
+    write_number_column(&mut out, col_index);
+    out.push_str(" > 0), \"counts\" AS (SELECT idx, COUNT(*) AS c FROM \"marked\" GROUP BY idx) SELECT r.\"range\" AS idx, CASE WHEN mx = mn THEN mn ELSE power(10, lmin + r.\"range\" * width) END AS lo, CASE WHEN r.\"range\" = n_eff - 1 THEN mx ELSE power(10, lmin + (r.\"range\" + 1) * width) END AS hi, COALESCE(counts.c, 0) AS c FROM \"params\" CROSS JOIN range(0, (SELECT n_eff FROM \"params\")) AS r LEFT JOIN \"counts\" ON counts.idx = r.\"range\" ORDER BY r.\"range\"");
+    out
 }
 
 /// Prepared form of [`numeric_facet_log_buckets_sql`]: the bucket count
@@ -209,15 +280,23 @@ pub fn numeric_facet_log_buckets_sql(table: &str, col_index: usize, bucket_count
 /// do). Parameter values come from
 /// [`numeric_facet_log_buckets_params_json`].
 pub fn numeric_facet_log_buckets_prepared_sql(table: &str, col_index: usize) -> String {
-    let table_sql = escape_identifier(table);
-    let num = number_column(col_index);
-    format!(
-        "WITH \"stats\" AS (SELECT MIN({num}) AS mn, MAX({num}) AS mx FROM {table_sql} WHERE {num} > 0), \
-         \"params\" AS (SELECT mn, mx, log10(mn) AS lmin, log10(mx) AS lmax, CASE WHEN mn IS NULL THEN 0 WHEN mx = mn THEN 1 ELSE ?::BIGINT END AS n_eff, CASE WHEN mn IS NULL OR mx = mn THEN 0.0 ELSE (log10(mx) - log10(mn)) / ?::BIGINT END AS width FROM \"stats\"), \
-         \"marked\" AS (SELECT CASE WHEN mx = mn THEN 0 ELSE LEAST(GREATEST(CAST(FLOOR((log10({num}) - lmin) / width) AS BIGINT), 0), n_eff - 1) END AS idx FROM {table_sql}, \"params\" WHERE {num} > 0), \
-         \"counts\" AS (SELECT idx, COUNT(*) AS c FROM \"marked\" GROUP BY idx) \
-         SELECT r.\"range\" AS idx, CASE WHEN mx = mn THEN mn ELSE power(10, lmin + r.\"range\" * width) END AS lo, CASE WHEN r.\"range\" = n_eff - 1 THEN mx ELSE power(10, lmin + (r.\"range\" + 1) * width) END AS hi, COALESCE(counts.c, 0) AS c FROM \"params\" CROSS JOIN range(0, (SELECT n_eff FROM \"params\")) AS r LEFT JOIN \"counts\" ON counts.idx = r.\"range\" ORDER BY r.\"range\""
-    )
+    let mut out = String::with_capacity(912 + table.len().saturating_mul(2));
+    out.push_str("WITH \"stats\" AS (SELECT MIN(");
+    write_number_column(&mut out, col_index);
+    out.push_str(") AS mn, MAX(");
+    write_number_column(&mut out, col_index);
+    out.push_str(") AS mx FROM ");
+    write_escaped_identifier(&mut out, table);
+    out.push_str(" WHERE ");
+    write_number_column(&mut out, col_index);
+    out.push_str(" > 0), \"params\" AS (SELECT mn, mx, log10(mn) AS lmin, log10(mx) AS lmax, CASE WHEN mn IS NULL THEN 0 WHEN mx = mn THEN 1 ELSE ?::BIGINT END AS n_eff, CASE WHEN mn IS NULL OR mx = mn THEN 0.0 ELSE (log10(mx) - log10(mn)) / ?::BIGINT END AS width FROM \"stats\"), \"marked\" AS (SELECT CASE WHEN mx = mn THEN 0 ELSE LEAST(GREATEST(CAST(FLOOR((log10(");
+    write_number_column(&mut out, col_index);
+    out.push_str(") - lmin) / width) AS BIGINT), 0), n_eff - 1) END AS idx FROM ");
+    write_escaped_identifier(&mut out, table);
+    out.push_str(", \"params\" WHERE ");
+    write_number_column(&mut out, col_index);
+    out.push_str(" > 0), \"counts\" AS (SELECT idx, COUNT(*) AS c FROM \"marked\" GROUP BY idx) SELECT r.\"range\" AS idx, CASE WHEN mx = mn THEN mn ELSE power(10, lmin + r.\"range\" * width) END AS lo, CASE WHEN r.\"range\" = n_eff - 1 THEN mx ELSE power(10, lmin + (r.\"range\" + 1) * width) END AS hi, COALESCE(counts.c, 0) AS c FROM \"params\" CROSS JOIN range(0, (SELECT n_eff FROM \"params\")) AS r LEFT JOIN \"counts\" ON counts.idx = r.\"range\" ORDER BY r.\"range\"");
+    out
 }
 
 /// The positional parameters for
@@ -226,7 +305,9 @@ pub fn numeric_facet_log_buckets_prepared_sql(table: &str, col_index: usize) -> 
 /// [`PreparedStatement::query`](crate::duckdb::PreparedStatement::query).
 pub fn numeric_facet_log_buckets_params_json(bucket_count: usize) -> String {
     let n = bucket_count.max(1);
-    format!("[{n}, {n}]")
+    let mut out = String::with_capacity(24);
+    let _ = write!(out, "[{n}, {n}]");
+    out
 }
 
 /// Scatterplot `(x, y)` pairs over rows where both number columns are
@@ -235,16 +316,24 @@ pub fn numeric_facet_log_buckets_params_json(bucket_count: usize) -> String {
 /// ceil(matched / max_points)` when over the cap, keeping rows 1,
 /// 1+stride, … 1-based).
 pub fn scatterplot_sql(table: &str, col_x: usize, col_y: usize, max_points: usize) -> String {
-    let table_sql = escape_identifier(table);
-    let xnum = number_column(col_x);
-    let ynum = number_column(col_y);
     let max = max_points.max(1);
-    format!(
-        "WITH \"matched\" AS (SELECT rowid AS rid, {xnum} AS x, {ynum} AS y FROM {table_sql} WHERE {xnum} IS NOT NULL AND {ynum} IS NOT NULL), \
-         \"params\" AS (SELECT CASE WHEN COUNT(*) <= {max} THEN 1 ELSE CAST(CEIL(COUNT(*)::DOUBLE / {max}) AS BIGINT) END AS stride FROM \"matched\"), \
-         \"numbered\" AS (SELECT row_number() OVER (ORDER BY rid) AS rn, x, y FROM \"matched\") \
-         SELECT x, y FROM \"numbered\", \"params\" WHERE (rn - 1) % stride = 0 ORDER BY rn"
-    )
+    let mut out = String::with_capacity(384 + table.len());
+    out.push_str("WITH \"matched\" AS (SELECT rowid AS rid, ");
+    write_number_column(&mut out, col_x);
+    out.push_str(" AS x, ");
+    write_number_column(&mut out, col_y);
+    out.push_str(" AS y FROM ");
+    write_escaped_identifier(&mut out, table);
+    out.push_str(" WHERE ");
+    write_number_column(&mut out, col_x);
+    out.push_str(" IS NOT NULL AND ");
+    write_number_column(&mut out, col_y);
+    out.push_str(" IS NOT NULL), \"params\" AS (SELECT CASE WHEN COUNT(*) <= ");
+    let _ = write!(out, "{max}");
+    out.push_str(" THEN 1 ELSE CAST(CEIL(COUNT(*)::DOUBLE / ");
+    let _ = write!(out, "{max}");
+    out.push_str(") AS BIGINT) END AS stride FROM \"matched\"), \"numbered\" AS (SELECT row_number() OVER (ORDER BY rid) AS rn, x, y FROM \"matched\") SELECT x, y FROM \"numbered\", \"params\" WHERE (rn - 1) % stride = 0 ORDER BY rn");
+    out
 }
 
 /// Prepared form of [`scatterplot_sql`]: the max-point cap is bound as
@@ -255,15 +344,19 @@ pub fn scatterplot_sql(table: &str, col_x: usize, col_y: usize, max_points: usiz
 /// (CLI-validated with both integer and double bindings). Parameter
 /// values come from [`scatterplot_params_json`].
 pub fn scatterplot_prepared_sql(table: &str, col_x: usize, col_y: usize) -> String {
-    let table_sql = escape_identifier(table);
-    let xnum = number_column(col_x);
-    let ynum = number_column(col_y);
-    format!(
-        "WITH \"matched\" AS (SELECT rowid AS rid, {xnum} AS x, {ynum} AS y FROM {table_sql} WHERE {xnum} IS NOT NULL AND {ynum} IS NOT NULL), \
-         \"params\" AS (SELECT CASE WHEN COUNT(*) <= ?::BIGINT THEN 1 ELSE CAST(CEIL(COUNT(*)::DOUBLE / ?::BIGINT) AS BIGINT) END AS stride FROM \"matched\"), \
-         \"numbered\" AS (SELECT row_number() OVER (ORDER BY rid) AS rn, x, y FROM \"matched\") \
-         SELECT x, y FROM \"numbered\", \"params\" WHERE (rn - 1) % stride = 0 ORDER BY rn"
-    )
+    let mut out = String::with_capacity(400 + table.len());
+    out.push_str("WITH \"matched\" AS (SELECT rowid AS rid, ");
+    write_number_column(&mut out, col_x);
+    out.push_str(" AS x, ");
+    write_number_column(&mut out, col_y);
+    out.push_str(" AS y FROM ");
+    write_escaped_identifier(&mut out, table);
+    out.push_str(" WHERE ");
+    write_number_column(&mut out, col_x);
+    out.push_str(" IS NOT NULL AND ");
+    write_number_column(&mut out, col_y);
+    out.push_str(" IS NOT NULL), \"params\" AS (SELECT CASE WHEN COUNT(*) <= ?::BIGINT THEN 1 ELSE CAST(CEIL(COUNT(*)::DOUBLE / ?::BIGINT) AS BIGINT) END AS stride FROM \"matched\"), \"numbered\" AS (SELECT row_number() OVER (ORDER BY rid) AS rn, x, y FROM \"matched\") SELECT x, y FROM \"numbered\", \"params\" WHERE (rn - 1) % stride = 0 ORDER BY rn");
+    out
 }
 
 /// The positional parameters for [`scatterplot_prepared_sql`]: the
@@ -272,7 +365,9 @@ pub fn scatterplot_prepared_sql(table: &str, col_x: usize, col_y: usize) -> Stri
 /// [`PreparedStatement::query`](crate::duckdb::PreparedStatement::query).
 pub fn scatterplot_params_json(max_points: usize) -> String {
     let max = max_points.max(1);
-    format!("[{max}, {max}]")
+    let mut out = String::with_capacity(24);
+    let _ = write!(out, "[{max}, {max}]");
+    out
 }
 
 /// Distinct rendered-text value counts for every column in one row:
@@ -280,11 +375,20 @@ pub fn scatterplot_params_json(max_points: usize) -> String {
 /// `column_count` ≥ 1 (the grid column-model invariant).
 pub fn distinct_counts_sql(table: &str, column_count: usize) -> String {
     debug_assert!(column_count >= 1, "grids always have at least one column");
-    let table_sql = escape_identifier(table);
-    let cols: Vec<String> = (0..column_count)
-        .map(|i| format!("COUNT(DISTINCT {}) AS \"c{i}\"", text_column(i)))
-        .collect();
-    format!("SELECT {} FROM {table_sql}", cols.join(", "))
+    let mut out = String::with_capacity(24 + table.len() + column_count.saturating_mul(32));
+    out.push_str("SELECT ");
+    for i in 0..column_count {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str("COUNT(DISTINCT ");
+        write_text_column(&mut out, i);
+        out.push_str(") AS ");
+        write_text_column(&mut out, i);
+    }
+    out.push_str(" FROM ");
+    write_escaped_identifier(&mut out, table);
+    out
 }
 
 /// Bounds-checks a column index the same way `refiners-core`'s facets do.
@@ -384,13 +488,12 @@ pub fn reference_text_facet_inverted(
     col_index: usize,
 ) -> Result<Vec<(String, usize)>, RefineError> {
     let total = grid.len();
-    let items = refiners_core::text_facet(grid, col_index)?;
-    let mut inverted: Vec<(String, usize)> = items
-        .into_iter()
-        .map(|(value, matching)| (value, total - matching))
-        .collect();
-    inverted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(inverted)
+    let mut items = refiners_core::text_facet(grid, col_index)?;
+    for (_, count) in &mut items {
+        *count = total - *count;
+    }
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(items)
 }
 
 /// Reference implementation of [`numeric_facet_log_buckets_sql`] over
@@ -403,10 +506,14 @@ pub fn reference_log_buckets(
     bucket_count: usize,
 ) -> Result<Vec<(f64, f64, usize)>, RefineError> {
     check_column(grid, col_index)?;
-    let values: Vec<f64> = finite_numbers(grid, col_index)
-        .into_iter()
-        .filter(|v| *v > 0.0)
-        .collect();
+    let mut values = Vec::new();
+    for row in grid.rows() {
+        if let CellValue::Number(n) = row.get(col_index).expect("row width invariant").value() {
+            if n.is_finite() && *n > 0.0 {
+                values.push(*n);
+            }
+        }
+    }
     let n = bucket_count.max(1);
     if values.is_empty() {
         return Ok(Vec::new());
@@ -474,18 +581,34 @@ pub fn reference_scatter(
 /// that render identically — e.g. `Number(3.5)` and `String("3.5")` —
 /// count once).
 pub fn reference_distinct_counts(grid: &Grid) -> Vec<usize> {
-    (0..grid.column_model().len())
-        .map(|i| {
-            let mut seen = std::collections::HashSet::new();
-            for row in grid.rows() {
-                let value = row.get(i).expect("row width invariant").value();
-                if !value.is_null() {
-                    seen.insert(value.to_string());
+    use std::borrow::Cow;
+    let col_count = grid.column_model().len();
+    let mut counts = Vec::with_capacity(col_count);
+    let mut buf = String::new();
+    for i in 0..col_count {
+        let mut seen: std::collections::HashSet<Cow<'_, str>> = std::collections::HashSet::new();
+        for row in grid.rows() {
+            let value = row.get(i).expect("row width invariant").value();
+            match value {
+                CellValue::Null => continue,
+                CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => {
+                    seen.insert(Cow::Borrowed(s.as_str()));
+                }
+                CellValue::Boolean(b) => {
+                    seen.insert(Cow::Borrowed(if *b { "true" } else { "false" }));
+                }
+                CellValue::Number(n) => {
+                    buf.clear();
+                    let _ = write!(buf, "{n}");
+                    if !seen.contains(buf.as_str()) {
+                        seen.insert(Cow::Owned(buf.clone()));
+                    }
                 }
             }
-            seen.len()
-        })
-        .collect()
+        }
+        counts.push(seen.len());
+    }
+    counts
 }
 
 // ----- additional operations (runtime batch): correlation, percentiles,
@@ -497,10 +620,14 @@ pub fn reference_distinct_counts(grid: &Grid) -> Vec<usize> {
 /// (fewer than 2 pairs or zero variance — DuckDB returns NaN for
 /// those, which the glue's JSON layer serializes as null).
 pub fn correlation_sql(table: &str, col_x: usize, col_y: usize) -> String {
-    let table_sql = escape_identifier(table);
-    let x = number_column(col_x);
-    let y = number_column(col_y);
-    format!("SELECT CORR({x}, {y}) AS \"corr\" FROM {table_sql}")
+    let mut out = String::with_capacity(64 + table.len());
+    out.push_str("SELECT CORR(");
+    write_number_column(&mut out, col_x);
+    out.push_str(", ");
+    write_number_column(&mut out, col_y);
+    out.push_str(") AS \"corr\" FROM ");
+    write_escaped_identifier(&mut out, table);
+    out
 }
 
 /// Reference Pearson correlation over the rows where both columns hold
@@ -555,11 +682,18 @@ pub fn reference_correlation(
 /// definition, verified against the bundled engine). All four fields
 /// are JSON `null` when the column has no finite numbers.
 pub fn percentiles_sql(table: &str, col_index: usize) -> String {
-    let table_sql = escape_identifier(table);
-    let num = number_column(col_index);
-    format!(
-        "SELECT quantile_cont({num}, 0.25) AS \"p25\", quantile_cont({num}, 0.5) AS \"p50\", quantile_cont({num}, 0.75) AS \"p75\", quantile_cont({num}, 0.9) AS \"p90\" FROM {table_sql}"
-    )
+    let mut out = String::with_capacity(192 + table.len());
+    out.push_str("SELECT quantile_cont(");
+    write_number_column(&mut out, col_index);
+    out.push_str(", 0.25) AS \"p25\", quantile_cont(");
+    write_number_column(&mut out, col_index);
+    out.push_str(", 0.5) AS \"p50\", quantile_cont(");
+    write_number_column(&mut out, col_index);
+    out.push_str(", 0.75) AS \"p75\", quantile_cont(");
+    write_number_column(&mut out, col_index);
+    out.push_str(", 0.9) AS \"p90\" FROM ");
+    write_escaped_identifier(&mut out, table);
+    out
 }
 
 /// Reference percentile contours. All fields are NaN when the column
@@ -619,11 +753,18 @@ fn percentile_of(sorted: &[f64], p: f64) -> f64 {
 /// uses `chars().count()` to match. All statistics except `count` are
 /// JSON `null` when the column has no non-null cells.
 pub fn text_length_stats_sql(table: &str, col_index: usize) -> String {
-    let table_sql = escape_identifier(table);
-    let col = text_column(col_index);
-    format!(
-        "SELECT COUNT({col}) AS \"count\", AVG(LENGTH({col})) AS \"avg_len\", MIN(LENGTH({col})) AS \"min_len\", MAX(LENGTH({col})) AS \"max_len\" FROM {table_sql}"
-    )
+    let mut out = String::with_capacity(160 + table.len());
+    out.push_str("SELECT COUNT(");
+    write_text_column(&mut out, col_index);
+    out.push_str(") AS \"count\", AVG(LENGTH(");
+    write_text_column(&mut out, col_index);
+    out.push_str(")) AS \"avg_len\", MIN(LENGTH(");
+    write_text_column(&mut out, col_index);
+    out.push_str(")) AS \"min_len\", MAX(LENGTH(");
+    write_text_column(&mut out, col_index);
+    out.push_str(")) AS \"max_len\" FROM ");
+    write_escaped_identifier(&mut out, table);
+    out
 }
 
 /// Reference text length statistics. `avg_len`/`min_len`/`max_len` are
@@ -649,13 +790,21 @@ pub fn reference_text_length_stats(
     let mut total = 0.0f64;
     let mut min_len = f64::INFINITY;
     let mut max_len = f64::NEG_INFINITY;
+    let mut buf = String::new();
     for row in grid.rows() {
         let value = row.get(col_index).expect("row width invariant").value();
-        if value.is_null() {
-            continue;
-        }
         // Code points, not bytes — matches DuckDB LENGTH.
-        let len = value.to_string().chars().count() as f64;
+        let len = match value {
+            CellValue::Null => continue,
+            CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => s.chars().count(),
+            CellValue::Boolean(true) => 4,
+            CellValue::Boolean(false) => 5,
+            CellValue::Number(n) => {
+                buf.clear();
+                let _ = write!(buf, "{n}");
+                buf.chars().count()
+            }
+        } as f64;
         count += 1;
         total += len;
         if len < min_len {
@@ -691,11 +840,20 @@ pub fn reference_text_length_stats(
 /// `COUNT(*) - COUNT(NULLIF("c{i}", ''))` — noted here as a follow-up.
 pub fn null_counts_sql(table: &str, column_count: usize) -> String {
     debug_assert!(column_count >= 1, "grids always have at least one column");
-    let table_sql = escape_identifier(table);
-    let cols: Vec<String> = (0..column_count)
-        .map(|i| format!("COUNT(*) - COUNT({}) AS \"c{i}\"", text_column(i)))
-        .collect();
-    format!("SELECT {} FROM {table_sql}", cols.join(", "))
+    let mut out = String::with_capacity(24 + table.len() + column_count.saturating_mul(36));
+    out.push_str("SELECT ");
+    for i in 0..column_count {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str("COUNT(*) - COUNT(");
+        write_text_column(&mut out, i);
+        out.push_str(") AS ");
+        write_text_column(&mut out, i);
+    }
+    out.push_str(" FROM ");
+    write_escaped_identifier(&mut out, table);
+    out
 }
 
 /// Reference implementation of [`null_counts_sql`]: per column, the
@@ -974,8 +1132,9 @@ mod tests {
         );
     }
 
+    // text facet variant sql matches validated shapes
     #[test]
-    fn text_facet_variant_sql_matches_validated_shapes() {
+    fn text_fct_variant_sql_match_validated() {
         assert_eq!(
             text_facet_by_count_sql("t", 0),
             text_facet_sql("t", 0)
@@ -990,8 +1149,9 @@ mod tests {
         );
     }
 
+    // log buckets sql matches validated shape and clamps
     #[test]
-    fn log_buckets_sql_matches_validated_shape_and_clamps() {
+    fn log_buckets_sql_match_validated_shape() {
         let sql = numeric_facet_log_buckets_sql("refine_grid", 2, 3);
         assert!(sql.contains("WHERE \"c2__num\" > 0"));
         assert!(sql.contains("log10(mn) AS lmin, log10(mx) AS lmax"));
@@ -1006,8 +1166,9 @@ mod tests {
         assert!(clamped.contains("(log10(mx) - log10(mn)) / 1 END AS width"));
     }
 
+    // scatterplot sql matches validated shape and clamps
     #[test]
-    fn scatterplot_sql_matches_validated_shape_and_clamps() {
+    fn scatterplot_sql_match_validated_shape() {
         let sql = scatterplot_sql("refine_grid", 0, 2, 10000);
         assert!(sql.contains("SELECT rowid AS rid, \"c0__num\" AS x, \"c2__num\" AS y FROM \"refine_grid\" WHERE \"c0__num\" IS NOT NULL AND \"c2__num\" IS NOT NULL"));
         assert!(sql.contains("CASE WHEN COUNT(*) <= 10000 THEN 1 ELSE CAST(CEIL(COUNT(*)::DOUBLE / 10000) AS BIGINT) END AS stride"));
@@ -1019,8 +1180,9 @@ mod tests {
         assert!(clamped.contains("COUNT(*)::DOUBLE / 1) AS BIGINT) END AS stride"));
     }
 
+    // distinct counts sql matches validated shape
     #[test]
-    fn distinct_counts_sql_matches_validated_shape() {
+    fn distinct_cnts_sql_match_validated_shape() {
         assert_eq!(
             distinct_counts_sql("refine_grid", 3),
             "SELECT COUNT(DISTINCT \"c0\") AS \"c0\", COUNT(DISTINCT \"c1\") AS \"c1\", COUNT(DISTINCT \"c2\") AS \"c2\" FROM \"refine_grid\""
@@ -1056,8 +1218,9 @@ mod tests {
 
     // ----- reference implementations -----
 
+    // reference column agg computes sample stats
     #[test]
-    fn reference_column_agg_computes_sample_stats() {
+    fn ref_col_agg_comp_sample_stats() {
         // Values 1,2,3,4 (plus a null and a non-numeric cell):
         // CLI-validated DuckDB result: count 4, sum 10, mean 2.5,
         // min 1, max 4, stddev 1.2909944487358056 (sample).
@@ -1082,8 +1245,9 @@ mod tests {
         assert!((agg.stddev - 1.2909944487358056).abs() < 1e-12);
     }
 
+    // reference column agg handles empty and single value
     #[test]
-    fn reference_column_agg_handles_empty_and_single_value() {
+    fn ref_col_agg_hnd_emp_and_single_val() {
         let empty = grid(&["n"], vec![]);
         let agg = reference_column_agg(&empty, 0).unwrap();
         assert_eq!(agg.count, 0);
@@ -1105,8 +1269,9 @@ mod tests {
         ));
     }
 
+    // reference text facet by name sorts by value
     #[test]
-    fn reference_text_facet_by_name_sorts_by_value() {
+    fn ref_text_fct_by_name_sorts_by_val() {
         let g = grid(
             &["city"],
             vec![
@@ -1128,8 +1293,9 @@ mod tests {
         );
     }
 
+    // reference text facet inverted counts non matching rows
     #[test]
-    fn reference_text_facet_inverted_counts_non_matching_rows() {
+    fn ref_text_fct_inverted_cnts_non_match() {
         // CLI-validated shape: 5 rows total, values x(2), y(2), z(1),
         // one null row -> non_matching z=4, x=3, y=3 (nulls count as
         // non-matching for every value).
@@ -1158,8 +1324,9 @@ mod tests {
         assert_eq!(reference_text_facet_inverted(&empty, 0).unwrap(), vec![]);
     }
 
+    // reference log buckets matches cli validated results
     #[test]
-    fn reference_log_buckets_matches_cli_validated_results() {
+    fn ref_log_buckets_match_cli_validated() {
         // CLI-validated (s3c.sql): values 1,10,100,1000,5,50,500 plus
         // -5, 0, null; n=3 -> [1,10):2, [10,100):2, [100,1000]:3.
         let g = grid(
@@ -1193,8 +1360,9 @@ mod tests {
         assert_eq!(total, 7);
     }
 
+    // reference log buckets degenerate and empty
     #[test]
-    fn reference_log_buckets_degenerate_and_empty() {
+    fn ref_log_buckets_degenerate_and_emp() {
         // All positive values equal -> single exact bucket (CLI s3c g2).
         let g = grid(
             &["n"],
@@ -1220,8 +1388,9 @@ mod tests {
         assert_eq!(reference_log_buckets(&g, 0, 0).unwrap().len(), 1);
     }
 
+    // reference scatter filters and samples deterministically
     #[test]
-    fn reference_scatter_filters_and_samples_deterministically() {
+    fn ref_scatter_filts_samples() {
         // CLI-validated (s3e.sql): 10 rows, 8 matched; max=4 -> stride 2
         // -> (1,10),(5,50),(7,70),(9,90); max=100 -> all 8; max=3 ->
         // stride 3 -> (1,10),(6,60),(9,90).
@@ -1262,8 +1431,9 @@ mod tests {
         assert!(reference_scatter(&g, 0, 5, 100).is_err());
     }
 
+    // reference distinct counts uses rendered text
     #[test]
-    fn reference_distinct_counts_uses_rendered_text() {
+    fn ref_distinct_cnts_uses_rendered_text() {
         // CLI-validated (s3a.sql): c0 distinct = 4 (null ignored),
         // c1 distinct = 3.
         let g = grid(
@@ -1308,8 +1478,9 @@ mod tests {
         );
     }
 
+    // text length stats sql matches validated shape
     #[test]
-    fn text_length_stats_sql_matches_validated_shape() {
+    fn text_len_stats_sql_match_validated_shape() {
         assert_eq!(
             text_length_stats_sql("refine_grid", 1),
             "SELECT COUNT(\"c1\") AS \"count\", AVG(LENGTH(\"c1\")) AS \"avg_len\", MIN(LENGTH(\"c1\")) AS \"min_len\", MAX(LENGTH(\"c1\")) AS \"max_len\" FROM \"refine_grid\""
@@ -1341,8 +1512,9 @@ mod tests {
         )
     }
 
+    // reference correlation matches cli validated values
     #[test]
-    fn reference_correlation_matches_cli_validated_values() {
+    fn ref_correlation_match_cli_validated_vals() {
         // CLI (s5e.sql): 0.6546536707079772 over the 3 complete pairs.
         let corr = reference_correlation(&cli_grid(), 0, 1).unwrap();
         assert!((corr - 0.6546536707079772).abs() < 1e-12);
@@ -1412,8 +1584,9 @@ mod tests {
         assert!(reference_correlation(&cli_grid(), 0, 5).is_err());
     }
 
+    // reference percentiles matches cli validated values
     #[test]
-    fn reference_percentiles_matches_cli_validated_values() {
+    fn ref_percentiles_match_cli_validated_vals() {
         // CLI (s5e.sql): values 1,2,3,4 -> 1.75 / 2.5 / 3.25 / 3.7.
         let p = reference_percentiles(&cli_grid(), 0).unwrap();
         assert!((p.p25 - 1.75).abs() < 1e-12);
@@ -1454,8 +1627,9 @@ mod tests {
         assert!(reference_percentiles(&cli_grid(), 7).is_err());
     }
 
+    // reference text length stats matches cli validated values
     #[test]
-    fn reference_text_length_stats_matches_cli_validated_values() {
+    fn ref_text_len_stats_match_cli_validated() {
         // CLI (s5e.sql) c0: texts '1','2','3','4','ab' -> count 5,
         // avg 1.2, min 1, max 2 (numbers render via Rust Display).
         let stats = reference_text_length_stats(&cli_grid(), 0).unwrap();
@@ -1506,8 +1680,9 @@ mod tests {
     // ----- host stubs -----
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host stubs validate then report unavailable
     #[test]
-    fn host_stubs_validate_then_report_unavailable() {
+    fn host_stubs_vld_then_report_unavailable() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

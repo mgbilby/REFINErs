@@ -519,8 +519,9 @@ mod tests {
         assert!(!is_valid_orcid("not-an-orcid"));
     }
 
+    // imports orcid xml person and works sections
     #[test]
-    fn imports_orcid_xml_person_and_works_sections() {
+    fn imps_orcid_xml_person_and_works_sections() {
         let person = import_orcid_xml(SAMPLE_RECORD_XML.as_bytes(), OrcidSection::Person).unwrap();
         assert_eq!(person.len(), 1);
         let orcid_col = person.column_model().index_of("orcid").unwrap();
@@ -558,8 +559,9 @@ mod tests {
         assert!(import_orcid_json("record", &big, OrcidSection::Works).is_err());
     }
 
+    // pre materialization counts match yorc tables
     #[test]
-    fn pre_materialization_counts_match_yorc_tables() {
+    fn pre_materialization_cnts_match_yorc() {
         let doc = yorc::xml::from_str(SAMPLE_RECORD_XML).unwrap();
         let counts = SectionCounts::from_document(&doc);
         let tables = yorc::rows::Tables::from_document(&doc, None);
@@ -573,8 +575,9 @@ mod tests {
         }
     }
 
+    // rejects oversized orcid document before materialization
     #[test]
-    fn rejects_oversized_orcid_document_before_materialization() {
+    fn rej_oversized_orcid_doc_pre() {
         use yorc::model::{ActivitiesSummary, Person, Record, WorkGroup, WorkSummary, Works};
 
         let doc = Document {

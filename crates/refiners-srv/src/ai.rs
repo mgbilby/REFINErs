@@ -145,12 +145,14 @@ pub enum Provider {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     pub provider: Option<Provider>,
@@ -317,8 +319,9 @@ mod tests {
     use axum::{Json, Router};
     use std::sync::Mutex;
 
+    // ai is off by default and local is preferred
     #[test]
-    fn ai_is_off_by_default_and_local_is_preferred() {
+    fn ai_is_off_by_dfl_and_local_is_preferred() {
         let mut config = AiConfig::default();
         assert_eq!(config.status()["enabled"], false);
         assert!(config.select(None).is_err());
@@ -333,8 +336,9 @@ mod tests {
         assert_eq!(config.status()["preferred"], "local");
     }
 
+    // remote ai requires https allowlist and risk acceptance
     #[test]
-    fn remote_ai_requires_https_allowlist_and_risk_acceptance() {
+    fn remote_ai_requires_https_allowlist_risk() {
         let mut config = AiConfig::default();
         let mut egress = EgressPolicy::default();
         assert!(config

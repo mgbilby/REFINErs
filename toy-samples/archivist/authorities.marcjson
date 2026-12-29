@@ -1,0 +1,65 @@
+[
+  {
+    "leader": "00180nam a2200073   4500",
+    "fields": [
+      {
+        "001": "auth-demo-01"
+      },
+      {
+        "100": {
+          "ind1": "1",
+          "ind2": " ",
+          "subfields": [
+            {
+              "a": "Harbor Civic League"
+            },
+            {
+              "d": "1888-1932"
+            }
+          ]
+        }
+      },
+      {
+        "245": {
+          "ind1": "1",
+          "ind2": "0",
+          "subfields": [
+            {
+              "a": "Minutes and charters"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "leader": "00175nam a2200073   4500",
+    "fields": [
+      {
+        "001": "auth-demo-02"
+      },
+      {
+        "100": {
+          "ind1": "1",
+          "ind2": " ",
+          "subfields": [
+            {
+              "a": "Gray, Demo"
+            }
+          ]
+        }
+      },
+      {
+        "245": {
+          "ind1": "1",
+          "ind2": "0",
+          "subfields": [
+            {
+              "a": "Botanical letters"
+            }
+          ]
+        }
+      }
+    ]
+  }
+]

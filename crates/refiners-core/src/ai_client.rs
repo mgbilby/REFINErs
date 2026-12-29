@@ -354,8 +354,9 @@ mod tests {
         }
     }
 
+    // ai is off by default and local is preferred
     #[test]
-    fn ai_is_off_by_default_and_local_is_preferred() {
+    fn ai_is_off_by_dfl_and_local_is_preferred() {
         assert!(AiSettings::default().validate().is_err());
         let settings = local_settings().validate().unwrap();
         assert_eq!(settings.provider(), AiProvider::Local);
@@ -368,8 +369,9 @@ mod tests {
         assert!(remote.validate().is_err());
     }
 
+    // remote requires https exact host and risk acceptance
     #[test]
-    fn remote_requires_https_exact_host_and_risk_acceptance() {
+    fn remote_requires_https_exact_host_risk() {
         let mut settings = AiSettings {
             enabled: true,
             provider: AiProvider::Remote,
@@ -395,8 +397,9 @@ mod tests {
         assert!(settings.validate().is_err());
     }
 
+    // request contains only explicit messages and redacts keys
     #[test]
-    fn request_contains_only_explicit_messages_and_redacts_keys() {
+    fn req_contains_explicit_msgs_redacts_keys() {
         let mut settings = local_settings();
         settings.api_key = Some("secret-token".to_string());
         let validated = settings.validate().unwrap();

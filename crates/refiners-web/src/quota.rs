@@ -169,8 +169,9 @@ pub async fn ensure_space(_additional: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    // percent used handles zero quota and normal cases
     #[test]
-    fn percent_used_handles_zero_quota_and_normal_cases() {
+    fn percent_used_hnd_zero_quota_normal_cases() {
         assert_eq!(percent_used(0, 0), 0.0);
         assert_eq!(percent_used(500, 0), 0.0);
         assert_eq!(percent_used(0, 1000), 0.0);
@@ -188,8 +189,9 @@ mod tests {
         assert!(check_space(0, 1000, 0).is_ok());
     }
 
+    // check space rejects over quota writes with clear message
     #[test]
-    fn check_space_rejects_over_quota_writes_with_clear_message() {
+    fn check_space_rej_over_quota_writes_clear() {
         let err = check_space(900, 1000, 200).unwrap_err();
         assert!(err.contains("insufficient"), "unexpected: {err}");
         assert!(err.contains("900 B"), "unexpected: {err}");
@@ -229,8 +231,9 @@ mod tests {
         assert!(format_quota(&info).contains("33.3%"));
     }
 
+    // estimate fields are sanitized before becoming byte counts
     #[test]
-    fn estimate_fields_are_sanitized_before_becoming_byte_counts() {
+    fn estimate_fields_sanitized_pre_becoming() {
         let info = quota_info_from_estimate(Some(1536.0), Some(4096.0));
         assert_eq!(info.usage, 1536);
         assert_eq!(info.quota, 4096);

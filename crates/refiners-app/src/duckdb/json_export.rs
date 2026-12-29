@@ -56,11 +56,53 @@
 //! executor plans and validates (pure, unit-tested), then reports
 //! [`DuckDbError::Unavailable`].
 
-use refiners_export::sql_exporter::escape_identifier;
-
 use super::{DuckDbError, ExportCompression, ExportDownload, ExportError};
 #[cfg(target_arch = "wasm32")]
 use super::{bindings, validate_query};
+
+/// Appends a double-quoted SQL identifier directly into `out`
+/// (double quotes doubled — matching `escape_identifier`) with zero
+/// intermediate allocation.
+fn push_sql_identifier(out: &mut String, name: &str) {
+    out.push('"');
+    let bytes = name.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            if start < i {
+                out.push_str(&name[start..i]);
+            }
+            out.push_str("\"\"");
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&name[start..]);
+    }
+    out.push('"');
+}
+
+/// Appends a single-quoted DuckDB string literal directly into `out`
+/// (single quotes doubled, backslashes untouched — matching
+/// [`super::escape_literal`]) with zero intermediate allocation.
+fn push_sql_literal(out: &mut String, value: &str) {
+    out.push('\'');
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\'' {
+            if start < i {
+                out.push_str(&value[start..i]);
+            }
+            out.push_str("''");
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&value[start..]);
+    }
+    out.push('\'');
+}
 
 /// The JSON output layout (closed whitelist).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,20 +229,33 @@ fn json_export_sql_impl(
 ) -> Result<String, ExportError> {
     super::csv_export::validate_table_and_path(table, path)?;
     let select = super::csv_export::select_list_sql(column_names)?;
-    let table_sql = escape_identifier(table);
-    let path_sql = super::escape_literal(path);
-    let order = if ordered { " ORDER BY rowid" } else { "" };
-    let mut options = String::from("FORMAT JSON");
+    let mut sql = String::with_capacity(
+        select
+            .len()
+            .saturating_add(table.len())
+            .saturating_add(path.len())
+            .saturating_add(96),
+    );
+    sql.push_str("COPY (SELECT ");
+    sql.push_str(&select);
+    sql.push_str(" FROM ");
+    push_sql_identifier(&mut sql, table);
+    if ordered {
+        sql.push_str(" ORDER BY rowid");
+    }
+    sql.push_str(") TO ");
+    push_sql_literal(&mut sql, path);
+    sql.push_str(" (FORMAT JSON");
     if let Some(option) = layout.as_sql_option() {
-        options.push_str(", ");
-        options.push_str(option);
+        sql.push_str(", ");
+        sql.push_str(option);
     }
     if let Some(codec) = compression.as_sql_option() {
-        options.push_str(&format!(", COMPRESSION {codec}"));
+        sql.push_str(", COMPRESSION ");
+        sql.push_str(codec);
     }
-    Ok(format!(
-        "COPY (SELECT {select} FROM {table_sql}{order}) TO {path_sql} ({options})"
-    ))
+    sql.push(')');
+    Ok(sql)
 }
 
 // ----- wasm32 executors + host stubs -----
@@ -312,6 +367,52 @@ pub async fn json_export_download(
     Err(DuckDbError::Unavailable)
 }
 
+/// Cache-aware counterpart to [`json_export_download`], mirroring
+/// `csv_export_download_cached`: validates inputs and generated SQL
+/// first, ensures the DuckDB table is fresh for `rev` via
+/// `super::ensure_grid_loaded(grid, table, rev)`, then runs
+/// [`json_export_download`] without reloading when fresh.
+#[cfg(target_arch = "wasm32")]
+pub async fn json_export_download_cached(
+    grid: &refiners_core::Grid,
+    table: &str,
+    rev: u64,
+    base_name: &str,
+    layout: JsonLayout,
+    compression: ExportCompression,
+) -> Result<ExportDownload, DuckDbError> {
+    let column_names = grid.column_model().names();
+    let file_name = json_download_file_name(base_name, layout, compression).map_err(plan_err)?;
+    let vfs_path =
+        super::duckdb_vfs_path(&file_name).map_err(|_| plan_err(ExportError::InvalidBaseName))?;
+    let sql = json_export_sql_ordered(table, &vfs_path, column_names, layout, compression)
+        .map_err(plan_err)?;
+    validate_query(&sql).map_err(DuckDbError::InvalidSql)?;
+    super::ensure_grid_loaded(grid, table, rev).await?;
+    json_export_download(table, base_name, column_names, layout, compression).await
+}
+
+/// Host stub for [`json_export_download_cached`]: validates and plans,
+/// then reports unavailable.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn json_export_download_cached(
+    grid: &refiners_core::Grid,
+    table: &str,
+    _rev: u64,
+    base_name: &str,
+    layout: JsonLayout,
+    compression: ExportCompression,
+) -> Result<ExportDownload, DuckDbError> {
+    let column_names = grid.column_model().names();
+    let file_name = json_download_file_name(base_name, layout, compression).map_err(plan_err)?;
+    let vfs_path =
+        super::duckdb_vfs_path(&file_name).map_err(|_| plan_err(ExportError::InvalidBaseName))?;
+    let sql = json_export_sql_ordered(table, &vfs_path, column_names, layout, compression)
+        .map_err(plan_err)?;
+    validate_generated(&sql)?;
+    Err(DuckDbError::Unavailable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,8 +423,9 @@ mod tests {
 
     // ----- exact generator shapes (CLI-validated, s12c/s12f.sql) -----
 
+    // ordered download sql preserves insertion order
     #[test]
-    fn ordered_download_sql_preserves_insertion_order() {
+    fn ordered_download_sql_keep_insertion() {
         let sql = json_export_sql_ordered(
             "t",
             "/out.ndjson",
@@ -461,8 +563,9 @@ mod tests {
 
     // ----- file names, MIME types, settings round-trips -----
 
+    // download file name appends extension and suffix
     #[test]
-    fn download_file_name_appends_extension_and_suffix() {
+    fn download_file_name_appends_ext_suffix() {
         assert_eq!(
             json_download_file_name("export", JsonLayout::Ndjson, ExportCompression::None)
                 .unwrap(),
@@ -525,8 +628,9 @@ mod tests {
     // ----- host stubs -----
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host stubs validate then report unavailable
     #[test]
-    fn host_stubs_validate_then_report_unavailable() {
+    fn host_stubs_vld_then_report_unavailable() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

@@ -44,6 +44,8 @@
 //!   [`export_marc_iso2709`], and `MarcEncoding::Marc8` is refused for
 //!   UNIMARC, mirroring the marcrs writer's own refusal.
 
+use std::fmt::Write as _;
+
 use refiners_core::importer::MarcEncoding;
 use refiners_core::{Cell, CellValue, Grid};
 
@@ -113,13 +115,19 @@ fn classify_column(name: &str) -> ColumnKind {
     ColumnKind::Skip
 }
 
-/// Renders a cell for export: null cells produce no value; every other
-/// cell renders with `CellValue`'s `Display` (error cells become their
-/// message, as in the CSV exporter).
-fn cell_text(cell: &Cell) -> Option<String> {
+/// Borrows a cell's rendered text without allocating for `String`,
+/// `Date`, `Error`, or `Boolean`; numbers format into `num_buf`.
+/// Null cells yield `None`.
+fn cell_str<'a>(cell: &'a Cell, num_buf: &'a mut String) -> Option<&'a str> {
     match cell.value() {
         CellValue::Null => None,
-        value => Some(value.to_string()),
+        CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => Some(s.as_str()),
+        CellValue::Boolean(b) => Some(if *b { "true" } else { "false" }),
+        CellValue::Number(n) => {
+            num_buf.clear();
+            let _ = write!(num_buf, "{n}");
+            Some(num_buf.as_str())
+        }
     }
 }
 
@@ -136,6 +144,7 @@ fn grid_to_records(
         .collect();
     let rows = selected_rows(grid, opts.rows)?;
     let mut records = Vec::with_capacity(rows.len());
+    let mut num_buf = String::with_capacity(32);
     for row in rows {
         let mut record = marcrs::Record::new(marcrs::record::DEFAULT_LEADER);
         // Index of the currently open data field in `record.fields`, and
@@ -156,23 +165,23 @@ fn grid_to_records(
                 ColumnKind::Control(tag) => {
                     open = None;
                     prev_tag = None;
-                    if let Some(text) = cell_text(cell) {
+                    if let Some(text) = cell_str(cell, &mut num_buf) {
                         record
                             .fields
-                            .push(marcrs::Field::control(tag.clone(), text));
+                            .push(marcrs::Field::control(tag.as_str(), text));
                     }
                 }
                 ColumnKind::Data(tag, code) => {
                     let continues = prev_tag == Some(tag.as_str())
                         && open.is_some_and(|i| record.fields[i].tag == *tag);
                     prev_tag = Some(tag.as_str());
-                    let Some(text) = cell_text(cell) else {
+                    let Some(text) = cell_str(cell, &mut num_buf) else {
                         continue;
                     };
                     if !continues {
                         record
                             .fields
-                            .push(marcrs::Field::data(tag.clone(), ' ', ' '));
+                            .push(marcrs::Field::data(tag.as_str(), ' ', ' '));
                         open = Some(record.fields.len() - 1);
                     }
                     let field = &mut record.fields[open.expect("open is set above")];
@@ -218,7 +227,9 @@ pub fn export_marc_iso2709(
 }
 
 /// Exports the grid (or the row subset) as UNIMARC ISO 2709 bytes via
-/// `marcrs::unimarc::write_records` (new in marcrs 0.1.1). Always UTF-8
+/// `marcrs::unimarc::write_record` (new in marcrs 0.1.1), streamed
+/// through `CappedWriter` so the export aborts as soon as
+/// [`crate::MAX_EXPORT_OUTPUT_BYTES`] would be exceeded. Always UTF-8
 /// with NFC normalization: the writer rewrites the leader (position 09
 /// blank, `22` indicators, `4500` entry map) and declares the character
 /// set in `100$a` when present. `MarcEncoding::Marc8` is refused with
@@ -233,17 +244,19 @@ pub fn export_marc_unimarc(
         ));
     }
     let records = grid_to_records(grid, opts)?;
-    let bytes = marcrs::unimarc::write_records(&records)?;
-    if bytes.len() > crate::MAX_EXPORT_OUTPUT_BYTES {
-        return Err(ExportError::OutputLimit {
-            limit: crate::MAX_EXPORT_OUTPUT_BYTES,
-        });
-    }
-    Ok(bytes)
+    crate::capped::collect_capped(|out| {
+        for record in &records {
+            let bytes = marcrs::unimarc::write_record(record)?;
+            std::io::Write::write_all(out, &bytes)?;
+        }
+        Ok(())
+    })
 }
 
 /// Exports the grid (or the row subset) as Aleph sequential text via
-/// `marcrs::alephseq::write_records` (new in marcrs 0.1.1). Each record
+/// `marcrs::alephseq::write_record` (new in marcrs 0.1.1), streamed
+/// through `CappedWriter` so the export aborts as soon as
+/// [`crate::MAX_EXPORT_OUTPUT_BYTES`] would be exceeded. Each record
 /// needs a `001` control field whose digits — one to nine of them,
 /// non-digits ignored — form the nine-column record number; a row
 /// without one fails the whole export with [`ExportError::Marc`].
@@ -252,13 +265,14 @@ pub fn export_marc_alephseq(
     opts: &MarcExportOptions,
 ) -> Result<String, ExportError> {
     let records = grid_to_records(grid, opts)?;
-    let text = marcrs::alephseq::write_records(&records)?;
-    if text.len() > crate::MAX_EXPORT_OUTPUT_BYTES {
-        return Err(ExportError::OutputLimit {
-            limit: crate::MAX_EXPORT_OUTPUT_BYTES,
-        });
-    }
-    Ok(text)
+    let bytes = crate::capped::collect_capped(|out| {
+        for record in &records {
+            let text = marcrs::alephseq::write_record(record)?;
+            std::io::Write::write_all(out, text.as_bytes())?;
+        }
+        Ok(())
+    })?;
+    Ok(String::from_utf8(bytes)?)
 }
 
 #[cfg(test)]
@@ -324,8 +338,9 @@ mod tests {
         assert_eq!(grid1, grid2);
     }
 
+    // iso2709 round trip preserves flat records
     #[test]
-    fn iso2709_round_trip_preserves_flat_records() {
+    fn iso2709_rt_preserves_flat_records() {
         // Records built to survive flattening: default leader, blank
         // indicators, single values, fields in first-seen column order.
         // Both byte streams go through the same writer logic, so the
@@ -349,8 +364,9 @@ mod tests {
         assert_eq!(before, after);
     }
 
+    // unimarc round trip preserves fields and rewrites the leader
     #[test]
-    fn unimarc_round_trip_preserves_fields_and_rewrites_the_leader() {
+    fn unimarc_rt_keep_fields_rewrites_leader() {
         let records = vec![record(vec![
             marcrs::Field::control("001", "000000001"),
             marcrs::Field::data("245", ' ', ' ').with('a', "A title"),
@@ -448,8 +464,9 @@ mod tests {
         assert!(text.starts_with("000000001 "));
     }
 
+    // column classification mirrors the importer
     #[test]
-    fn column_classification_mirrors_the_importer() {
+    fn col_classification_mirrors_the_imp() {
         assert!(matches!(classify_column("001"), ColumnKind::Control(_)));
         assert!(matches!(classify_column("009"), ColumnKind::Control(_)));
         // Three digits at or after 010 with no subfield: the importer
@@ -480,8 +497,9 @@ mod tests {
         assert!(matches!(classify_column(""), ColumnKind::Skip));
     }
 
+    // reconstruction skips nulls and non marc columns
     #[test]
-    fn reconstruction_skips_nulls_and_non_marc_columns() {
+    fn reconstruction_skips_nulls_non_marc_cols() {
         let g = grid(
             &["001", "junk", "245$a", "245$b", "650$a"],
             vec![vec![
@@ -510,8 +528,9 @@ mod tests {
         assert_eq!(r.leader, marcrs::record::DEFAULT_LEADER);
     }
 
+    // repeat separator splits joined values back into subfields
     #[test]
-    fn repeat_separator_splits_joined_values_back_into_subfields() {
+    fn repeat_sep_splits_joined_vals_back() {
         let g = grid(
             &["001", "650$a"],
             vec![vec![
@@ -543,8 +562,9 @@ mod tests {
         assert_eq!(records[0].fields[1].subfield_values('a').count(), 1);
     }
 
+    // non contiguous same tag columns become repeated fields
     #[test]
-    fn non_contiguous_same_tag_columns_become_repeated_fields() {
+    fn non_contiguous_same_tag_cols_become() {
         let g = grid(
             &["245$a", "001", "245$b"],
             vec![vec![
@@ -562,8 +582,9 @@ mod tests {
         assert_eq!(tags, vec!["245", "001", "245"]);
     }
 
+    // row subset selects rows and rejects bad indices
     #[test]
-    fn row_subset_selects_rows_and_rejects_bad_indices() {
+    fn row_subset_selects_rows_and_rej_bad_idxs() {
         let g = grid(
             &["001"],
             vec![

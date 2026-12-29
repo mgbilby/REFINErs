@@ -105,7 +105,7 @@ persistent DuckDB 2.0.1 projects, read-only analytical SQL, reconciliation endpo
 default-deny egress, opt-in local/remote AI, and authenticated MCP tools. `devserver` is the
 loopback static file server for local development.
 
-A quick `--quick` smoke pass is available via `scripts/run_bench_smoke.sh` (output goes to the gitignored `scripts/results/`); full milestone runs are owner-run.
+A quick `--quick` smoke pass is available via `scripts/bench_core.sh` (output goes to the gitignored `scripts/results/`); full runs are recorded with their commit SHA and environment.
 
 **Deferred beyond v1 (both tracks)** — Wikibase extension (schema alignment, upload),
 Jython/Clojure expression languages, PC-Axis/Wikitext importers, legacy .xls export,
@@ -117,8 +117,7 @@ Track B is complete and fully benchmarked.
 Benchmarking first, then the provenance determination, then release.
 
 1. **Benchmarking milestone** — the criterion targets and the OpenRefine side-by-side
-   recorded with their environments. Status: smoke-pass tooling exists (`scripts/run_bench_smoke.sh`); the OpenRefine
-   side-by-side and the full non-`--quick` runs are owner-run and remain open.
+   recorded with their environments. Status: smoke-pass tooling exists (`scripts/bench_core.sh`), and exhaustive 1-rep side-by-side runs (OpenRefine 3.10.x, `REFINErs.ui`, and `REFINErs srv` at 10K/100K/1M) are recorded in [../bench/benchmarks_vm1_exhaustive.md](../bench/benchmarks_vm1_exhaustive.md) and [../bench/benchmarks_vm2_exhaustive.md](../bench/benchmarks_vm2_exhaustive.md).
 2. **Clean-room determination** — the final stage before release. Audit the provenance of
    every module that reproduces OpenRefine behaviour and record, per file, whether it was
    written from OpenRefine's documented behaviour or derived from its sources. The outcome

@@ -39,26 +39,70 @@ function setOpfsStatus(msg, cls) {
 }
 
 function renderDemoSummary(summary, addResult) {
-  statusEl.innerHTML = '<span class="ok">refiners-core is running in this browser tab.</span>';
+  statusEl.textContent = '';
+  const okSpan = document.createElement('span');
+  okSpan.className = 'ok';
+  okSpan.textContent = 'refiners-core is running in this browser tab.';
+  statusEl.appendChild(okSpan);
+
+  const el = (tag, text) => {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    return node;
+  };
 
   const h = document.createElement('div');
-  h.innerHTML = `
-    <p><code>add(2, 40) = ${addResult}</code> (wasm-bindgen export call)</p>
-    <p>Grid: <strong>${summary.row_count}</strong> rows ×
-       <strong>${summary.column_count}</strong> columns
-       [${summary.columns.map(c => `"${c}"`).join(', ')}],
-       mode <code>${summary.mode}</code>,
-       key column <code>${summary.key_column}</code>.</p>
-    <p><code>grid.records()</code> computed <strong>${summary.record_count}</strong> records
-       (blank key cells continue the record above):</p>`;
+
+  const pAdd = document.createElement('p');
+  pAdd.append(
+    el('code', `add(2, 40) = ${addResult}`),
+    document.createTextNode(' (wasm-bindgen export call)')
+  );
+  h.appendChild(pAdd);
+
+  const pGrid = document.createElement('p');
+  const colsText = summary.columns.map((c) => `"${c}"`).join(', ');
+  pGrid.append(
+    document.createTextNode('Grid: '),
+    el('strong', String(summary.row_count)),
+    document.createTextNode(' rows × '),
+    el('strong', String(summary.column_count)),
+    document.createTextNode(` columns [${colsText}], mode `),
+    el('code', String(summary.mode)),
+    document.createTextNode(', key column '),
+    el('code', String(summary.key_column)),
+    document.createTextNode('.')
+  );
+  h.appendChild(pGrid);
+
+  const pRecs = document.createElement('p');
+  pRecs.append(
+    el('code', 'grid.records()'),
+    document.createTextNode(' computed '),
+    el('strong', String(summary.record_count)),
+    document.createTextNode(' records (blank key cells continue the record above):')
+  );
+  h.appendChild(pRecs);
+
   summaryEl.appendChild(h);
 
   const table = document.createElement('table');
-  table.innerHTML = `
-    <tr><th>record</th><th>rows (from–to)</th><th>row_count</th><th>key cell</th></tr>
-    ${summary.records.map(r => `
-      <tr><td>${r.index}</td><td>${r.from_row}–${r.to_row}</td>
-          <td>${r.row_count}</td><td>"${r.key}"</td></tr>`).join('')}`;
+  const headerRow = document.createElement('tr');
+  for (const label of ['record', 'rows (from–to)', 'row_count', 'key cell']) {
+    headerRow.appendChild(el('th', label));
+  }
+  table.appendChild(headerRow);
+
+  for (const r of summary.records) {
+    const tr = document.createElement('tr');
+    tr.append(
+      el('td', String(r.index)),
+      el('td', `${r.from_row}–${r.to_row}`),
+      el('td', String(r.row_count)),
+      el('td', `"${r.key}"`)
+    );
+    table.appendChild(tr);
+  }
   summaryEl.appendChild(table);
 
   log('demo_summary() JSON returned from wasm:');
@@ -139,7 +183,11 @@ async function main() {
         '(needs a secure context: https or localhost) — persistence buttons disabled.', 'err');
     }
   } catch (e) {
-    statusEl.innerHTML = '<span class="err">Harness failed — see log below.</span>';
+    statusEl.textContent = '';
+    const errSpan = document.createElement('span');
+    errSpan.className = 'err';
+    errSpan.textContent = 'Harness failed — see log below.';
+    statusEl.appendChild(errSpan);
     log(`ERROR: ${e.message ?? e}`, 'err');
   }
 }

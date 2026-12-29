@@ -57,6 +57,7 @@
 
 use std::fmt;
 
+use refiners_core::Grid;
 use refiners_export::sql_exporter::escape_identifier;
 
 use super::{text_column, DuckDbError};
@@ -341,18 +342,25 @@ fn csv_export_sql_impl(
     validate_table_and_path(table, path)?;
     let select = select_list_sql(column_names)?;
     let table_sql = escape_identifier(table);
-    let path_sql = super::escape_literal(path);
     let order = if ordered { " ORDER BY rowid" } else { "" };
-    let mut options = format!(
-        "FORMAT CSV, HEADER, DELIMITER {}",
-        delimiter.as_sql_literal()
+    let mut sql = String::with_capacity(
+        select.len() + table_sql.len() + path.len() + order.len() + 96,
     );
+    sql.push_str("COPY (SELECT ");
+    sql.push_str(&select);
+    sql.push_str(" FROM ");
+    sql.push_str(&table_sql);
+    sql.push_str(order);
+    sql.push_str(") TO ");
+    super::write_escaped_literal(&mut sql, path);
+    sql.push_str(" (FORMAT CSV, HEADER, DELIMITER ");
+    sql.push_str(delimiter.as_sql_literal());
     if let Some(codec) = compression.as_sql_option() {
-        options.push_str(&format!(", COMPRESSION {codec}"));
+        sql.push_str(", COMPRESSION ");
+        sql.push_str(codec);
     }
-    Ok(format!(
-        "COPY (SELECT {select} FROM {table_sql}{order}) TO {path_sql} ({options})"
-    ))
+    sql.push(')');
+    Ok(sql)
 }
 
 /// A finished download export: the file bytes plus the metadata the
@@ -443,8 +451,8 @@ pub async fn csv_export_json(
 /// (best-effort).
 ///
 /// Freshness: like every executor in this module, the caller must have
-/// loaded the current grid first (see [`super::load_grid_batched`]) —
-/// this function does not reload.
+/// loaded the current grid first (see [`super::ensure_grid_loaded`] or
+/// [`super::load_grid_batched`]) — this function does not reload.
 ///
 /// Host targets: validates the base name, plans and validates the SQL,
 /// then reports [`DuckDbError::Unavailable`] (planning errors surface
@@ -494,6 +502,48 @@ pub async fn csv_export_download(
     Err(DuckDbError::Unavailable)
 }
 
+/// Cache-aware wrapper over [`csv_export_download`]: validates the
+/// export file name, VFS path, and SQL first (so invalid requests never
+/// trigger a grid load), ensures `table` is fresh via
+/// [`super::ensure_grid_loaded`] (zero copy on cache hits), then runs
+/// the ordered CSV/TSV export download.
+pub async fn csv_export_download_cached(
+    grid: &Grid,
+    table: &str,
+    rev: u64,
+    base_name: &str,
+    delimiter: CsvDelimiter,
+    compression: CsvCompression,
+) -> Result<CsvDownload, DuckDbError> {
+    let column_names = grid.column_model().names();
+    let file_name = csv_download_file_name(base_name, delimiter, compression).map_err(plan_err)?;
+    let vfs_path = super::duckdb_vfs_path(&file_name)
+        .map_err(|_| plan_err(CsvExportError::InvalidBaseName))?;
+    let sql = csv_export_sql_ordered(table, &vfs_path, column_names, delimiter, compression)
+        .map_err(plan_err)?;
+    super::validate_query(&sql).map_err(DuckDbError::InvalidSql)?;
+    super::ensure_grid_loaded(grid, table, rev)
+        .await
+        .map_err(super::pushdown_to_duckdb_err)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        bindings::query(&sql).await.map_err(DuckDbError::Failed)?;
+        let bytes = bindings::export_file_bytes(&vfs_path)
+            .await
+            .map_err(DuckDbError::Failed)?;
+        let _ = bindings::drop_file(&vfs_path).await;
+        Ok(CsvDownload {
+            file_name,
+            mime_type: csv_mime_type(delimiter, compression),
+            bytes,
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(DuckDbError::Unavailable)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,8 +573,9 @@ mod tests {
         );
     }
 
+    // ordered download sql preserves insertion order
     #[test]
-    fn ordered_download_sql_preserves_insertion_order() {
+    fn ordered_download_sql_keep_insertion() {
         let sql = csv_export_sql_ordered(
             "t",
             "/out.csv",
@@ -548,8 +599,9 @@ mod tests {
         .contains("ORDER BY"));
     }
 
+    // export sql omits compression option for none
     #[test]
-    fn export_sql_omits_compression_option_for_none() {
+    fn expt_sql_omits_compression_opt_for_none() {
         let sql = csv_export_sql(
             "t",
             "/out.csv",
@@ -600,8 +652,9 @@ mod tests {
 
     // ----- validation -----
 
+    // export sql rejects invalid inputs fail fast
     #[test]
-    fn export_sql_rejects_invalid_inputs_fail_fast() {
+    fn expt_sql_rej_inv_inputs_fail_fast() {
         assert_eq!(
             csv_export_sql("", "/x.csv", &names(), CsvDelimiter::Comma, CsvCompression::None),
             Err(CsvExportError::EmptyTableName)
@@ -631,8 +684,9 @@ mod tests {
 
     // ----- file names, MIME types, settings round-trips -----
 
+    // download file name appends extension and suffix
     #[test]
-    fn download_file_name_appends_extension_and_suffix() {
+    fn download_file_name_appends_ext_suffix() {
         assert_eq!(
             csv_download_file_name("export", CsvDelimiter::Comma, CsvCompression::None).unwrap(),
             "export.csv"
@@ -699,8 +753,9 @@ mod tests {
     // ----- host stubs -----
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host stubs validate then report unavailable
     #[test]
-    fn host_stubs_validate_then_report_unavailable() {
+    fn host_stubs_vld_then_report_unavailable() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -759,6 +814,59 @@ mod tests {
                 assert!(message.contains("base name is invalid"));
             }
             other => panic!("expected planning Failed error, got {other:?}"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    // cached export download validates before loading
+    #[test]
+    fn cached_expt_download_vld_pre_loading() {
+        use refiners_core::{CellValue, ColumnModel, Row};
+        use std::future::Future;
+
+        let cm = ColumnModel::new(names()).unwrap();
+        let grid = Grid::with_rows(
+            cm,
+            vec![Row::from_values(vec![
+                CellValue::string("Alice"),
+                CellValue::string("Paris"),
+            ])],
+        )
+        .unwrap();
+        let table = "csv_export_cached_host_test";
+        super::super::invalidate_table(table);
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        // Invalid base name fails before any grid load attempt.
+        let mut bad = std::pin::pin!(csv_export_download_cached(
+            &grid,
+            table,
+            1,
+            "a/b",
+            CsvDelimiter::Comma,
+            CsvCompression::None,
+        ));
+        match bad.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(DuckDbError::Failed(message))) => {
+                assert!(message.contains("base name is invalid"));
+            }
+            other => panic!("expected planning Failed error, got {other:?}"),
+        }
+
+        // Valid request on cold cache attempts load -> Unavailable on host.
+        let mut f = std::pin::pin!(csv_export_download_cached(
+            &grid,
+            table,
+            1,
+            "export",
+            CsvDelimiter::Comma,
+            CsvCompression::Gzip,
+        ));
+        match f.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(DuckDbError::Unavailable)) => {}
+            other => panic!("expected Unavailable, got {other:?}"),
         }
     }
 }

@@ -1,0 +1,70 @@
+[
+  {
+    "id": "demo-ss-1",
+    "type": "article-journal",
+    "title": "Handling Missing-Data Sentinels in Multi-Wave Panel Surveys",
+    "author": [
+      {
+        "family": "Khoury",
+        "given": "Nadia"
+      },
+      {
+        "family": "Lind",
+        "given": "Oskar"
+      }
+    ],
+    "container-title": "Journal of Survey Methods Demo",
+    "volume": "12",
+    "issue": "3",
+    "page": "44-68",
+    "issued": {
+      "date-parts": [
+        [
+          2024,
+          9
+        ]
+      ]
+    },
+    "DOI": "10.5555/demo.ss.001"
+  },
+  {
+    "id": "demo-ss-2",
+    "type": "report",
+    "title": "Codebook Harmonization Across Municipal Surveys",
+    "author": [
+      {
+        "family": "Haddad",
+        "given": "Tarek"
+      }
+    ],
+    "publisher": "Open Civic Institute",
+    "issued": {
+      "date-parts": [
+        [
+          2025,
+          2
+        ]
+      ]
+    },
+    "DOI": "10.5555/demo.ss.002"
+  },
+  {
+    "id": "demo-ss-3",
+    "type": "book",
+    "title": "Questionnaire Design Without Ambiguous Scales",
+    "author": [
+      {
+        "family": "Benson",
+        "given": "Claire"
+      }
+    ],
+    "publisher": "Demo Academic Press",
+    "issued": {
+      "date-parts": [
+        [
+          2022
+        ]
+      ]
+    }
+  }
+]

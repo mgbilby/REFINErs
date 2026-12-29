@@ -78,6 +78,28 @@ pub struct CastResult {
     pub nulls: usize,
 }
 
+/// O(1) pre-filter before calling `str::parse::<f64>()` on a trimmed string.
+///
+/// Accepts every string valid under Rust's `f64::from_str` grammar (decimal
+/// numbers with optional sign/dot/exponent, plus case-insensitive `inf`,
+/// `infinity`, and `nan` with optional sign) so non-numeric strings fail fast.
+#[inline]
+fn could_be_f64(t: &str) -> bool {
+    let bytes = t.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    let last = bytes[bytes.len() - 1];
+    if (first.is_ascii_digit() || matches!(first, b'-' | b'+' | b'.'))
+        && (last.is_ascii_digit() || last == b'.')
+    {
+        return true;
+    }
+    bytes.len() <= 9
+        && matches!(first, b'i' | b'I' | b'n' | b'N' | b'-' | b'+')
+        && matches!(last, b'f' | b'F' | b'y' | b'Y' | b'n' | b'N')
+}
+
 /// Attempts to convert a single cell value to the target type.
 ///
 /// Returns `Ok(new_value)` on success, `Err(message)` on failure.
@@ -87,14 +109,23 @@ fn cast_value(value: &CellValue, target: CastTarget) -> Result<CellValue, String
         CellValue::Null => Ok(CellValue::Null),
         CellValue::Error(e) => Err(format!("cannot cast error cell: {}", e)),
         other => match target {
-            CastTarget::String => Ok(CellValue::String(other.to_string())),
+            CastTarget::String => Ok(CellValue::String(match other {
+                CellValue::String(s) => s.clone(),
+                CellValue::Date(d) => d.clone(),
+                _ => other.to_string(),
+            })),
             CastTarget::Number => match other {
                 CellValue::Number(f) => Ok(CellValue::Number(*f)),
-                CellValue::String(s) => s
-                    .trim()
-                    .parse::<f64>()
-                    .map(CellValue::Number)
-                    .map_err(|_| format!("cannot parse '{}' as number", s)),
+                CellValue::String(s) => {
+                    let t = s.trim();
+                    if could_be_f64(t) {
+                        t.parse::<f64>()
+                            .map(CellValue::Number)
+                            .map_err(|_| format!("cannot parse '{}' as number", s))
+                    } else {
+                        Err(format!("cannot parse '{}' as number", s))
+                    }
+                }
                 CellValue::Boolean(b) => Ok(CellValue::Number(if *b { 1.0 } else { 0.0 })),
                 CellValue::Date(s) => Err(format!("cannot cast date '{}' to number", s)),
                 CellValue::Null | CellValue::Error(_) => unreachable!(),
@@ -177,21 +208,20 @@ pub fn cast_column(grid: &Grid, params: &CastParams) -> Result<CastResult, Refin
     let mut failed = 0;
     let mut nulls = 0;
 
-    for row_idx in 0..grid.rows().len() {
-        let original = grid.rows()[row_idx]
+    for (row_idx, row) in grid.rows().iter().enumerate() {
+        let original = row
             .get(params.column)
             .expect("row width invariant")
-            .value()
-            .clone();
+            .value();
 
         if matches!(original, CellValue::Null) {
             nulls += 1;
             continue;
         }
 
-        match cast_value(&original, params.target) {
+        match cast_value(original, params.target) {
             Ok(new_value) => {
-                if new_value != original {
+                if new_value != *original {
                     converted += 1;
                 }
                 let cell = result
@@ -206,7 +236,7 @@ pub fn cast_column(grid: &Grid, params: &CastParams) -> Result<CastResult, Refin
                 let new_value = match params.on_error {
                     OnCastError::Error => CellValue::Error(msg),
                     OnCastError::Null => CellValue::Null,
-                    OnCastError::KeepOriginal => original,
+                    OnCastError::KeepOriginal => original.clone(),
                 };
                 let cell = result
                     .row_mut(row_idx)

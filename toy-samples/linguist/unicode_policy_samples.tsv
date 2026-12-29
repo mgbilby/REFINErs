@@ -1,0 +1,9 @@
+case_id	policy_preset	script	input_text	expected_issue	note
+UC-01	classical_greek	Greek	τί ἐστιν ἀλήθεια; καλόν· καὶ μέγα.	ASCII ';' (U+003B) and '·' (U+00B7)	Map to U+037E and U+0387 + NFC
+UC-02	classical_greek	Greek	τί ἐστιν ἀλήθεια; καλόν· καὶ μέγα.	Already canonical U+037E/U+0387	Must stay preserved verbatim
+UC-03	modern_latin	Latin	Wait; is that ​correct­?	U+037E + ZWSP (U+200B) + SHY (U+00AD)	Map U+037E->';', strip invisibles
+UC-04	tei_diplomatic	Mixed	﻿na­ive ​text — “quoted”	BOM (U+FEFF) + SHY + ZWSP + curly quotes	Flag invisibles, preserve script marks
+UC-05	nfc_vs_nfd	French	café	NFC precomposed U+00E9	Compare against UC-06
+UC-06	nfc_vs_nfd	French	café	NFD decomposed e + U+0301	Normalizes equal to UC-05 under NFC
+UC-07	nfc_vs_nfd	French	résumé / résumé	Mixed NFC+NFD in one cell	Detected as mixed normalization
+UC-08	quote_style	English	"plain" vs “curly” vs ‘single’	Straight vs typographic quotes	Test paired quote conversion

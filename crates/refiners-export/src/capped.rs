@@ -143,29 +143,13 @@ pub(crate) fn collect_capped_with_limit(
     Ok(w.into_inner())
 }
 
-/// Like [`collect_capped`], but `f` reports whether it wrote an entry
-/// at all: `Ok(false)` (nothing written) maps to `Ok(None)`. Used for
-/// optional archive entries such as `ext_data.json`.
-pub(crate) fn collect_capped_opt(
-    f: impl FnOnce(&mut dyn io::Write) -> Result<bool, ExportError>,
-) -> Result<Option<Vec<u8>>, ExportError> {
-    let mut w = CappedWriter::new(Vec::new(), MAX_EXPORT_OUTPUT_BYTES);
-    let result = f(&mut w);
-    if w.tripped() {
-        return Err(ExportError::OutputLimit {
-            limit: MAX_EXPORT_OUTPUT_BYTES,
-        });
-    }
-    let wrote = result?;
-    Ok(if wrote { Some(w.into_inner()) } else { None })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // rejects over limit writes before forwarding
     #[test]
-    fn rejects_over_limit_writes_before_forwarding() {
+    fn rej_over_limit_writes_pre_forwarding() {
         let mut w = CappedWriter::new(Vec::new(), 4);
         assert_eq!(io::Write::write(&mut w, b"abc").unwrap(), 3);
         // Over-limit chunk: rejected without reaching the inner sink.
@@ -194,8 +178,9 @@ mod tests {
         assert_eq!(w.into_inner(), b"abcd".to_vec());
     }
 
+    // collect capped returns bytes under the cap
     #[test]
-    fn collect_capped_returns_bytes_under_the_cap() {
+    fn collect_capped_ret_bytes_under_the_cap() {
         let bytes = collect_capped(|w| {
             io::Write::write_all(w, b"hello")?;
             Ok(())
@@ -204,8 +189,9 @@ mod tests {
         assert_eq!(bytes, b"hello".to_vec());
     }
 
+    // collect capped propagates errors and cap trips
     #[test]
-    fn collect_capped_propagates_errors_and_cap_trips() {
+    fn collect_capped_propagates_errs_cap_trips() {
         // Cap trip at a small limit: precise OutputLimit error naming
         // the limit that tripped.
         let err = collect_capped_with_limit(

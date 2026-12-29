@@ -57,27 +57,25 @@ pub const EXT_DATA_JSON_PATH: &str = "ext_data.json";
 /// `old_grid` the transpose operations capture for undo.
 fn grid_to_json_value(grid: &Grid) -> serde_json::Value {
     let names = grid.column_model().names();
-    serde_json::Value::Array(
-        grid.rows()
-            .iter()
-            .map(|row| {
-                let mut obj = serde_json::Map::new();
-                for (name, cell) in names.iter().zip(row.cells()) {
-                    let _ = obj.insert(name.clone(), cell_to_json(cell));
-                }
-                // Flag/star metadata keys, emitted only when true so
-                // unflagged grids stay byte-identical (reserved keys on
-                // parse; see json_exporter::export_json).
-                if row.flagged() {
-                    let _ = obj.insert("flagged".to_string(), serde_json::Value::Bool(true));
-                }
-                if row.starred() {
-                    let _ = obj.insert("starred".to_string(), serde_json::Value::Bool(true));
-                }
-                serde_json::Value::Object(obj)
-            })
-            .collect(),
-    )
+    let mut rows_out = Vec::with_capacity(grid.rows().len());
+    for row in grid.rows() {
+        let extra = usize::from(row.flagged()) + usize::from(row.starred());
+        let mut obj = serde_json::Map::with_capacity(names.len() + extra);
+        for (name, cell) in names.iter().zip(row.cells()) {
+            let _ = obj.insert(name.clone(), cell_to_json(cell));
+        }
+        // Flag/star metadata keys, emitted only when true so
+        // unflagged grids stay byte-identical (reserved keys on
+        // parse; see json_exporter::export_json).
+        if row.flagged() {
+            let _ = obj.insert("flagged".to_string(), serde_json::Value::Bool(true));
+        }
+        if row.starred() {
+            let _ = obj.insert("starred".to_string(), serde_json::Value::Bool(true));
+        }
+        rows_out.push(serde_json::Value::Object(obj));
+    }
+    serde_json::Value::Array(rows_out)
 }
 
 /// Converts one operation to its JSON representation (see module docs).
@@ -350,6 +348,50 @@ pub fn history_to_json(history: &History) -> serde_json::Value {
     })
 }
 
+const MAX_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
+
+#[inline]
+fn capped_prealloc(estimate: usize) -> usize {
+    estimate
+        .min(MAX_PREALLOC_BYTES)
+        .min(crate::MAX_EXPORT_OUTPUT_BYTES)
+}
+
+fn collect_capped_with_capacity(
+    capacity: usize,
+    f: impl FnOnce(&mut dyn Write) -> Result<(), ExportError>,
+) -> Result<Vec<u8>, ExportError> {
+    let limit = crate::MAX_EXPORT_OUTPUT_BYTES;
+    let mut w = crate::capped::CappedWriter::new(Vec::with_capacity(capacity), limit);
+    let result = f(&mut w);
+    if w.tripped() {
+        return Err(ExportError::OutputLimit { limit });
+    }
+    result?;
+    Ok(w.into_inner())
+}
+
+fn ext_data_to_json_selected(selected: &[&refiners_core::Row]) -> Option<serde_json::Value> {
+    let any_ext = selected
+        .iter()
+        .any(|row| row.cells().iter().any(|c| c.ext_data().is_some()));
+    if !any_ext {
+        return None;
+    }
+    let mut matrix = Vec::with_capacity(selected.len());
+    for row in selected {
+        let mut row_vals = Vec::with_capacity(row.cells().len());
+        for c in row.cells() {
+            row_vals.push(match c.ext_data() {
+                Some(ext) => ext.to_json(),
+                None => serde_json::Value::Null,
+            });
+        }
+        matrix.push(serde_json::Value::Array(row_vals));
+    }
+    Some(serde_json::Value::Array(matrix))
+}
+
 /// Builds the optional `ext_data.json` payload: a matrix matching the
 /// exported rows (the same subset `grid.json` uses), where entry
 /// (i, j) is the [`refiners_core::CellExtData::to_json`] shape of the
@@ -363,42 +405,708 @@ pub fn ext_data_to_json(
     rows: Option<&[usize]>,
 ) -> Result<Option<serde_json::Value>, ExportError> {
     let selected = crate::selected_rows(grid, rows)?;
-    let any_ext = selected
-        .iter()
-        .any(|row| row.cells().iter().any(|c| c.ext_data().is_some()));
-    if !any_ext {
-        return Ok(None);
-    }
-    let matrix: Vec<serde_json::Value> = selected
-        .iter()
-        .map(|row| {
-            serde_json::Value::Array(
-                row.cells()
-                    .iter()
-                    .map(|c| match c.ext_data() {
-                        Some(ext) => ext.to_json(),
-                        None => serde_json::Value::Null,
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
-    Ok(Some(serde_json::Value::Array(matrix)))
+    Ok(ext_data_to_json_selected(&selected))
 }
 
-/// Appends one entry to the tar archive being built.
-fn append_entry<W: Write>(
-    tar: &mut tar::Builder<W>,
-    path: &str,
-    data: &[u8],
-) -> Result<(), ExportError> {
+const DIGIT_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+const EMPTY_HISTORY_JSON: &[u8] = b"{\n  \"past\": [],\n  \"future\": []\n}";
+const SAMPLE_ROW_COUNT: usize = 64;
+const REPEAT_01: u64 = 0x0101_0101_0101_0101;
+const REPEAT_20: u64 = 0x2020_2020_2020_2020;
+const REPEAT_80: u64 = 0x8080_8080_8080_8080;
+
+#[inline]
+fn has_zero_byte(x: u64) -> u64 {
+    x.wrapping_sub(REPEAT_01) & !x & REPEAT_80
+}
+
+/// Returns the byte offset of the first byte needing JSON escaping
+/// (`< 0x20`, `"`, or `\`), scanning 8 bytes at a time with safe SWAR.
+#[inline]
+fn first_json_special(bytes: &[u8]) -> Option<usize> {
+    let splat_q = REPEAT_01 * u64::from(b'"');
+    let splat_bs = REPEAT_01 * u64::from(b'\\');
+    let mut offset = 0usize;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_le_bytes(chunk);
+        let mask = (w.wrapping_sub(REPEAT_20) & !w & REPEAT_80)
+            | has_zero_byte(w ^ splat_q)
+            | has_zero_byte(w ^ splat_bs);
+        if mask != 0 {
+            return Some(offset + ((mask.trailing_zeros() as usize) >> 3));
+        }
+        offset += 8;
+    }
+    for (i, &b) in remainder.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return Some(offset + i);
+        }
+    }
+    None
+}
+
+/// Appends a JSON-escaped double-quoted string directly to `out` using
+/// SWAR scanning and slice copies on clean runs.
+#[inline]
+fn push_json_str(out: &mut Vec<u8>, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    let mut rest = s.as_bytes();
+    while let Some(pos) = first_json_special(rest) {
+        if pos > 0 {
+            out.extend_from_slice(&rest[..pos]);
+        }
+        let b = rest[pos];
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            c => {
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(c >> 4) as usize],
+                    HEX[(c & 0x0f) as usize],
+                ]);
+            }
+        }
+        rest = &rest[pos + 1..];
+    }
+    if !rest.is_empty() {
+        out.extend_from_slice(rest);
+    }
+    out.push(b'"');
+}
+
+#[inline]
+fn fmt_u64_into(mut n: u64, buf: &mut [u8; 20]) -> usize {
+    let mut pos = buf.len();
+    while n >= 100 {
+        let rem = (n % 100) as usize * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[rem];
+        buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+    }
+    if n >= 10 {
+        let rem = (n as usize) * 2;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[rem];
+        buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (n as u8);
+    }
+    pos
+}
+
+/// Formats `n` identically to `serde_json::Number::from_f64` Display using a
+/// stack buffer for exact integers and exact 2-decimal floats.
+#[inline]
+fn push_json_f64(out: &mut Vec<u8>, n: f64, num_buf: &mut String) {
+    use std::fmt::Write as _;
+    if !n.is_finite() {
+        out.extend_from_slice(b"null");
+        return;
+    }
+    if n.fract() == 0.0 && n.abs() <= 1e14 {
+        let mut buf = [0u8; 20];
+        if n.is_sign_negative() {
+            out.push(b'-');
+            let pos = fmt_u64_into((-n) as u64, &mut buf);
+            out.extend_from_slice(&buf[pos..]);
+        } else {
+            let pos = fmt_u64_into(n as u64, &mut buf);
+            out.extend_from_slice(&buf[pos..]);
+        }
+        out.extend_from_slice(b".0");
+        return;
+    }
+    if n.abs() <= 10_000_000_000.0 {
+        let scaled = (n * 100.0).round();
+        if (scaled / 100.0).to_bits() == n.to_bits() {
+            let neg = n.is_sign_negative();
+            let abs_scaled = (if neg { -scaled } else { scaled }) as u64;
+            let int_part = abs_scaled / 100;
+            let frac_part = (abs_scaled % 100) as usize;
+            let mut stack = [0u8; 32];
+            let mut end = stack.len();
+            let pair = &DIGIT_PAIRS[frac_part * 2..frac_part * 2 + 2];
+            if pair[1] == b'0' {
+                end -= 1;
+                stack[end] = pair[0];
+            } else {
+                end -= 2;
+                stack[end] = pair[0];
+                stack[end + 1] = pair[1];
+            }
+            end -= 1;
+            stack[end] = b'.';
+            let mut int_n = int_part;
+            while int_n >= 100 {
+                let rem = (int_n % 100) as usize * 2;
+                int_n /= 100;
+                end -= 2;
+                stack[end] = DIGIT_PAIRS[rem];
+                stack[end + 1] = DIGIT_PAIRS[rem + 1];
+            }
+            if int_n >= 10 {
+                let rem = (int_n as usize) * 2;
+                end -= 2;
+                stack[end] = DIGIT_PAIRS[rem];
+                stack[end + 1] = DIGIT_PAIRS[rem + 1];
+            } else {
+                end -= 1;
+                stack[end] = b'0' + (int_n as u8);
+            }
+            if neg {
+                end -= 1;
+                stack[end] = b'-';
+            }
+            out.extend_from_slice(&stack[end..]);
+            return;
+        }
+    }
+    num_buf.clear();
+    if let Some(num) = serde_json::Number::from_f64(n) {
+        let _ = write!(num_buf, "{num}");
+        out.extend_from_slice(num_buf.as_bytes());
+    } else {
+        out.extend_from_slice(b"null");
+    }
+}
+
+#[inline]
+fn push_indented_vec(out: &mut Vec<u8>, formatted: &str, prefix: &[u8]) {
+    let bytes = formatted.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            out.extend_from_slice(&bytes[start..=i]);
+            out.extend_from_slice(prefix);
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+}
+
+#[inline]
+fn estimate_grid_json_bytes(
+    grid: &Grid,
+    rows: Option<&[usize]>,
+    key_prefixes: &[Vec<u8>],
+) -> usize {
+    let grid_rows = grid.rows();
+    let row_count = rows.map_or(grid_rows.len(), <[usize]>::len);
+    let sample_n = row_count.min(SAMPLE_ROW_COUNT);
+    if sample_n == 0 {
+        return 16;
+    }
+    let keys_bytes: usize = key_prefixes
+        .iter()
+        .map(|k| k.len().saturating_add(2))
+        .sum();
+    let mut total = 0usize;
+    for i in 0..sample_n {
+        let row = match rows {
+            None => &grid_rows[i],
+            Some(indices) => &grid_rows[indices[i]],
+        };
+        let mut r = keys_bytes.saturating_add(8);
+        for cell in row.cells() {
+            r = r.saturating_add(match cell.value() {
+                refiners_core::CellValue::Null => 4,
+                refiners_core::CellValue::String(s) | refiners_core::CellValue::Date(s) => {
+                    s.len().saturating_add(2)
+                }
+                refiners_core::CellValue::Number(_) => 8,
+                refiners_core::CellValue::Boolean(b) => if *b { 4 } else { 5 },
+                refiners_core::CellValue::Error(s) => s.len().saturating_add(24),
+            });
+        }
+        total = total.saturating_add(r);
+    }
+    let avg = total / sample_n;
+    // Add 12.5% headroom to avoid reallocations.
+    let est = row_count
+        .saturating_mul(avg.saturating_add(avg >> 3))
+        .saturating_add(16);
+    capped_prealloc(est)
+}
+
+fn validate_rows(grid: &Grid, rows: Option<&[usize]>) -> Result<(), ExportError> {
+    if let Some(indices) = rows {
+        for &idx in indices {
+            let _ = grid.row(idx)?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds `grid.json` directly into a pre-sized `Vec<u8>`, producing output
+/// byte-identical to [`crate::json_exporter::export_json_to_writer`] without
+/// per-row copy buffers, `Vec<&Row>` allocations, or per-write cap checks.
+fn build_grid_json_pretty(
+    grid: &Grid,
+    rows: Option<&[usize]>,
+    limit: usize,
+) -> Result<Vec<u8>, ExportError> {
+    validate_rows(grid, rows)?;
+    let grid_rows = grid.rows();
+    let row_count = rows.map_or(grid_rows.len(), <[usize]>::len);
+    if row_count == 0 {
+        let empty = b"[]";
+        if empty.len() > limit {
+            return Err(ExportError::OutputLimit { limit });
+        }
+        return Ok(empty.to_vec());
+    }
+
+    let names = grid.column_model().names();
+    let key_prefixes: Vec<Vec<u8>> = names
+        .iter()
+        .map(|name| {
+            let mut prefix = Vec::with_capacity(name.len() + 8);
+            prefix.extend_from_slice(b"    ");
+            push_json_str(&mut prefix, name);
+            prefix.extend_from_slice(b": ");
+            prefix
+        })
+        .collect();
+
+    let est = estimate_grid_json_bytes(grid, rows, &key_prefixes).min(limit);
+    let mut out = Vec::with_capacity(est);
+    let mut num_buf = String::with_capacity(32);
+
+    out.extend_from_slice(b"[\n");
+    if out.len() > limit {
+        return Err(ExportError::OutputLimit { limit });
+    }
+
+    for i in 0..row_count {
+        if i > 0 {
+            out.extend_from_slice(b",\n");
+        }
+        let row = match rows {
+            None => &grid_rows[i],
+            Some(indices) => &grid_rows[indices[i]],
+        };
+        let has_fields = !names.is_empty() || row.flagged() || row.starred();
+        if !has_fields {
+            out.extend_from_slice(b"  {}");
+            if out.len() > limit {
+                return Err(ExportError::OutputLimit { limit });
+            }
+            continue;
+        }
+        out.extend_from_slice(b"  {\n");
+        let mut field_count = 0usize;
+        for (key_prefix, cell) in key_prefixes.iter().zip(row.cells()) {
+            if field_count > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            out.extend_from_slice(key_prefix);
+            match cell.recon() {
+                None => match cell.value() {
+                    refiners_core::CellValue::Null => out.extend_from_slice(b"null"),
+                    refiners_core::CellValue::String(s) | refiners_core::CellValue::Date(s) => {
+                        if s.len() > limit.saturating_sub(out.len()) {
+                            return Err(ExportError::OutputLimit { limit });
+                        }
+                        push_json_str(&mut out, s);
+                    }
+                    refiners_core::CellValue::Number(n) => {
+                        push_json_f64(&mut out, *n, &mut num_buf);
+                    }
+                    refiners_core::CellValue::Boolean(b) => {
+                        out.extend_from_slice(if *b { b"true" } else { b"false" });
+                    }
+                    refiners_core::CellValue::Error(msg) => {
+                        if msg.len() > limit.saturating_sub(out.len()) {
+                            return Err(ExportError::OutputLimit { limit });
+                        }
+                        out.extend_from_slice(b"{\n      \"error\": ");
+                        push_json_str(&mut out, msg);
+                        out.extend_from_slice(b"\n    }");
+                    }
+                },
+                Some(recon) => {
+                    let mut obj = serde_json::Map::new();
+                    let _ = obj.insert("v".to_string(), value_to_json(cell.value()));
+                    let _ = obj.insert("r".to_string(), recon.to_json());
+                    let formatted = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
+                    if formatted.len() > limit.saturating_sub(out.len()) {
+                        return Err(ExportError::OutputLimit { limit });
+                    }
+                    push_indented_vec(&mut out, &formatted, b"    ");
+                }
+            }
+            field_count += 1;
+        }
+        if row.flagged() {
+            if field_count > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            out.extend_from_slice(b"    \"flagged\": true");
+            field_count += 1;
+        }
+        if row.starred() {
+            if field_count > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            out.extend_from_slice(b"    \"starred\": true");
+        }
+        out.extend_from_slice(b"\n  }");
+        if out.len() > limit {
+            return Err(ExportError::OutputLimit { limit });
+        }
+    }
+    out.extend_from_slice(b"\n]");
+    if out.len() > limit {
+        return Err(ExportError::OutputLimit { limit });
+    }
+    Ok(out)
+}
+
+/// Appends one entry directly to `out`, matching `tar::Builder::append`
+/// output bytes while avoiding `std::io::copy`'s 8 KiB intermediate chunking.
+fn append_entry_direct<W: Write>(out: &mut W, path: &str, data: &[u8]) -> Result<(), ExportError> {
+    const ZERO_BLOCK: [u8; 512] = [0u8; 512];
     let mut header = tar::Header::new_gnu();
     header.set_path(path)?;
     header.set_size(data.len() as u64);
     header.set_mode(0o644);
     header.set_cksum();
-    tar.append(&header, data)?;
+    out.write_all(header.as_bytes())?;
+    out.write_all(data)?;
+    let rem = data.len() & 511;
+    if rem != 0 {
+        out.write_all(&ZERO_BLOCK[..512 - rem])?;
+    }
     Ok(())
+}
+
+/// Checks whether any cell in the validated row selection carries extended data,
+/// avoiding a `Vec<&Row>` allocation when `rows` is `None`.
+fn has_ext_data(grid: &Grid, rows: Option<&[usize]>) -> bool {
+    let grid_rows = grid.rows();
+    match rows {
+        None => grid_rows
+            .iter()
+            .any(|row| row.cells().iter().any(|c| c.ext_data().is_some())),
+        Some(indices) => indices.iter().any(|&idx| {
+            grid_rows[idx]
+                .cells()
+                .iter()
+                .any(|c| c.ext_data().is_some())
+        }),
+    }
+}
+
+/// Builds the `ext_data.json` matrix directly into a pre-sized `Vec<u8>`,
+/// matching `serde_json::to_writer_pretty` formatting and enforcing `limit`.
+fn build_ext_data_json_pretty(
+    grid: &Grid,
+    rows: Option<&[usize]>,
+    limit: usize,
+) -> Result<Vec<u8>, ExportError> {
+    let grid_rows = grid.rows();
+    let row_count = rows.map_or(grid_rows.len(), <[usize]>::len);
+    if row_count == 0 {
+        if 2 > limit {
+            return Err(ExportError::OutputLimit { limit });
+        }
+        return Ok(b"[]".to_vec());
+    }
+    let cols = grid.column_model().len();
+    let est = capped_prealloc(
+        row_count
+            .saturating_mul(cols.saturating_mul(8).saturating_add(4))
+            .saturating_add(16),
+    )
+    .min(limit);
+    let mut out = Vec::with_capacity(est);
+    out.extend_from_slice(b"[\n");
+    for i in 0..row_count {
+        if i > 0 {
+            out.extend_from_slice(b",\n");
+        }
+        let row = match rows {
+            None => &grid_rows[i],
+            Some(indices) => &grid_rows[indices[i]],
+        };
+        let cells = row.cells();
+        if cells.is_empty() {
+            out.extend_from_slice(b"  []");
+            if out.len() > limit {
+                return Err(ExportError::OutputLimit { limit });
+            }
+            continue;
+        }
+        out.extend_from_slice(b"  [\n");
+        for (j, cell) in cells.iter().enumerate() {
+            if j > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            match cell.ext_data() {
+                None => out.extend_from_slice(b"    null"),
+                Some(ext) => {
+                    out.extend_from_slice(b"    ");
+                    let formatted = serde_json::to_string_pretty(&ext.to_json())?;
+                    if formatted.len() > limit.saturating_sub(out.len()) {
+                        return Err(ExportError::OutputLimit { limit });
+                    }
+                    push_indented_vec(&mut out, &formatted, b"    ");
+                }
+            }
+        }
+        out.extend_from_slice(b"\n  ]");
+        if out.len() > limit {
+            return Err(ExportError::OutputLimit { limit });
+        }
+    }
+    out.extend_from_slice(b"\n]");
+    if out.len() > limit {
+        return Err(ExportError::OutputLimit { limit });
+    }
+    Ok(out)
+}
+
+#[inline]
+fn push_usize(out: &mut Vec<u8>, n: usize) {
+    let mut buf = [0u8; 20];
+    let pos = fmt_u64_into(n as u64, &mut buf);
+    out.extend_from_slice(&buf[pos..]);
+}
+
+#[inline]
+fn push_json_cell_value_indented(
+    out: &mut Vec<u8>,
+    value: &refiners_core::CellValue,
+    indent: &[u8],
+    num_buf: &mut String,
+) {
+    match value {
+        refiners_core::CellValue::Null => out.extend_from_slice(b"null"),
+        refiners_core::CellValue::String(s) | refiners_core::CellValue::Date(s) => {
+            push_json_str(out, s);
+        }
+        refiners_core::CellValue::Number(n) => push_json_f64(out, *n, num_buf),
+        refiners_core::CellValue::Boolean(b) => {
+            out.extend_from_slice(if *b { b"true" } else { b"false" });
+        }
+        refiners_core::CellValue::Error(msg) => {
+            out.extend_from_slice(b"{\n");
+            out.extend_from_slice(indent);
+            out.extend_from_slice(b"  \"error\": ");
+            push_json_str(out, msg);
+            out.push(b'\n');
+            out.extend_from_slice(indent);
+            out.push(b'}');
+        }
+    }
+}
+
+fn push_operation_pretty(
+    out: &mut Vec<u8>,
+    op: &Operation,
+    limit: usize,
+    num_buf: &mut String,
+) -> Result<(), ExportError> {
+    match op {
+        Operation::MassEdit { col, changes } => {
+            out.extend_from_slice(b"    {\n      \"op\": \"mass_edit\",\n      \"col\": ");
+            push_usize(out, *col);
+            if changes.is_empty() {
+                out.extend_from_slice(b",\n      \"changes\": []\n    }");
+                return if out.len() > limit {
+                    Err(ExportError::OutputLimit { limit })
+                } else {
+                    Ok(())
+                };
+            }
+            out.extend_from_slice(b",\n      \"changes\": [\n");
+            for (i, c) in changes.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b",\n");
+                }
+                if c.old_recon.is_none() && c.old_ext_data.is_none() {
+                    out.extend_from_slice(b"        {\n          \"row\": ");
+                    push_usize(out, c.row);
+                    out.extend_from_slice(b",\n          \"old\": ");
+                    push_json_cell_value_indented(out, &c.old, b"          ", num_buf);
+                    out.extend_from_slice(b",\n          \"new\": ");
+                    push_json_cell_value_indented(out, &c.new, b"          ", num_buf);
+                    out.extend_from_slice(b"\n        }");
+                } else {
+                    let mut obj = serde_json::json!({
+                        "row": c.row,
+                        "old": value_to_json(&c.old),
+                        "new": value_to_json(&c.new),
+                    });
+                    if let Some(r) = &c.old_recon {
+                        obj["old_recon"] = r.to_json();
+                    }
+                    if let Some(ext) = &c.old_ext_data {
+                        obj["old_ext_data"] = ext.to_json();
+                    }
+                    let formatted = serde_json::to_string_pretty(&obj)?;
+                    out.extend_from_slice(b"        ");
+                    push_indented_vec(out, &formatted, b"        ");
+                }
+                if out.len() > limit {
+                    return Err(ExportError::OutputLimit { limit });
+                }
+            }
+            out.extend_from_slice(b"\n      ]\n    }");
+        }
+        Operation::FlagRows { changes } | Operation::StarRows { changes } => {
+            let op_name = if matches!(op, Operation::FlagRows { .. }) {
+                b"flag_rows"
+            } else {
+                b"star_rows"
+            };
+            out.extend_from_slice(b"    {\n      \"op\": \"");
+            out.extend_from_slice(op_name);
+            if changes.is_empty() {
+                out.extend_from_slice(b"\",\n      \"changes\": []\n    }");
+                return if out.len() > limit {
+                    Err(ExportError::OutputLimit { limit })
+                } else {
+                    Ok(())
+                };
+            }
+            out.extend_from_slice(b"\",\n      \"changes\": [\n");
+            for (i, c) in changes.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b",\n");
+                }
+                out.extend_from_slice(b"        {\n          \"row\": ");
+                push_usize(out, c.row);
+                out.extend_from_slice(b",\n          \"old\": ");
+                out.extend_from_slice(if c.old { b"true" } else { b"false" });
+                out.extend_from_slice(b",\n          \"new\": ");
+                out.extend_from_slice(if c.new { b"true" } else { b"false" });
+                out.extend_from_slice(b"\n        }");
+                if out.len() > limit {
+                    return Err(ExportError::OutputLimit { limit });
+                }
+            }
+            out.extend_from_slice(b"\n      ]\n    }");
+        }
+        Operation::SetCell {
+            row,
+            col,
+            old,
+            new,
+            old_recon: None,
+            old_ext_data: None,
+        } => {
+            out.extend_from_slice(b"    {\n      \"op\": \"set_cell\",\n      \"row\": ");
+            push_usize(out, *row);
+            out.extend_from_slice(b",\n      \"col\": ");
+            push_usize(out, *col);
+            out.extend_from_slice(b",\n      \"old\": ");
+            push_json_cell_value_indented(out, old, b"      ", num_buf);
+            out.extend_from_slice(b",\n      \"new\": ");
+            push_json_cell_value_indented(out, new, b"      ", num_buf);
+            out.extend_from_slice(b"\n    }");
+        }
+        Operation::RenameColumn { index, old, new } => {
+            out.extend_from_slice(b"    {\n      \"op\": \"rename_column\",\n      \"index\": ");
+            push_usize(out, *index);
+            out.extend_from_slice(b",\n      \"old\": ");
+            push_json_str(out, old);
+            out.extend_from_slice(b",\n      \"new\": ");
+            push_json_str(out, new);
+            out.extend_from_slice(b"\n    }");
+        }
+        other => {
+            let formatted = serde_json::to_string_pretty(&operation_to_json(other))?;
+            if formatted.len() > limit.saturating_sub(out.len()) {
+                return Err(ExportError::OutputLimit { limit });
+            }
+            out.extend_from_slice(b"    ");
+            push_indented_vec(out, &formatted, b"    ");
+        }
+    }
+    if out.len() > limit {
+        return Err(ExportError::OutputLimit { limit });
+    }
+    Ok(())
+}
+
+fn estimate_history_bytes(history: &History) -> usize {
+    let mut est = 32usize;
+    for op in history.past().iter().chain(history.future().iter()) {
+        est = est.saturating_add(match op {
+            Operation::MassEdit { changes, .. } => changes.len().saturating_mul(84).saturating_add(64),
+            Operation::FlagRows { changes } | Operation::StarRows { changes } => {
+                changes.len().saturating_mul(64).saturating_add(64)
+            }
+            _ => 128,
+        });
+    }
+    capped_prealloc(est)
+}
+
+/// Builds `history.json` directly into a pre-sized `Vec<u8>`, producing output
+/// byte-identical to `serde_json::to_writer_pretty(&history_to_json(history))`
+/// while avoiding DOM allocations for common `mass_edit` / `flag_rows` /
+/// `star_rows` / `set_cell` / `rename_column` operations.
+fn build_history_json_pretty(history: &History, limit: usize) -> Result<Vec<u8>, ExportError> {
+    let est = estimate_history_bytes(history).min(limit);
+    let mut out = Vec::with_capacity(est);
+    let mut num_buf = String::with_capacity(32);
+
+    out.extend_from_slice(b"{\n  \"past\": ");
+    let past = history.past();
+    if past.is_empty() {
+        out.extend_from_slice(b"[]");
+    } else {
+        out.extend_from_slice(b"[\n");
+        for (i, op) in past.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            push_operation_pretty(&mut out, op, limit, &mut num_buf)?;
+        }
+        out.extend_from_slice(b"\n  ]");
+    }
+    out.extend_from_slice(b",\n  \"future\": ");
+    let future = history.future();
+    if future.is_empty() {
+        out.extend_from_slice(b"[]");
+    } else {
+        out.extend_from_slice(b"[\n");
+        for (i, op) in future.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            push_operation_pretty(&mut out, op, limit, &mut num_buf)?;
+        }
+        out.extend_from_slice(b"\n  ]");
+    }
+    out.extend_from_slice(b"\n}");
+    if out.len() > limit {
+        return Err(ExportError::OutputLimit { limit });
+    }
+    Ok(out)
 }
 
 /// Exports the project as a `.tar.gz` archive (returned as raw bytes)
@@ -414,31 +1122,45 @@ pub fn export_project_archive(
     history: &History,
     rows: Option<&[usize]>,
 ) -> Result<Vec<u8>, ExportError> {
-    let grid_json = crate::capped::collect_capped(|w| {
-        crate::json_exporter::export_json_to_writer(grid, rows, w)
-    })?;
-    let history_json = crate::capped::collect_capped(|w| {
-        serde_json::to_writer_pretty(w, &history_to_json(history))?;
-        Ok(())
-    })?;
-    let ext_data_json = crate::capped::collect_capped_opt(|w| {
-        let Some(v) = ext_data_to_json(grid, rows)? else {
-            return Ok(false);
-        };
-        serde_json::to_writer_pretty(w, &v)?;
-        Ok(true)
-    })?;
+    let limit = crate::MAX_EXPORT_OUTPUT_BYTES;
+    let grid_json = build_grid_json_pretty(grid, rows, limit)?;
 
-    crate::capped::collect_capped(|out| {
-        let encoder = flate2::write::GzEncoder::new(out, flate2::Compression::default());
-        let mut tar = tar::Builder::new(encoder);
-        append_entry(&mut tar, GRID_JSON_PATH, &grid_json)?;
-        append_entry(&mut tar, HISTORY_JSON_PATH, &history_json)?;
-        if let Some(ext_json) = &ext_data_json {
-            append_entry(&mut tar, EXT_DATA_JSON_PATH, ext_json)?;
+    let history_owned = if history.past().is_empty() && history.future().is_empty() {
+        None
+    } else {
+        Some(build_history_json_pretty(history, limit)?)
+    };
+    let history_len = history_owned
+        .as_ref()
+        .map_or(EMPTY_HISTORY_JSON.len(), Vec::len);
+
+    let ext_data_json = if has_ext_data(grid, rows) {
+        Some(build_ext_data_json_pretty(grid, rows, limit)?)
+    } else {
+        None
+    };
+
+    let est_archive = capped_prealloc(
+        grid_json
+            .len()
+            .saturating_add(history_len)
+            .saturating_add(ext_data_json.as_ref().map_or(0, Vec::len))
+            .saturating_div(2)
+            .saturating_add(1024),
+    );
+    collect_capped_with_capacity(est_archive, move |out| {
+        const TAR_EOF: [u8; 1024] = [0u8; 1024];
+        let mut encoder = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+        append_entry_direct(&mut encoder, GRID_JSON_PATH, &grid_json)?;
+        drop(grid_json);
+        let history_json: &[u8] = history_owned.as_deref().unwrap_or(EMPTY_HISTORY_JSON);
+        append_entry_direct(&mut encoder, HISTORY_JSON_PATH, history_json)?;
+        drop(history_owned);
+        if let Some(ext_json) = ext_data_json {
+            append_entry_direct(&mut encoder, EXT_DATA_JSON_PATH, &ext_json)?;
+            drop(ext_json);
         }
-        tar.finish()?;
-        let encoder = tar.into_inner()?;
+        encoder.write_all(&TAR_EOF)?;
         encoder.finish()?;
         Ok(())
     })
@@ -506,8 +1228,9 @@ mod tests {
         history
     }
 
+    // output is a gzip stream with the two json entries
     #[test]
-    fn output_is_a_gzip_stream_with_the_two_json_entries() {
+    fn output_gzip_stream_two_json_entries() {
         let mut g = grid(
             &["name", "age"],
             vec![vec![CellValue::string("Alice"), CellValue::number(30.0)]],
@@ -581,8 +1304,9 @@ mod tests {
         );
     }
 
+    // empty history serializes as empty branches
     #[test]
-    fn empty_history_serializes_as_empty_branches() {
+    fn emp_hist_serializes_as_emp_branches() {
         let g = grid(&["a"], vec![vec![CellValue::string("x")]]);
         let bytes = export_project_archive(&g, &History::new(), None).unwrap();
         let entries = untar_entries(&bytes);
@@ -670,8 +1394,9 @@ mod tests {
         g
     }
 
+    // archive with ext data emits the ext data entry
     #[test]
-    fn archive_with_ext_data_emits_the_ext_data_entry() {
+    fn arch_ext_data_emits_ext_data_entry() {
         let g = ext_data_grid();
         let bytes = export_project_archive(&g, &History::new(), None).unwrap();
         let entries = untar_entries(&bytes);
@@ -704,8 +1429,9 @@ mod tests {
         );
     }
 
+    // ext data free archive has no ext data entry
     #[test]
-    fn ext_data_free_archive_has_no_ext_data_entry() {
+    fn ext_data_free_arch_has_no_ext_data_entry() {
         // Byte-identical to the pre-ext-data format: two entries only.
         let g = grid(&["a"], vec![vec![CellValue::string("x")]]);
         let bytes = export_project_archive(&g, &History::new(), None).unwrap();
@@ -731,8 +1457,9 @@ mod tests {
         assert_eq!(paths, vec![GRID_JSON_PATH, HISTORY_JSON_PATH]);
     }
 
+    // mass edit serializes old ext data per change
     #[test]
-    fn mass_edit_serializes_old_ext_data_per_change() {
+    fn mass_edit_serializes_old_ext_data_per() {
         // Regression test for the mass_edit old_ext_data serialization
         // gap: each change must carry its prior ext data so a
         // re-imported history can revert it (verified end-to-end in
@@ -824,8 +1551,9 @@ mod tests {
         );
     }
 
+    // transpose history round trips byte identically through the core parser
     #[test]
-    fn transpose_history_round_trips_byte_identically_through_the_core_parser() {
+    fn xpose_hist_round_trips_byte_identically() {
         // Ops that capture a full old_grid
         // (transpose/split) must survive export -> parse -> export
         // byte-identically, so a re-imported archive re-exports the
@@ -861,8 +1589,9 @@ mod tests {
         assert_history_round_trip_byte_identical(&g, &history);
     }
 
+    // split history round trips byte identically through the core parser
     #[test]
-    fn split_history_round_trips_byte_identically_through_the_core_parser() {
+    fn split_hist_round_trips_byte_identically() {
         // The multi-valued-cell split op also captures a full old_grid.
         let mut g = grid(
             &["tags"],
@@ -889,8 +1618,9 @@ mod tests {
         assert_history_round_trip_byte_identical(&g, &history);
     }
 
+    // flagged starred rows round trip through the archive grid json
     #[test]
-    fn flagged_starred_rows_round_trip_through_the_archive_grid_json() {
+    fn flagged_starred_rows_rt_through_arch() {
         // Reserve-keys parser + emit-when-true:
         // row flag/star state survives export -> parse end to end.
         let mut g = grid(
@@ -921,8 +1651,9 @@ mod tests {
         assert_eq!(parsed.column_model().len(), 2);
     }
 
+    // flagged grid json round trips byte identically
     #[test]
-    fn flagged_grid_json_round_trips_byte_identically() {
+    fn flagged_grid_json_round_trips_byte() {
         // Export -> parse -> re-export is byte-identical for flagged
         // grids (the reserved keys re-emit in the same positions).
         let mut g = grid(
@@ -945,8 +1676,9 @@ mod tests {
         assert_eq!(reexported, grid_json);
     }
 
+    // reserved row keys reject non boolean values
     #[test]
-    fn reserved_row_keys_reject_non_boolean_values() {
+    fn reserved_row_keys_rej_non_boolean_vals() {
         // A column literally named "flagged" collides with the reserved
         // metadata key: the parser rejects it loudly (ruling: reserve
         // on parse; rename such columns).
@@ -961,5 +1693,90 @@ mod tests {
         assert_eq!(parsed.column_model().len(), 1);
         assert!(parsed.row(0).unwrap().flagged());
         assert!(!parsed.row(0).unwrap().starred());
+    }
+
+    // fast json f64 matches serde_json Display across edge values
+    #[test]
+    fn arch_fast_f64_matches_serde() {
+        let mut num_buf = String::new();
+        let vals = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            42.0,
+            42.5,
+            42.57,
+            -0.01,
+            -0.5,
+            99.99,
+            123456.78,
+            1234567890.12,
+            1e14,
+            -1e14,
+            1e15,
+            1e16,
+            1e20,
+            1.005,
+            1.2300000000000002,
+            0.0001,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for v in vals {
+            let mut out = Vec::new();
+            push_json_f64(&mut out, v, &mut num_buf);
+            let expected = serde_json::Number::from_f64(v)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "val={v:?}");
+        }
+    }
+
+    // swar json scanner and fast grid.json match export_json byte-for-byte
+    #[test]
+    fn arch_grid_json_match_expt_json() {
+        let samples = [
+            "",
+            "1234567",
+            "12345678",
+            "1234567\"x",
+            "01234567\\y",
+            "01234567\x08z",
+            "01234567\x1f!",
+            "plain ascii and café naïve text",
+        ];
+        for s in samples {
+            let b = s.as_bytes();
+            let naive = b.iter().position(|&c| c < 0x20 || c == b'"' || c == b'\\');
+            assert_eq!(first_json_special(b), naive, "s={s:?}");
+        }
+        let mut g = grid(
+            &["s", "n", "b", "d", "e", "z"],
+            vec![
+                vec![
+                    CellValue::string("hi \"q\" \\\n\t\x01\x08\x0c café"),
+                    CellValue::number(42.57),
+                    CellValue::boolean(true),
+                    CellValue::date("2026-12-20T15:48:18Z").unwrap(),
+                    CellValue::error("boom \"x\""),
+                    CellValue::Null,
+                ],
+                vec![
+                    CellValue::string("plain"),
+                    CellValue::number(f64::NAN),
+                    CellValue::boolean(false),
+                    CellValue::date("2020-01-01T00:00:00Z").unwrap(),
+                    CellValue::string("ok"),
+                    CellValue::number(7.0),
+                ],
+            ],
+        );
+        g.row_mut(0).unwrap().set_flagged(true);
+        g.row_mut(1).unwrap().set_starred(true);
+        let fast = String::from_utf8(build_grid_json_pretty(&g, None, crate::MAX_EXPORT_OUTPUT_BYTES).unwrap()).unwrap();
+        let ref_out = export_json(&g, None).unwrap();
+        assert_eq!(fast, ref_out);
     }
 }

@@ -8,7 +8,7 @@
 //! - `value.trim().toLowercase()` — chained string functions with
 //!   null-propagation on blank cells;
 //! - `if(isBlank(value), "x", value)` — the `if` control (rewritten by
-//!   `rewrite_controls`) plus `isBlank`;
+//!   `rw_ctrl`) plus `isBlank`;
 //! - `cells["city"]` — cross-column access through the `cells` scope
 //!   variable.
 //!

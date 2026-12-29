@@ -1,0 +1,12 @@
+<http://example.org/place/GS-001> <http://www.w3.org/2000/01/rdf-schema#label> "Cedar Ridge"@en .
+<http://example.org/place/GS-001> <http://www.w3.org/2003/01/geo/wgs84_pos#lat> "45.5152" .
+<http://example.org/place/GS-001> <http://www.w3.org/2003/01/geo/wgs84_pos#long> "-122.6784" .
+<http://example.org/place/GS-002> <http://www.w3.org/2000/01/rdf-schema#label> "Marsh Point"@en .
+<http://example.org/place/GS-002> <http://www.w3.org/2003/01/geo/wgs84_pos#lat> "42.3314" .
+<http://example.org/place/GS-002> <http://www.w3.org/2003/01/geo/wgs84_pos#long> "-83.0458" .
+<http://example.org/place/GS-003> <http://www.w3.org/2000/01/rdf-schema#label> "Red Mesa Station"@en .
+<http://example.org/place/GS-003> <http://www.w3.org/2003/01/geo/wgs84_pos#lat> "35.0844" .
+<http://example.org/place/GS-003> <http://www.w3.org/2003/01/geo/wgs84_pos#long> "-106.6504" .
+<http://example.org/place/GS-004> <http://www.w3.org/2000/01/rdf-schema#label> "Salt Flats North"@en .
+<http://example.org/place/GS-004> <http://www.w3.org/2003/01/geo/wgs84_pos#lat> "40.7608" .
+<http://example.org/place/GS-004> <http://www.w3.org/2003/01/geo/wgs84_pos#long> "-111.8910" .

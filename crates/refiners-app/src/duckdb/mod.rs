@@ -282,6 +282,7 @@
 
 #[cfg(target_arch = "wasm32")]
 mod bindings;
+mod cache;
 mod compare;
 mod csv_export;
 mod csv_import;
@@ -300,23 +301,27 @@ mod search;
 mod vfs;
 mod writeback;
 
+pub use cache::{
+    cached_column_index, ensure_grid_loaded, get_table_meta, invalidate_all_tables,
+    invalidate_table, is_table_fresh, mark_table_loaded, LoadedTableMeta,
+};
 pub use compare::{
     compare_numeric_facet, compare_text_facet, prove_numeric_facet,
     prove_numeric_facet_buckets_sweep, prove_text_facet, FacetMismatch, PushdownError,
     FLOAT_TOLERANCE,
 };
 pub use csv_export::{
-    csv_download_file_name, csv_export_download, csv_export_json, csv_export_sql, csv_mime_type,
-    CsvCompression, CsvDelimiter, CsvDownload, CsvExportError, ExportCompression, ExportDownload,
-    ExportError,
+    csv_download_file_name, csv_export_download, csv_export_download_cached, csv_export_json,
+    csv_export_sql, csv_mime_type, CsvCompression, CsvDelimiter, CsvDownload, CsvExportError,
+    ExportCompression, ExportDownload, ExportError,
 };
 pub use csv_import::{
     csv_import, csv_import_mapped, csv_import_mapped_sql, csv_import_sql, CsvHeader,
     CsvImportError, CsvReadOptions,
 };
 pub use json_export::{
-    json_download_file_name, json_export_download, json_export_json, json_export_sql,
-    json_mime_type, JsonLayout,
+    json_download_file_name, json_export_download, json_export_download_cached, json_export_json,
+    json_export_sql, json_export_sql_ordered, json_mime_type, JsonLayout,
 };
 pub use json_import::{
     json_import, json_import_mapped, json_import_mapped_sql, json_import_sql, JsonImportError,
@@ -378,9 +383,9 @@ pub use sample::{
     SampleSize, SampleSource,
 };
 pub use search::{
-    cross_column_search_json, cross_column_search_sql, escape_like_pattern,
-    numeric_range_search_json, numeric_range_search_sql, parse_search_results, SearchError,
-    SearchHit, MAX_SEARCH_HITS,
+    cross_column_search_cached_json, cross_column_search_json, cross_column_search_sql,
+    escape_like_pattern, numeric_range_search_cached_json, numeric_range_search_json,
+    numeric_range_search_sql, parse_search_results, SearchError, SearchHit, MAX_SEARCH_HITS,
 };
 pub use vfs::{
     drop_vfs_file, register_opfs_file, validate_opfs_path, validate_vfs_path, VfsError,
@@ -426,6 +431,15 @@ impl fmt::Display for DuckDbError {
 }
 
 impl std::error::Error for DuckDbError {}
+
+impl From<compare::PushdownError> for DuckDbError {
+    fn from(err: compare::PushdownError) -> Self {
+        match err {
+            compare::PushdownError::DuckDb(inner) => inner,
+            other => DuckDbError::Failed(other.to_string()),
+        }
+    }
+}
 
 /// Why [`validate_query`] rejected a SQL string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,6 +511,22 @@ pub const MAX_QUERY_LEN: usize = 64 * 1024;
 /// a single row whose tuple alone exceeds this is still emitted as its
 /// own statement (correctness over the cap — see pack_statements).
 pub const MAX_LOAD_STATEMENT_LEN: usize = 1024 * 1024;
+
+/// Maximum number of grid rows packed into a single `INSERT ... VALUES`
+/// statement. Keeps DuckDB's SQL parser stack and AST memory bounded for
+/// narrow tables while still packing up to thousands of rows per
+/// statement (and many statements per Worker round-trip via
+/// [`MAX_BATCH_BYTES`]).
+pub const MAX_LOAD_ROWS_PER_STATEMENT: usize = 4_000;
+
+/// Converts a [`PushdownError`] back into a [`DuckDbError`] for wrappers
+/// whose public signature returns `Result<_, DuckDbError>`.
+pub(crate) fn pushdown_to_duckdb_err(err: PushdownError) -> DuckDbError {
+    match err {
+        PushdownError::DuckDb(db_err) => db_err,
+        other => DuckDbError::Failed(other.to_string()),
+    }
+}
 
 /// Default table name for [`plan_grid_load`] / [`load_grid`].
 pub const DEFAULT_TABLE: &str = "refine_grid";
@@ -579,6 +609,32 @@ fn has_stacked_statements(sql: &str) -> bool {
     false
 }
 
+/// Appends `value` with single quotes doubled directly into `out`,
+/// without allocating a temporary `String`.
+///
+/// Fast path: values without `'` are copied in a single `push_str`.
+pub(crate) fn write_escaped_literal_body(out: &mut String, value: &str) {
+    if !value.contains('\'') {
+        out.push_str(value);
+        return;
+    }
+    let mut rest = value;
+    while let Some(pos) = rest.find('\'') {
+        out.push_str(&rest[..pos]);
+        out.push_str("''");
+        rest = &rest[pos + 1..];
+    }
+    out.push_str(rest);
+}
+
+/// Appends a single-quoted, DuckDB standard-conforming SQL string
+/// literal directly into `out`.
+pub(crate) fn write_escaped_literal(out: &mut String, value: &str) {
+    out.push('\'');
+    write_escaped_literal_body(out, value);
+    out.push('\'');
+}
+
 /// Escapes a string for embedding as a single-quoted SQL literal.
 ///
 /// DuckDB string literals are standard-conforming: a single quote is
@@ -590,7 +646,9 @@ fn has_stacked_statements(sql: &str) -> bool {
 /// queries where the API allows them; this helper exists for the paths
 /// that must build SQL text directly (grid-load INSERTs).
 pub fn escape_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    let mut out = String::with_capacity(value.len() + 2);
+    write_escaped_literal(&mut out, value);
+    out
 }
 
 /// The DuckDB column holding a grid column's rendered text.
@@ -608,6 +666,35 @@ fn meta_table_name(table: &str) -> String {
     format!("{table}__columns")
 }
 
+/// Appends `"<text>", <num>` for one cell directly into `out` with zero
+/// heap allocations. Matches [`cell_literals`] byte-for-byte.
+fn write_cell_literals(out: &mut String, value: &CellValue) {
+    use fmt::Write;
+    match value {
+        CellValue::Null => out.push_str("NULL"),
+        CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => {
+            write_escaped_literal(out, s);
+        }
+        CellValue::Number(n) => {
+            out.push('\'');
+            // Rust's Display for f64 never emits single quotes and
+            // matches refiners-core's text_facet rendering exactly.
+            let _ = write!(out, "{n}");
+            out.push('\'');
+        }
+        CellValue::Boolean(b) => {
+            out.push_str(if *b { "'true'" } else { "'false'" });
+        }
+    }
+    out.push_str(", ");
+    match value {
+        CellValue::Number(n) if n.is_finite() => {
+            let _ = write!(out, "{n:?}");
+        }
+        _ => out.push_str("NULL"),
+    }
+}
+
 /// Renders one cell as the (text literal, number literal) pair used by
 /// the load INSERTs: the rendered text (`CellValue`'s `Display`, what
 /// `text_facet` counts) or `NULL` for null cells, and the finite-number
@@ -615,68 +702,23 @@ fn meta_table_name(table: &str) -> String {
 /// always round-trips exactly and always parses as a DuckDB DOUBLE
 /// (`95000.0`, `3.5`, `-0.0`, `1e300`, `5e-324` — all verified against
 /// the bundled engine).
+#[cfg(test)]
 fn cell_literals(value: &CellValue) -> (String, String) {
-    let text = match value {
-        CellValue::Null => "NULL".to_string(),
-        _ => escape_literal(&value.to_string()),
-    };
-    let number = match value {
-        CellValue::Number(n) if n.is_finite() => format!("{n:?}"),
-        _ => "NULL".to_string(),
-    };
-    (text, number)
+    let mut combined = String::with_capacity(24);
+    write_cell_literals(&mut combined, value);
+    // Split on the final ", " separating text literal from number literal
+    // (the number literal never contains ", ").
+    let split = combined
+        .rfind(", ")
+        .expect("write_cell_literals always writes a ', ' separator");
+    let number = combined.split_off(split + 2);
+    combined.truncate(split);
+    (combined, number)
 }
 
-/// Packs value tuples into batched `INSERT` statements under
-/// [`MAX_LOAD_STATEMENT_LEN`]. `prefix` is everything up to and
-/// including `VALUES ` (e.g. `INSERT INTO "t" ("a", "b") VALUES `).
-/// A single tuple larger than the cap is emitted as its own statement
-/// (the cap bounds batching, not correctness).
-fn pack_statements(prefix: &str, tuples: &[String]) -> Vec<String> {
-    let mut statements = Vec::new();
-    let mut current = String::from(prefix);
-    let mut in_statement = 0usize;
-    for tuple in tuples {
-        let added = tuple.len() + usize::from(in_statement > 0);
-        // +1 accounts for the terminating ';'.
-        if in_statement > 0 && current.len() + added + 1 > MAX_LOAD_STATEMENT_LEN {
-            current.push(';');
-            statements.push(std::mem::replace(&mut current, String::from(prefix)));
-            in_statement = 0;
-        }
-        if in_statement > 0 {
-            current.push(',');
-        }
-        current.push_str(tuple);
-        in_statement += 1;
-    }
-    if in_statement > 0 {
-        current.push(';');
-        statements.push(current);
-    }
-    statements
-}
-
-/// A planned grid load: the statements to execute in order, plus the
-/// shape of the loaded data.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GridLoadPlan {
-    /// DDL first (grid table, then the `{table}__columns` metadata
-    /// table), then metadata INSERTs, then batched grid-row INSERTs.
-    pub statements: Vec<String>,
-    /// Number of grid rows loaded.
-    pub row_count: usize,
-    /// Number of grid columns loaded.
-    pub column_count: usize,
-}
-
-/// Plans loading a `refiners-core` [`Grid`] into a DuckDB table (see the
-/// module docs for the schema and the loading-path decision).
-///
-/// Pure and host-tested: no DuckDB involved. Fails fast on inputs
-/// DuckDB cannot represent (NUL bytes) so a load never fails mid-way.
-/// Re-loading the same table name replaces it (`CREATE OR REPLACE`).
-pub fn plan_grid_load(grid: &Grid, table: &str) -> Result<GridLoadPlan, LoadError> {
+/// Validates a grid and table name before any DDL/INSERT is built or
+/// sent, so a load never fails mid-way on NUL bytes or empty names.
+fn validate_grid_for_load(grid: &Grid, table: &str) -> Result<(), LoadError> {
     if table.is_empty() {
         return Err(LoadError::EmptyTableName);
     }
@@ -698,52 +740,174 @@ pub fn plan_grid_load(grid: &Grid, table: &str) -> Result<GridLoadPlan, LoadErro
             }
         }
     }
+    Ok(())
+}
 
+/// Appends one row's `(text, num, ...)` VALUES tuple directly into `out`.
+fn write_row_tuple(out: &mut String, row: &refiners_core::Row) {
+    out.push('(');
+    for (col_idx, cell) in row.cells().iter().enumerate() {
+        if col_idx > 0 {
+            out.push_str(", ");
+        }
+        write_cell_literals(out, cell.value());
+    }
+    out.push(')');
+}
+
+/// Builds the DDL statements, metadata INSERT statements, and the
+/// `INSERT INTO "<table>" ("c0", "c0__num", ...) VALUES ` prefix using
+/// pre-sized buffers.
+fn build_load_ddl_and_meta(grid: &Grid, table: &str) -> (String, Vec<String>) {
+    use fmt::Write;
+    let names = grid.column_model().names();
     let table_sql = escape_identifier(table);
     let meta_sql = escape_identifier(&meta_table_name(table));
 
-    let mut column_defs = Vec::with_capacity(names.len() * 2);
-    let mut column_list = Vec::with_capacity(names.len() * 2);
+    let mut create_table = String::with_capacity(table_sql.len() + 32 + names.len() * 34);
+    create_table.push_str("CREATE OR REPLACE TABLE ");
+    create_table.push_str(&table_sql);
+    create_table.push_str(" (");
+
+    let mut grid_prefix = String::with_capacity(table_sql.len() + 24 + names.len() * 20);
+    grid_prefix.push_str("INSERT INTO ");
+    grid_prefix.push_str(&table_sql);
+    grid_prefix.push_str(" (");
+
     for i in 0..names.len() {
-        column_defs.push(format!("{} VARCHAR", text_column(i)));
-        column_defs.push(format!("{} DOUBLE", number_column(i)));
-        column_list.push(text_column(i));
-        column_list.push(number_column(i));
+        if i > 0 {
+            create_table.push_str(", ");
+            grid_prefix.push_str(", ");
+        }
+        let _ = write!(create_table, "\"c{i}\" VARCHAR, \"c{i}__num\" DOUBLE");
+        let _ = write!(grid_prefix, "\"c{i}\", \"c{i}__num\"");
     }
+    create_table.push_str(");");
+    grid_prefix.push_str(") VALUES ");
 
     let mut statements = vec![
-        format!(
-            "CREATE OR REPLACE TABLE {table_sql} ({});",
-            column_defs.join(", ")
-        ),
+        create_table,
         format!("CREATE OR REPLACE TABLE {meta_sql} (\"idx\" INTEGER, \"name\" VARCHAR);"),
     ];
 
-    let meta_prefix = format!("INSERT INTO {meta_sql} (\"idx\", \"name\") VALUES ");
-    let meta_tuples: Vec<String> = names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| format!("({i}, {})", escape_literal(name)))
-        .collect();
-    statements.extend(pack_statements(&meta_prefix, &meta_tuples));
+    if !names.is_empty() {
+        let meta_prefix = format!("INSERT INTO {meta_sql} (\"idx\", \"name\") VALUES ");
+        let est_meta = meta_prefix.len() + names.iter().map(|n| n.len() + 10).sum::<usize>() + 2;
+        let mut current = String::with_capacity(est_meta.min(MAX_LOAD_STATEMENT_LEN));
+        current.push_str(&meta_prefix);
+        let mut row_buf = String::with_capacity(64);
+        let mut in_statement = 0usize;
 
-    let grid_prefix = format!("INSERT INTO {table_sql} ({}) VALUES ", column_list.join(", "));
-    let mut tuples = Vec::with_capacity(grid.len());
-    for row in grid.rows() {
-        let mut fields = Vec::with_capacity(names.len() * 2);
-        for cell in row.cells() {
-            let (text, number) = cell_literals(cell.value());
-            fields.push(text);
-            fields.push(number);
+        for (i, name) in names.iter().enumerate() {
+            row_buf.clear();
+            let _ = write!(row_buf, "({i}, ");
+            write_escaped_literal(&mut row_buf, name);
+            row_buf.push(')');
+
+            let added = row_buf.len() + usize::from(in_statement > 0);
+            if in_statement > 0 && current.len() + added + 1 > MAX_LOAD_STATEMENT_LEN {
+                current.push(';');
+                statements.push(std::mem::replace(
+                    &mut current,
+                    String::with_capacity(meta_prefix.len() + 1024),
+                ));
+                current.push_str(&meta_prefix);
+                in_statement = 0;
+            }
+            if in_statement > 0 {
+                current.push(',');
+            }
+            current.push_str(&row_buf);
+            in_statement += 1;
         }
-        tuples.push(format!("({})", fields.join(", ")));
+        if in_statement > 0 {
+            current.push(';');
+            statements.push(current);
+        }
     }
-    statements.extend(pack_statements(&grid_prefix, &tuples));
+
+    (grid_prefix, statements)
+}
+
+/// Estimates an initial buffer capacity for one grid INSERT statement.
+fn estimate_row_stmt_capacity(prefix_len: usize, row_count: usize, col_count: usize) -> usize {
+    let est_rows = row_count.min(MAX_LOAD_ROWS_PER_STATEMENT);
+    let est_row_bytes = col_count.saturating_mul(16).saturating_add(4);
+    prefix_len
+        .saturating_add(est_rows.saturating_mul(est_row_bytes))
+        .saturating_add(16)
+        .min(MAX_LOAD_STATEMENT_LEN)
+}
+
+/// A planned grid load: the statements to execute in order, plus the
+/// shape of the loaded data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridLoadPlan {
+    /// DDL first (grid table, then the `{table}__columns` metadata
+    /// table), then metadata INSERTs, then batched grid-row INSERTs.
+    pub statements: Vec<String>,
+    /// Number of grid rows loaded.
+    pub row_count: usize,
+    /// Number of grid columns loaded.
+    pub column_count: usize,
+}
+
+/// Plans loading a `refiners-core` [`Grid`] into a DuckDB table (see the
+/// module docs for the schema and the loading-path decision).
+///
+/// Pure and host-tested: no DuckDB involved. Fails fast on inputs
+/// DuckDB cannot represent (NUL bytes) so a load never fails mid-way.
+/// Re-loading the same table name replaces it (`CREATE OR REPLACE`).
+///
+/// Writes escaped SQL literals directly into pre-sized reusable
+/// buffers (zero per-cell `String` allocations), splitting INSERT
+/// statements at [`MAX_LOAD_STATEMENT_LEN`] bytes or
+/// [`MAX_LOAD_ROWS_PER_STATEMENT`] rows.
+pub fn plan_grid_load(grid: &Grid, table: &str) -> Result<GridLoadPlan, LoadError> {
+    validate_grid_for_load(grid, table)?;
+    let col_count = grid.column_model().names().len();
+    let (grid_prefix, mut statements) = build_load_ddl_and_meta(grid, table);
+
+    if !grid.is_empty() {
+        let est_cap = estimate_row_stmt_capacity(grid_prefix.len(), grid.len(), col_count);
+        let mut current = String::with_capacity(est_cap);
+        current.push_str(&grid_prefix);
+        let mut row_buf = String::with_capacity(col_count.saturating_mul(16).saturating_add(4));
+        let mut in_statement = 0usize;
+
+        for row in grid.rows() {
+            row_buf.clear();
+            write_row_tuple(&mut row_buf, row);
+
+            let added = row_buf.len() + usize::from(in_statement > 0);
+            if in_statement > 0
+                && (in_statement >= MAX_LOAD_ROWS_PER_STATEMENT
+                    || current.len() + added + 1 > MAX_LOAD_STATEMENT_LEN)
+            {
+                current.push(';');
+                statements.push(std::mem::replace(
+                    &mut current,
+                    String::with_capacity(est_cap),
+                ));
+                current.push_str(&grid_prefix);
+                in_statement = 0;
+            }
+            if in_statement > 0 {
+                current.push(',');
+            }
+            current.push_str(&row_buf);
+            in_statement += 1;
+        }
+        if in_statement > 0 {
+            current.push(';');
+            statements.push(current);
+        }
+    }
 
     Ok(GridLoadPlan {
         statements,
         row_count: grid.len(),
-        column_count: names.len(),
+        column_count: col_count,
     })
 }
 
@@ -826,6 +990,216 @@ pub fn numeric_facet_buckets_params_json(bucket_count: usize) -> String {
     format!("[{n}, {n}]")
 }
 
+/// Validates and quotes a SQL identifier (table or column name) using
+/// [`escape_identifier`], rejecting empty names and NUL bytes fail-fast.
+fn validate_identifier(name: &str, what: &'static str) -> Result<String, PushdownError> {
+    if name.is_empty() {
+        return Err(PushdownError::DuckDb(DuckDbError::Failed(format!(
+            "{what} must not be empty"
+        ))));
+    }
+    if name.contains('\0') {
+        return Err(PushdownError::DuckDb(DuckDbError::Failed(format!(
+            "{what} contains a NUL byte"
+        ))));
+    }
+    Ok(escape_identifier(name))
+}
+
+fn text_facet_pair_sql(table_sql: &str, col_expr: &str, limit: usize) -> String {
+    format!(
+        "SELECT {col_expr} AS \"val\", COUNT(*) AS \"cnt\" FROM {table_sql} WHERE {col_expr} IS NOT NULL GROUP BY {col_expr} ORDER BY \"cnt\" DESC, \"val\" ASC LIMIT {limit}"
+    )
+}
+
+/// Builds a bounded text-facet aggregation query over a named column:
+/// `GROUP BY ... ORDER BY "cnt" DESC, "val" ASC LIMIT {limit}`.
+///
+/// Table and column names are validated (non-empty, no NUL bytes) and
+/// quoted via [`escape_identifier`]. Kept distinct from the existing
+/// positional [`text_facet_sql`]`(table, col_index)` so callers in
+/// `extended.rs` and `compare.rs` remain unchanged.
+pub fn text_facet_column_sql(
+    table: &str,
+    col_name: &str,
+    limit: usize,
+) -> Result<String, PushdownError> {
+    let table_sql = validate_identifier(table, "table name")?;
+    let col_sql = validate_identifier(col_name, "column name")?;
+    Ok(text_facet_pair_sql(&table_sql, &col_sql, limit))
+}
+
+/// Builds a bounded text-facet aggregation query over a positional
+/// `plan_grid_load` column (`"c{col_index}"`).
+pub fn text_facet_limited_sql(
+    table: &str,
+    col_index: usize,
+    limit: usize,
+) -> Result<String, PushdownError> {
+    let table_sql = validate_identifier(table, "table name")?;
+    let col_sql = text_column(col_index);
+    Ok(text_facet_pair_sql(&table_sql, &col_sql, limit))
+}
+
+/// Builds a single-row numeric-facet summary query (`count`,
+/// `null_count`, `non_numeric_count`, `min`, `max`, `avg`) over a named
+/// column using `TRY_CAST(... AS DOUBLE)` guarded by `isfinite(...)`.
+pub fn numeric_facet_stats_column_sql(
+    table: &str,
+    col_name: &str,
+) -> Result<String, PushdownError> {
+    let table_sql = validate_identifier(table, "table name")?;
+    let col_sql = validate_identifier(col_name, "column name")?;
+    Ok(format!(
+        "WITH \"typed\" AS (SELECT {col_sql} AS \"raw\", CASE WHEN isfinite(TRY_CAST({col_sql} AS DOUBLE)) THEN TRY_CAST({col_sql} AS DOUBLE) ELSE NULL END AS \"v\" FROM {table_sql}) \
+         SELECT COUNT(\"v\") AS \"count\", COUNT(*) - COUNT(\"raw\") AS \"null_count\", COUNT(\"raw\") - COUNT(\"v\") AS \"non_numeric_count\", MIN(\"v\") AS \"min\", MAX(\"v\") AS \"max\", AVG(\"v\") AS \"avg\" FROM \"typed\""
+    ))
+}
+
+fn numeric_facet_pair_sql(
+    table_sql: &str,
+    raw_col: &str,
+    num_expr: &str,
+    buckets: usize,
+) -> String {
+    let n = buckets.max(1);
+    format!(
+        "WITH \"typed\" AS (SELECT {raw_col} AS \"raw\", {num_expr} AS \"v\" FROM {table_sql}), \
+         \"stats\" AS (SELECT COUNT(\"v\") AS \"count\", COUNT(*) - COUNT(\"raw\") AS \"null_count\", COUNT(\"raw\") - COUNT(\"v\") AS \"non_numeric_count\", MIN(\"v\") AS \"min\", MAX(\"v\") AS \"max\", AVG(\"v\") AS \"avg\" FROM \"typed\"), \
+         \"params\" AS (SELECT \"min\" AS mn, \"max\" AS mx, CASE WHEN \"min\" IS NULL THEN 0 WHEN \"max\" = \"min\" THEN 1 ELSE {n} END AS n_eff, CASE WHEN \"min\" IS NULL OR \"max\" = \"min\" THEN 0.0 ELSE (\"max\" - \"min\") / {n} END AS width FROM \"stats\"), \
+         \"marked\" AS (SELECT CASE WHEN mx = mn THEN 0 ELSE LEAST(GREATEST(CAST(FLOOR((\"v\" - mn) / width) AS BIGINT), 0), n_eff - 1) END AS idx FROM \"typed\", \"params\" WHERE \"v\" IS NOT NULL), \
+         \"counts\" AS (SELECT idx, COUNT(*) AS c FROM \"marked\" GROUP BY idx), \
+         \"buckets\" AS (SELECT r.\"range\" AS \"bucket_idx\", mn + r.\"range\" * width AS \"lo\", CASE WHEN r.\"range\" = n_eff - 1 THEN mx ELSE mn + (r.\"range\" + 1) * width END AS \"hi\", COALESCE(\"counts\".c, 0) AS \"bucket_count\" FROM \"params\" CROSS JOIN range(0, (SELECT n_eff FROM \"params\")) AS r LEFT JOIN \"counts\" ON \"counts\".idx = r.\"range\") \
+         SELECT s.\"count\", s.\"null_count\", s.\"non_numeric_count\", s.\"min\", s.\"max\", s.\"avg\", b.\"bucket_idx\", b.\"lo\", b.\"hi\", COALESCE(b.\"bucket_count\", 0) AS \"bucket_count\" FROM \"stats\" AS s LEFT JOIN \"buckets\" AS b ON TRUE ORDER BY b.\"bucket_idx\""
+    )
+}
+
+/// Builds a single-statement DuckDB SQL query returning numeric summary
+/// statistics (`count`, `null_count`, `non_numeric_count`, `min`, `max`,
+/// `avg`) together with a linear histogram (`bucket_idx`, `lo`, `hi`,
+/// `bucket_count`) for a named column.
+///
+/// Uses `TRY_CAST(... AS DOUBLE)` guarded by `isfinite(...)` so both
+/// typed numeric columns and VARCHAR columns work safely. When there
+/// are no finite numbers, one row is still emitted carrying the counts
+/// and `NULL` bucket bounds. `buckets` is clamped to at least 1.
+pub fn numeric_facet_sql(
+    table: &str,
+    col_name: &str,
+    buckets: usize,
+) -> Result<String, PushdownError> {
+    let table_sql = validate_identifier(table, "table name")?;
+    let col_sql = validate_identifier(col_name, "column name")?;
+    let num_expr = format!(
+        "CASE WHEN isfinite(TRY_CAST({col_sql} AS DOUBLE)) THEN TRY_CAST({col_sql} AS DOUBLE) ELSE NULL END"
+    );
+    Ok(numeric_facet_pair_sql(&table_sql, &col_sql, &num_expr, buckets))
+}
+
+/// Builds a single-statement numeric facet + histogram query over a
+/// positional `plan_grid_load` column pair (`"c{col_index}"` /
+/// `"c{col_index}__num"`), preserving exact non-numeric string
+/// classification.
+pub fn numeric_facet_by_index_sql(
+    table: &str,
+    col_index: usize,
+    buckets: usize,
+) -> Result<String, PushdownError> {
+    let table_sql = validate_identifier(table, "table name")?;
+    let raw_col = text_column(col_index);
+    let num_col = number_column(col_index);
+    Ok(numeric_facet_pair_sql(&table_sql, &raw_col, &num_col, buckets))
+}
+
+/// Builds a stable, paged sort query over a named column:
+/// `SELECT rowid AS "__row", * FROM "<table>" ORDER BY "<col>" ASC|DESC NULLS LAST, rowid ASC LIMIT {limit} OFFSET {offset}`.
+pub fn sort_page_sql(
+    table: &str,
+    col_name: &str,
+    desc: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<String, PushdownError> {
+    let table_sql = validate_identifier(table, "table name")?;
+    let col_sql = validate_identifier(col_name, "column name")?;
+    let dir = if desc { "DESC" } else { "ASC" };
+    Ok(format!(
+        "SELECT rowid AS \"__row\", * FROM {table_sql} ORDER BY {col_sql} {dir} NULLS LAST, rowid ASC LIMIT {limit} OFFSET {offset}"
+    ))
+}
+
+/// Builds a stable, paged sort query over a positional `plan_grid_load`
+/// column (`"c{col_index}"`).
+pub fn sort_page_by_index_sql(
+    table: &str,
+    col_index: usize,
+    desc: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<String, PushdownError> {
+    let table_sql = validate_identifier(table, "table name")?;
+    let col_sql = text_column(col_index);
+    let dir = if desc { "DESC" } else { "ASC" };
+    Ok(format!(
+        "SELECT rowid AS \"__row\", * FROM {table_sql} ORDER BY {col_sql} {dir} NULLS LAST, rowid ASC LIMIT {limit} OFFSET {offset}"
+    ))
+}
+
+/// Runs a bounded text-facet pushdown query by column name.
+///
+/// If `table` is tracked by the revision cache (loaded via
+/// [`ensure_grid_loaded`] with positional `"c{i}"` columns), `col_name`
+/// is resolved to its positional index automatically; otherwise it is
+/// queried directly as a quoted identifier.
+pub async fn text_facet_column_json(
+    table: &str,
+    col_name: &str,
+    limit: usize,
+) -> Result<String, PushdownError> {
+    let sql = match cache::cached_column_index(table, col_name) {
+        Some(idx) => text_facet_limited_sql(table, idx, limit)?,
+        None => text_facet_column_sql(table, col_name, limit)?,
+    };
+    query(&sql).await.map_err(PushdownError::from)
+}
+
+/// Runs a single-statement numeric facet + histogram pushdown query by
+/// column name.
+///
+/// If `table` is tracked by the revision cache, `col_name` resolves to
+/// its `"c{i}"` / `"c{i}__num"` pair so string cells that look numeric
+/// remain classified as non-numeric.
+pub async fn numeric_facet_column_json(
+    table: &str,
+    col_name: &str,
+    buckets: usize,
+) -> Result<String, PushdownError> {
+    let sql = match cache::cached_column_index(table, col_name) {
+        Some(idx) => numeric_facet_by_index_sql(table, idx, buckets)?,
+        None => numeric_facet_sql(table, col_name, buckets)?,
+    };
+    query(&sql).await.map_err(PushdownError::from)
+}
+
+/// Runs a stable paged sort pushdown query by column name.
+///
+/// If `table` is tracked by the revision cache, `col_name` resolves to
+/// its positional `"c{i}"` column automatically; otherwise it is
+/// queried directly as a quoted identifier.
+pub async fn sort_page_json(
+    table: &str,
+    col_name: &str,
+    desc: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<String, PushdownError> {
+    let sql = match cache::cached_column_index(table, col_name) {
+        Some(idx) => sort_page_by_index_sql(table, idx, desc, offset, limit)?,
+        None => sort_page_sql(table, col_name, desc, offset, limit)?,
+    };
+    query(&sql).await.map_err(PushdownError::from)
+}
+
 /// The raw JSON returned by the two numeric-facet pushdown queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumericFacetJson {
@@ -899,6 +1273,7 @@ pub async fn query(sql: &str) -> Result<String, DuckDbError> {
 #[cfg(target_arch = "wasm32")]
 pub async fn load_grid(grid: &Grid, table: &str) -> Result<usize, DuckDbError> {
     let plan = plan_grid_load(grid, table).map_err(DuckDbError::Load)?;
+    cache::invalidate_table(table);
     for statement in &plan.statements {
         // The planner is host-tested; this guards against regressions
         // without re-applying the ad-hoc length cap (load statements may
@@ -917,6 +1292,7 @@ pub async fn load_grid(grid: &Grid, table: &str) -> Result<usize, DuckDbError> {
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn load_grid(grid: &Grid, table: &str) -> Result<usize, DuckDbError> {
     let _ = plan_grid_load(grid, table).map_err(DuckDbError::Load)?;
+    cache::invalidate_table(table);
     Err(DuckDbError::Unavailable)
 }
 
@@ -989,10 +1365,10 @@ pub async fn numeric_facet_json(
 pub const MAX_STATEMENTS_PER_BATCH: usize = 64;
 
 /// Maximum total byte size of the statements in one [`query_batch`]
-/// round-trip (8 MiB). Load statements may individually reach
+/// round-trip (16 MiB). Load statements may individually reach
 /// [`MAX_LOAD_STATEMENT_LEN`], so this caps the *batch*, not each
 /// statement.
-pub const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Validates a batch of app-generated SQL strings before
 /// [`query_batch`] sends them: the batch must be non-empty, every
@@ -1121,33 +1497,148 @@ pub fn query_count() -> u64 {
     0
 }
 
-/// Loads a [`Grid`] like [`load_grid`], but groups the planned
-/// statements into [`query_batch`] round-trips via
-/// [`chunk_load_statements`] (at most [`MAX_STATEMENTS_PER_BATCH`]
-/// statements / [`MAX_BATCH_BYTES`] bytes each) instead of one
-/// round-trip per statement. Same ordering guarantees — DDL first,
-/// then INSERTs in plan order; the glue executes each batch
-/// sequentially.
-///
-/// Host targets: planning and chunking still run (both pure and
-/// unit-tested), then reports [`DuckDbError::Unavailable`].
-#[cfg(target_arch = "wasm32")]
-pub async fn load_grid_batched(grid: &Grid, table: &str) -> Result<usize, DuckDbError> {
-    let plan = plan_grid_load(grid, table).map_err(DuckDbError::Load)?;
-    for chunk in chunk_load_statements(
-        &plan.statements,
-        MAX_STATEMENTS_PER_BATCH,
-        MAX_BATCH_BYTES,
-    ) {
-        query_batch(&chunk).await?;
-    }
-    Ok(plan.row_count)
+/// Batch accumulator that recycles statement `String` capacities across
+/// Worker round-trips (`clear()` + `swap()` instead of cloning or
+/// reallocating every batch).
+#[cfg(any(target_arch = "wasm32", test))]
+struct ReusableBatch {
+    stmts: Vec<String>,
+    active: usize,
+    bytes: usize,
 }
 
-/// Host stub: plans and chunks, then reports unavailable.
+#[cfg(any(target_arch = "wasm32", test))]
+impl ReusableBatch {
+    fn new() -> Self {
+        Self {
+            stmts: Vec::with_capacity(8),
+            active: 0,
+            bytes: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[String] {
+        &self.stmts[..self.active]
+    }
+
+    fn clear(&mut self) {
+        self.active = 0;
+        self.bytes = 0;
+    }
+
+    fn would_overflow(&self, next_len: usize) -> bool {
+        self.active > 0
+            && (self.active >= MAX_STATEMENTS_PER_BATCH
+                || self.bytes.saturating_add(next_len) > MAX_BATCH_BYTES)
+    }
+
+    /// Moves `stmt` into the next batch slot and swaps the slot's
+    /// cleared previous buffer back into `stmt` for reuse.
+    fn push_swap(&mut self, stmt: &mut String) {
+        let len = stmt.len();
+        if self.active == self.stmts.len() {
+            self.stmts.push(std::mem::take(stmt));
+        } else {
+            self.stmts[self.active].clear();
+            std::mem::swap(&mut self.stmts[self.active], stmt);
+        }
+        self.active += 1;
+        self.bytes += len;
+    }
+}
+
+/// Loads a [`Grid`] like [`load_grid`], streaming INSERT statements into
+/// [`query_batch`] round-trips (at most [`MAX_STATEMENTS_PER_BATCH`]
+/// statements / [`MAX_BATCH_BYTES`] bytes each, and at most
+/// [`MAX_LOAD_ROWS_PER_STATEMENT`] rows / [`MAX_LOAD_STATEMENT_LEN`]
+/// bytes per statement).
+///
+/// Unlike the previous plan-then-clone implementation, this writes
+/// escaped SQL literals directly into pre-sized reusable buffers and
+/// recycles statement buffers across batches — zero per-cell
+/// allocations and no full-grid SQL copy held in memory.
+///
+/// Invalidates any cached metadata for `table` before executing DDL so
+/// a mid-load failure never leaves a stale cache entry. Callers that
+/// have a grid revision should prefer [`ensure_grid_loaded`], which
+/// skips loading completely on cache hits.
+///
+/// Host targets: validates the grid, invalidates the cache, plans and
+/// chunks, then reports [`DuckDbError::Unavailable`].
+#[cfg(target_arch = "wasm32")]
+pub async fn load_grid_batched(grid: &Grid, table: &str) -> Result<usize, DuckDbError> {
+    validate_grid_for_load(grid, table).map_err(DuckDbError::Load)?;
+    cache::invalidate_table(table);
+
+    let col_count = grid.column_model().names().len();
+    let (grid_prefix, ddl_and_meta) = build_load_ddl_and_meta(grid, table);
+    let mut batch = ReusableBatch::new();
+
+    for mut stmt in ddl_and_meta {
+        if batch.would_overflow(stmt.len()) {
+            query_batch(batch.as_slice()).await?;
+            batch.clear();
+        }
+        batch.push_swap(&mut stmt);
+    }
+
+    if !grid.is_empty() {
+        let est_cap = estimate_row_stmt_capacity(grid_prefix.len(), grid.len(), col_count);
+        let mut current = String::with_capacity(est_cap);
+        current.push_str(&grid_prefix);
+        let mut row_buf = String::with_capacity(col_count.saturating_mul(16).saturating_add(4));
+        let mut in_statement = 0usize;
+
+        for row in grid.rows() {
+            row_buf.clear();
+            write_row_tuple(&mut row_buf, row);
+
+            let added = row_buf.len() + usize::from(in_statement > 0);
+            if in_statement > 0
+                && (in_statement >= MAX_LOAD_ROWS_PER_STATEMENT
+                    || current.len() + added + 1 > MAX_LOAD_STATEMENT_LEN)
+            {
+                current.push(';');
+                if batch.would_overflow(current.len()) {
+                    query_batch(batch.as_slice()).await?;
+                    batch.clear();
+                }
+                batch.push_swap(&mut current);
+                current.clear();
+                if current.capacity() < est_cap {
+                    current.reserve(est_cap - current.capacity());
+                }
+                current.push_str(&grid_prefix);
+                in_statement = 0;
+            }
+            if in_statement > 0 {
+                current.push(',');
+            }
+            current.push_str(&row_buf);
+            in_statement += 1;
+        }
+        if in_statement > 0 {
+            current.push(';');
+            if batch.would_overflow(current.len()) {
+                query_batch(batch.as_slice()).await?;
+                batch.clear();
+            }
+            batch.push_swap(&mut current);
+        }
+    }
+
+    if batch.active > 0 {
+        query_batch(batch.as_slice()).await?;
+    }
+    Ok(grid.len())
+}
+
+/// Host stub: validates, invalidates cache, plans and chunks, then
+/// reports unavailable.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn load_grid_batched(grid: &Grid, table: &str) -> Result<usize, DuckDbError> {
     let plan = plan_grid_load(grid, table).map_err(DuckDbError::Load)?;
+    cache::invalidate_table(table);
     let _ = chunk_load_statements(
         &plan.statements,
         MAX_STATEMENTS_PER_BATCH,
@@ -1211,8 +1702,9 @@ mod tests {
         );
     }
 
+    // validate ignores semicolons in literals identifiers comments
     #[test]
-    fn validate_ignores_semicolons_in_literals_identifiers_comments() {
+    fn vld_ignores_semicolons_literals_ids() {
         assert_eq!(validate_query("SELECT ';' AS s"), Ok(()));
         assert_eq!(validate_query("SELECT 'it''s; fine'"), Ok(()));
         assert_eq!(validate_query("SELECT \"a;b\" FROM t"), Ok(()));
@@ -1321,8 +1813,9 @@ mod tests {
 
     // ----- load planning -----
 
+    // plan emits ddl metadata and batched inserts
     #[test]
-    fn plan_emits_ddl_metadata_and_batched_inserts() {
+    fn plan_emits_ddl_meta_and_batched_inserts() {
         let g = grid(
             &["name", "salary"],
             vec![
@@ -1399,8 +1892,9 @@ mod tests {
         assert!(plan.statements[2].starts_with("INSERT INTO \"t__columns\""));
     }
 
+    // plan batches large grids under the statement cap
     #[test]
-    fn plan_batches_large_grids_under_the_statement_cap() {
+    fn plan_batches_large_grids_under_statement() {
         // Wide-ish rows so a handful of tuples exceeds a small cap; use
         // the real cap with enough rows to force several statements.
         let row = || {
@@ -1437,8 +1931,9 @@ mod tests {
         assert_eq!(total_tuples, 2000);
     }
 
+    // plan statements are single statements per the validator
     #[test]
-    fn plan_statements_are_single_statements_per_the_validator() {
+    fn plan_statements_single_statements_per() {
         // Tricky literals must not confuse the stacked-statement heuristic.
         let g = grid(
             &["a"],
@@ -1464,16 +1959,18 @@ mod tests {
         );
     }
 
+    // numeric facet stats sql matches validated shape
     #[test]
-    fn numeric_facet_stats_sql_matches_validated_shape() {
+    fn num_fct_stats_sql_match_validated_shape() {
         assert_eq!(
             numeric_facet_stats_sql("refine_grid", 2),
             "SELECT COUNT(\"c2__num\") AS \"count\", COUNT(*) - COUNT(\"c2\") AS \"null_count\", COUNT(\"c2\") - COUNT(\"c2__num\") AS \"non_numeric_count\", MIN(\"c2__num\") AS \"min\", MAX(\"c2__num\") AS \"max\", AVG(\"c2__num\") AS \"mean\" FROM \"refine_grid\""
         );
     }
 
+    // numeric facet buckets sql matches validated shape and clamps
     #[test]
-    fn numeric_facet_buckets_sql_matches_validated_shape_and_clamps() {
+    fn num_fct_buckets_sql_match_validated() {
         let sql = numeric_facet_buckets_sql("refine_grid", 2, 4);
         // Spot-check the load-bearing pieces (the full statement shape
         // was executed against DuckDB v1.4.3 during development).
@@ -1489,8 +1986,9 @@ mod tests {
         assert!(clamped.contains("(mx - mn) / 1 END AS width"));
     }
 
+    // generated facet sql passes the query validator
     #[test]
-    fn generated_facet_sql_passes_the_query_validator() {
+    fn generated_fct_sql_passes_query_validator() {
         for sql in [
             text_facet_sql("refine_grid", 0),
             numeric_facet_stats_sql("refine_grid", 0),
@@ -1568,8 +2066,9 @@ mod tests {
 
     // ----- query batching -----
 
+    // validate batch statements accepts good batches
     #[test]
-    fn validate_batch_statements_accepts_good_batches() {
+    fn vld_batch_statements_accepts_good() {
         assert_eq!(
             validate_batch_statements(&["SELECT 1".to_string(), "SELECT 2;".to_string()]),
             Ok(())
@@ -1580,8 +2079,9 @@ mod tests {
         assert_eq!(validate_batch_statements(&[big]), Ok(()));
     }
 
+    // validate batch statements rejects bad batches
     #[test]
-    fn validate_batch_statements_rejects_bad_batches() {
+    fn vld_batch_statements_rej_bad_batches() {
         // Empty batch.
         assert_eq!(validate_batch_statements(&[]), Err(SqlError::Empty));
         // Empty statement within the batch.
@@ -1596,8 +2096,9 @@ mod tests {
         );
     }
 
+    // chunk load statements respects count and byte limits
     #[test]
-    fn chunk_load_statements_respects_count_and_byte_limits() {
+    fn chunk_load_statements_respects_cnt_byte() {
         let statements: Vec<String> = (0..10).map(|i| format!("SELECT {i}")).collect();
         // Empty input -> no chunks.
         assert_eq!(chunk_load_statements(&[], 64, 1024), Vec::<Vec<String>>::new());
@@ -1627,8 +2128,9 @@ mod tests {
         assert_eq!(chunks[0], statements[0..1]);
     }
 
+    // chunk load statements ships oversized statements alone
     #[test]
-    fn chunk_load_statements_ships_oversized_statements_alone() {
+    fn chunk_load_statements_ships_oversized() {
         let big = "X".repeat(100);
         let statements = vec![
             "SELECT 1".to_string(),
@@ -1646,8 +2148,9 @@ mod tests {
         );
     }
 
+    // chunk load statements matches plan output
     #[test]
-    fn chunk_load_statements_matches_plan_output() {
+    fn chunk_load_statements_match_plan_output() {
         // A real plan chunks without reordering and every chunk passes
         // the batch validator.
         let g = grid(
@@ -1683,8 +2186,9 @@ mod tests {
 
     // Host-target only: on wasm32 these names are the real bindings.
     #[cfg(not(target_arch = "wasm32"))]
+    // host batching stubs validate then report unavailable
     #[test]
-    fn host_batching_stubs_validate_then_report_unavailable() {
+    fn host_batching_stubs_vld_then_report() {
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
 
@@ -1734,6 +2238,207 @@ mod tests {
         match bad_fn.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(Err(DuckDbError::Load(LoadError::NulByteInCell { row: 0, column: 0 }))) => {}
             other => panic!("expected Load error from host load_grid_batched stub, got {other:?}"),
+        }
+    }
+
+    // ----- direct buffer escaping, row-cap splitting, ReusableBatch -----
+
+    // write escaped literal matches escape literal
+    #[test]
+    fn write_esc_literal_match_esc_literal() {
+        for input in [
+            "",
+            "plain text",
+            "it's",
+            "'''",
+            "a'; DROP TABLE x; --",
+            "C:\\temp\\file's name",
+            "ünîcödé 'quote' end",
+        ] {
+            let mut buf = String::from("PREFIX:");
+            write_escaped_literal(&mut buf, input);
+            assert_eq!(buf, format!("PREFIX:{}", escape_literal(input)));
+        }
+    }
+
+    // plan splits statements at max load rows per statement
+    #[test]
+    fn plan_splits_statements_at_max_load_rows() {
+        let total = MAX_LOAD_ROWS_PER_STATEMENT + 25;
+        let rows: Vec<Vec<CellValue>> = (0..total)
+            .map(|i| vec![CellValue::number(i as f64)])
+            .collect();
+        let g = grid(&["n"], rows);
+        let plan = plan_grid_load(&g, "t").unwrap();
+        let inserts: Vec<&String> = plan
+            .statements
+            .iter()
+            .filter(|s| s.starts_with("INSERT INTO \"t\" ("))
+            .collect();
+        assert_eq!(inserts.len(), 2);
+        let count_0 = inserts[0].matches("),(").count() + 1;
+        let count_1 = inserts[1].matches("),(").count() + 1;
+        assert_eq!(count_0, MAX_LOAD_ROWS_PER_STATEMENT);
+        assert_eq!(count_1, 25);
+        for stmt in &inserts {
+            assert!(stmt.ends_with(';'));
+            assert!(!has_stacked_statements(stmt));
+        }
+    }
+
+    // reusable batch recycles buffers and respects caps
+    #[test]
+    fn reusable_batch_recycles_buffers_respects() {
+        let mut batch = ReusableBatch::new();
+        let mut s1 = String::with_capacity(256);
+        s1.push_str("SELECT 1;");
+        batch.push_swap(&mut s1);
+        assert_eq!(batch.as_slice(), &["SELECT 1;".to_string()]);
+        assert_eq!(batch.bytes, "SELECT 1;".len());
+
+        let mut s2 = String::from("SELECT 2;");
+        batch.push_swap(&mut s2);
+        assert_eq!(batch.as_slice().len(), 2);
+
+        batch.clear();
+        assert!(batch.as_slice().is_empty());
+        assert_eq!(batch.bytes, 0);
+
+        // Next push swaps back the cleared slot buffer (keeping capacity).
+        let mut s3 = String::from("SELECT 3;");
+        batch.push_swap(&mut s3);
+        assert!(s3.capacity() >= 256);
+        assert_eq!(batch.as_slice(), &["SELECT 3;".to_string()]);
+
+        // Empty batch never overflows even on an oversized statement.
+        batch.clear();
+        assert!(!batch.would_overflow(MAX_BATCH_BYTES + 1));
+        let mut big = String::from("X");
+        batch.push_swap(&mut big);
+        assert!(batch.would_overflow(MAX_BATCH_BYTES));
+    }
+
+    // ----- column-name SQL pushdown builders -----
+
+    // text facet column sql escapes and validates
+    #[test]
+    fn text_fct_col_sql_escapes_and_vld() {
+        let sql = text_facet_column_sql("my\"table", "City\"; DROP TABLE x; --", 250).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT \"City\"\"; DROP TABLE x; --\" AS \"val\", COUNT(*) AS \"cnt\" FROM \"my\"\"table\" WHERE \"City\"\"; DROP TABLE x; --\" IS NOT NULL GROUP BY \"City\"\"; DROP TABLE x; --\" ORDER BY \"cnt\" DESC, \"val\" ASC LIMIT 250"
+        );
+        assert_eq!(validate_query(&sql), Ok(()));
+        assert!(text_facet_column_sql("", "c", 10).is_err());
+        assert!(text_facet_column_sql("t", "", 10).is_err());
+        assert!(text_facet_column_sql("t\0", "c", 10).is_err());
+        assert!(text_facet_column_sql("t", "c\0", 10).is_err());
+
+        let limited = text_facet_limited_sql("refine_grid", 1, 50).unwrap();
+        assert_eq!(
+            limited,
+            "SELECT \"c1\" AS \"val\", COUNT(*) AS \"cnt\" FROM \"refine_grid\" WHERE \"c1\" IS NOT NULL GROUP BY \"c1\" ORDER BY \"cnt\" DESC, \"val\" ASC LIMIT 50"
+        );
+    }
+
+    // numeric facet sql and stats column sql shapes and validation
+    #[test]
+    fn num_fct_sql_stats_col_sql_shapes_vld() {
+        let stats = numeric_facet_stats_column_sql("sales", "amount\"usd").unwrap();
+        assert!(stats.contains("FROM \"sales\""));
+        assert!(stats.contains("TRY_CAST(\"amount\"\"usd\" AS DOUBLE)"));
+        assert!(stats.contains("isfinite("));
+        assert!(stats.contains("AS \"null_count\""));
+        assert!(stats.contains("AS \"non_numeric_count\""));
+        assert!(stats.contains("MIN(\"v\") AS \"min\""));
+        assert!(stats.contains("MAX(\"v\") AS \"max\""));
+        assert!(stats.contains("AVG(\"v\") AS \"avg\""));
+        assert_eq!(validate_query(&stats), Ok(()));
+
+        let hist = numeric_facet_sql("sales", "amount", 8).unwrap();
+        assert!(hist.contains("ELSE 8 END AS n_eff"));
+        assert!(hist.contains("(\"max\" - \"min\") / 8 END AS width"));
+        assert!(hist.contains("CROSS JOIN range(0, (SELECT n_eff FROM \"params\")) AS r"));
+        assert!(hist.contains("LEFT JOIN \"buckets\" AS b ON TRUE"));
+        assert_eq!(validate_query(&hist), Ok(()));
+
+        // Zero buckets clamps to 1.
+        let clamped = numeric_facet_sql("sales", "amount", 0).unwrap();
+        assert!(clamped.contains("ELSE 1 END AS n_eff"));
+        assert!(clamped.contains("(\"max\" - \"min\") / 1 END AS width"));
+
+        // Positional variant uses c{i} / c{i}__num without TRY_CAST.
+        let indexed = numeric_facet_by_index_sql("refine_grid", 2, 4).unwrap();
+        assert!(indexed.contains("SELECT \"c2\" AS \"raw\", \"c2__num\" AS \"v\" FROM \"refine_grid\""));
+        assert!(!indexed.contains("TRY_CAST"));
+        assert_eq!(validate_query(&indexed), Ok(()));
+
+        assert!(numeric_facet_sql("", "amount", 4).is_err());
+        assert!(numeric_facet_sql("sales", "", 4).is_err());
+        assert!(numeric_facet_sql("sales\0", "amount", 4).is_err());
+        assert!(numeric_facet_sql("sales", "amount\0", 4).is_err());
+    }
+
+    // sort page sql and by index shapes and validation
+    #[test]
+    fn sort_page_sql_and_by_idx_shapes_and_vld() {
+        let asc = sort_page_sql("users", "last\"name", false, 100, 50).unwrap();
+        assert_eq!(
+            asc,
+            "SELECT rowid AS \"__row\", * FROM \"users\" ORDER BY \"last\"\"name\" ASC NULLS LAST, rowid ASC LIMIT 50 OFFSET 100"
+        );
+        assert_eq!(validate_query(&asc), Ok(()));
+
+        let desc = sort_page_sql("users", "score", true, 0, 25).unwrap();
+        assert_eq!(
+            desc,
+            "SELECT rowid AS \"__row\", * FROM \"users\" ORDER BY \"score\" DESC NULLS LAST, rowid ASC LIMIT 25 OFFSET 0"
+        );
+        assert_eq!(validate_query(&desc), Ok(()));
+
+        let indexed = sort_page_by_index_sql("refine_grid", 3, true, 200, 100).unwrap();
+        assert_eq!(
+            indexed,
+            "SELECT rowid AS \"__row\", * FROM \"refine_grid\" ORDER BY \"c3\" DESC NULLS LAST, rowid ASC LIMIT 100 OFFSET 200"
+        );
+        assert_eq!(validate_query(&indexed), Ok(()));
+
+        assert!(sort_page_sql("", "a", false, 0, 10).is_err());
+        assert!(sort_page_sql("t", "", false, 0, 10).is_err());
+        assert!(sort_page_sql("t\0", "a", false, 0, 10).is_err());
+        assert!(sort_page_sql("t", "a\0", false, 0, 10).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    // host pushdown column stubs validate then report unavailable
+    #[test]
+    fn host_pushdown_col_stubs_vld_then_report() {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        let mut f = std::pin::pin!(text_facet_column_json("pushdown_test_t", "city", 100));
+        match f.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(PushdownError::DuckDb(DuckDbError::Unavailable))) => {}
+            other => panic!("expected Unavailable from text_facet_column_json, got {other:?}"),
+        }
+        let mut f = std::pin::pin!(numeric_facet_column_json("pushdown_test_t", "price", 10));
+        match f.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(PushdownError::DuckDb(DuckDbError::Unavailable))) => {}
+            other => panic!("expected Unavailable from numeric_facet_column_json, got {other:?}"),
+        }
+        let mut f = std::pin::pin!(sort_page_json("pushdown_test_t", "city", true, 0, 50));
+        match f.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(PushdownError::DuckDb(DuckDbError::Unavailable))) => {}
+            other => panic!("expected Unavailable from sort_page_json, got {other:?}"),
+        }
+
+        // Empty column name fails before reaching DuckDB.
+        let mut bad = std::pin::pin!(sort_page_json("pushdown_test_t", "", false, 0, 50));
+        match bad.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(PushdownError::DuckDb(DuckDbError::Failed(msg)))) => {
+                assert!(msg.contains("column name"));
+            }
+            other => panic!("expected validation error, got {other:?}"),
         }
     }
 }

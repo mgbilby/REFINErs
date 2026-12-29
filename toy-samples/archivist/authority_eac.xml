@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<eac-cpf xmlns="urn:isbn:1-931666-33-4" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <control>
+    <recordId>EAC-DEMO-001</recordId>
+    <sources>
+      <source xlink:href="https://example.org/sources/harbor-charter">
+        <sourceEntry>Harbor Civic Charter Register</sourceEntry>
+      </source>
+    </sources>
+  </control>
+  <cpfDescription>
+    <identity>
+      <entityType>corporateBody</entityType>
+      <nameEntry>
+        <part>Harbor</part>
+        <part>Civic League</part>
+      </nameEntry>
+    </identity>
+    <description>
+      <existDates>
+        <dateRange>
+          <fromDate>1888</fromDate>
+          <toDate>1932</toDate>
+        </dateRange>
+      </existDates>
+      <places>
+        <place>
+          <placeEntry>Portsmouth (Synthetic)</placeEntry>
+        </place>
+      </places>
+      <biogHist>
+        <p>Municipal improvement society preserving harbor maps and public meeting minutes.</p>
+      </biogHist>
+    </description>
+    <relations>
+      <cpfRelation xlink:href="https://example.org/agents/harbor-board">
+        <relationEntry>Harbor Board of Commissioners</relationEntry>
+      </cpfRelation>
+    </relations>
+  </cpfDescription>
+</eac-cpf>

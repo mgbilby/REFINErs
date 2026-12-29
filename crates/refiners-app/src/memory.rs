@@ -51,8 +51,9 @@ pub fn memory_info() -> Result<MemoryInfo, String> {
 mod tests {
     use super::*;
 
+    // memory percentage and format use the accepted budget
     #[test]
-    fn memory_percentage_and_format_use_the_accepted_budget() {
+    fn memory_percentage_fmt_use_accepted() {
         let info = MemoryInfo {
             current_bytes: 32 * 1024 * 1024,
             budget_bytes: WASM_MEMORY_BUDGET_BYTES,

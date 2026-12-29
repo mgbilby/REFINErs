@@ -516,8 +516,9 @@ mod tests {
         assert_eq!(ReconCandidate::from_json(&v).unwrap(), c);
     }
 
+    // candidate from json accepts legacy numeric id
     #[test]
-    fn candidate_from_json_accepts_legacy_numeric_id() {
+    fn candidate_json_accepts_legacy_num_id() {
         let v = json!({"id": 42, "name": "Douglas Adams", "types": [], "score": 1.0});
         let c = ReconCandidate::from_json(&v).unwrap();
         assert_eq!(c.id, "42");
@@ -625,8 +626,9 @@ mod tests {
         );
     }
 
+    // recon from json enforces the error candidates invariant
     #[test]
-    fn recon_from_json_enforces_the_error_candidates_invariant() {
+    fn recon_json_enforces_err_candidates() {
         let v = json!({
             "j": "error",
             "e": "boom",
@@ -639,8 +641,9 @@ mod tests {
         );
     }
 
+    // recon from json ignores openrefine extra keys
     #[test]
-    fn recon_from_json_ignores_openrefine_extra_keys() {
+    fn recon_json_ignores_openrefine_extra_keys() {
         // OpenRefine writes additional fields (recon id, features,
         // identifier/schema spaces, judgment metadata); they must not
         // break parsing.

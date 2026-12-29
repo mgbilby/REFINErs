@@ -1,0 +1,17 @@
+# sent_id = demo-en-1
+# text = She ordered café and "bread".
+1	She	she	PRON	PRP	Case=Nom|Number=Sing|Person=3	2	nsubj	_	_
+2	ordered	order	VERB	VBD	Mood=Ind|Tense=Past	0	root	_	_
+3	café	café	NOUN	NN	Number=Sing	2	obj	_	SpaceAfter=Yes
+4	and	and	CCONJ	CC	_	5	cc	_	_
+5	“bread”	bread	NOUN	NN	Number=Sing	3	conj	_	_
+6	.	.	PUNCT	.	_	2	punct	_	_
+
+# sent_id = demo-grc-1
+# text = τί ἐστιν ἀλήθεια; καλόν· καὶ μέγα.
+1	τί	τίς	PRON	Pi	Case=Nom|Gender=Neut|Number=Sing	2	nsubj	_	_
+2	ἐστιν	εἰμί	VERB	V-	Mood=Ind|Number=Sing|Person=3	0	root	_	_
+3	ἀλήθεια	ἀλήθεια	NOUN	Nb	Case=Nom|Gender=Fem|Number=Sing	2	xcomp	_	SpaceAfter=No
+4	;	;	PUNCT	PUNCT	_	2	punct	_	Orig=U+003B
+5	καλόν	καλός	ADJ	A-	Case=Nom|Gender=Neut|Number=Sing	2	parataxis	_	SpaceAfter=No
+6	·	·	PUNCT	PUNCT	_	5	punct	_	Orig=U+00B7

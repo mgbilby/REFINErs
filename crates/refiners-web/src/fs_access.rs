@@ -280,8 +280,9 @@ mod tests {
         assert!(!is_cancel_name(""));
     }
 
+    // project extension check is case insensitive
     #[test]
-    fn project_extension_check_is_case_insensitive() {
+    fn project_extension_check_is_ci() {
         assert!(has_project_extension("project.json"));
         assert!(has_project_extension("Project.JSON"));
         assert!(has_project_extension("a.b.json"));
@@ -300,8 +301,9 @@ mod tests {
         assert_eq!(sanitize_filename("my data.json"), "my data.json");
     }
 
+    // sanitize filename strips paths and invalid characters
     #[test]
-    fn sanitize_filename_strips_paths_and_invalid_characters() {
+    fn sanitize_filename_strips_paths_inv_chs() {
         let name = sanitize_filename("../../etc/passwd");
         assert!(!name.contains('/'), "unexpected: {name}");
         assert!(!name.contains('\\'), "unexpected: {name}");
@@ -312,8 +314,9 @@ mod tests {
         assert_eq!(name, "a_b_c_d_e_f_g_h_i_j.json");
     }
 
+    // sanitize filename handles empty and extensionless input
     #[test]
-    fn sanitize_filename_handles_empty_and_extensionless_input() {
+    fn sanitize_filename_hnd_emp_extensionless() {
         assert_eq!(sanitize_filename(""), "project.json");
         assert_eq!(sanitize_filename("   "), "project.json");
         assert_eq!(sanitize_filename("..."), "project.json");
@@ -321,8 +324,9 @@ mod tests {
         assert_eq!(sanitize_filename("trailing."), "trailing.json");
     }
 
+    // sanitize filename caps length and keeps extension
     #[test]
-    fn sanitize_filename_caps_length_and_keeps_extension() {
+    fn sanitize_filename_caps_len_and_keeps_ext() {
         let long = format!("{}.json", "a".repeat(200));
         let name = sanitize_filename(&long);
         assert!(name.len() <= 125, "unexpected length: {}", name.len());
@@ -334,8 +338,9 @@ mod tests {
         assert!(has_project_extension(&name), "unexpected: {name}");
     }
 
+    // sanitize filename replaces control characters
     #[test]
-    fn sanitize_filename_replaces_control_characters() {
+    fn sanitize_filename_repl_control_chs() {
         let name = sanitize_filename("a\tb\nc");
         assert!(!name.chars().any(|c| c.is_control()), "unexpected: {name}");
         assert!(has_project_extension(&name));

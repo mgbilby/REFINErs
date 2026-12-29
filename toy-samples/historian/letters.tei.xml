@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TEI xmlns="http://www.tei-c.org/ns/1.0">
+  <teiHeader>
+    <fileDesc>
+      <titleStmt>
+        <title>Synthetic Historical Correspondence Sample</title>
+        <author>Demo Archive Editors</author>
+        <editor>A. Curator</editor>
+      </titleStmt>
+      <publicationStmt>
+        <publisher>Open Humanities Demo Press</publisher>
+        <date when="2025-01-01">2025</date>
+        <idno>tei-demo-001</idno>
+      </publicationStmt>
+      <sourceDesc>
+        <p>Synthetic letters prepared for format testing.</p>
+      </sourceDesc>
+    </fileDesc>
+    <profileDesc>
+      <langUsage>
+        <language ident="en">English</language>
+      </langUsage>
+    </profileDesc>
+  </teiHeader>
+  <listPerson>
+    <person xml:id="p1">
+      <persName><forename>Ada</forename> <surname>Lovelace</surname></persName>
+      <birth when="1815-12-10"/>
+      <death when="1852-11-27"/>
+      <occupation>Mathematician</occupation>
+      <sex value="F">female</sex>
+    </person>
+    <person xml:id="p2">
+      <persName><forename>Charles</forename> <surname>Babbage</surname></persName>
+      <birth when="1791-12-26"/>
+      <death when="1871-10-18"/>
+      <occupation>Inventor</occupation>
+      <sex value="M">male</sex>
+    </person>
+  </listPerson>
+  <correspDesc xml:id="c1">
+    <correspAction type="sent">
+      <persName>Lovelace, Ada</persName>
+      <date when="1843-07-02">2 July 1843</date>
+      <placeName>London</placeName>
+    </correspAction>
+    <correspAction type="received">
+      <persName>Babbage, Charles</persName>
+      <date when="1843-07-03"/>
+      <placeName>London</placeName>
+    </correspAction>
+    <note>Notes on the Analytical Engine translation.</note>
+  </correspDesc>
+  <listBibl>
+    <biblStruct xml:id="b1">
+      <analytic>
+        <title>Sketch of the Analytical Engine</title>
+        <author>Menabrea, Luigi</author>
+      </analytic>
+      <monogr>
+        <title>Scientific Memoirs</title>
+        <imprint>
+          <date when="1843">1843</date>
+          <biblScope unit="volume">3</biblScope>
+          <biblScope unit="pages">666-731</biblScope>
+        </imprint>
+      </monogr>
+    </biblStruct>
+  </listBibl>
+  <text>
+    <body>
+      <div type="act" n="I">
+        <div type="scene" n="1">
+          <sp who="#p1">
+            <speaker>Ada</speaker>
+            <stage>opens folio</stage>
+            <p>The engine weaves algebraic patterns just as the Jacquard loom weaves flowers.</p>
+          </sp>
+        </div>
+      </div>
+    </body>
+  </text>
+</TEI>

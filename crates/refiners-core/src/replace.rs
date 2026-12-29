@@ -29,6 +29,7 @@ use crate::cell::Cell;
 use crate::error::RefineError;
 use crate::grid::Grid;
 use crate::value::CellValue;
+use std::fmt::Write;
 
 /// The matching mode for find-and-replace.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +106,7 @@ pub fn find_replace(
 
     // Validate regex pattern up front.
     let regex = if params.mode == ReplaceMode::Regex {
-        match regex::Regex::new(&params.search) {
+        match crate::grid::build_regex(&params.search, false) {
             Ok(re) => Some(re),
             Err(e) => {
                 return Err(RefineError::Expression(format!(
@@ -118,40 +119,59 @@ pub fn find_replace(
         None
     };
 
-    let search_columns: Vec<usize> = if params.columns.is_empty() {
-        (0..width).collect()
+    // Pre-compute lowercased search pattern once for case-insensitive literal mode.
+    let search_lower = if params.mode == ReplaceMode::Literal && params.case_insensitive {
+        Some(params.search.to_lowercase())
     } else {
-        params.columns.clone()
+        None
+    };
+    let regex_has_no_dollar = !params.replace.contains('$');
+
+    let all_cols: Vec<usize>;
+    let search_columns: &[usize] = if params.columns.is_empty() {
+        all_cols = (0..width).collect();
+        &all_cols
+    } else {
+        &params.columns
     };
 
     let mut result = grid.clone();
     let mut total_replacements = 0;
     let mut cells_affected = 0;
+    let mut num_buf = String::new();
 
-    for row_idx in 0..grid.rows().len() {
+    for (row_idx, row) in grid.rows().iter().enumerate() {
         let mut row_changed = false;
 
-        for &col in &search_columns {
-            let cell = grid.rows()[row_idx]
-                .get(col)
-                .expect("row width invariant");
+        for &col in search_columns {
+            let cell = row.get(col).expect("row width invariant");
             let value = cell.value();
 
-            let text = match value {
+            let text: &str = match value {
                 CellValue::Null => continue,
                 CellValue::Error(e) => {
                     if params.include_errors {
-                        e.clone()
+                        e.as_str()
                     } else {
                         continue;
                     }
                 }
-                CellValue::String(s) => s.clone(),
-                other => other.to_string(),
+                CellValue::String(s) => s.as_str(),
+                CellValue::Date(d) => d.as_str(),
+                other => {
+                    num_buf.clear();
+                    let _ = write!(&mut num_buf, "{other}");
+                    num_buf.as_str()
+                }
             };
 
-            let (new_text, count) = do_replace(&text, params, regex.as_ref());
-            if count > 0 {
+            if let Some((new_text, count)) = do_replace(
+                text,
+                params,
+                regex.as_ref(),
+                search_lower.as_deref(),
+                regex_has_no_dollar,
+            ) {
                 total_replacements += count;
                 row_changed = true;
 
@@ -186,97 +206,252 @@ pub fn find_replace(
 
 /// Performs the actual replacement on a single text value.
 ///
-/// Returns the new text and the number of replacements made.
+/// Returns `Some((new_text, count))` when at least one replacement occurred,
+/// or `None` when the text is unchanged (avoiding allocation).
 fn do_replace(
     text: &str,
     params: &ReplaceParams,
     regex: Option<&regex::Regex>,
-) -> (String, usize) {
+    search_lower: Option<&str>,
+    regex_has_no_dollar: bool,
+) -> Option<(String, usize)> {
+    let search = params.search.as_str();
+    let replace = params.replace.as_str();
+
     match params.mode {
         ReplaceMode::Literal => {
             if params.case_insensitive {
-                replace_literal_case_insensitive(text, &params.search, &params.replace, params.first_only)
+                let needle_lower = search_lower.expect("search_lower computed above");
+                replace_literal_case_insensitive(
+                    text,
+                    search,
+                    needle_lower,
+                    replace,
+                    params.first_only,
+                )
             } else if params.first_only {
-                match text.find(&params.search) {
-                    Some(pos) => {
-                        let mut result = String::with_capacity(text.len());
-                        result.push_str(&text[..pos]);
-                        result.push_str(&params.replace);
-                        result.push_str(&text[pos + params.search.len()..]);
-                        (result, 1)
-                    }
-                    None => (text.to_string(), 0),
-                }
+                let pos = text.find(search)?;
+                let mut result = String::with_capacity(
+                    text.len()
+                        .saturating_sub(search.len())
+                        .saturating_add(replace.len()),
+                );
+                result.push_str(&text[..pos]);
+                result.push_str(replace);
+                result.push_str(&text[pos + search.len()..]);
+                Some((result, 1))
             } else {
-                let count = text.matches(&params.search).count();
-                if count == 0 {
-                    (text.to_string(), 0)
-                } else {
-                    (text.replace(&params.search, &params.replace), count)
+                let mut iter = text.match_indices(search);
+                let (first_pos, _) = iter.next()?;
+                let mut result = String::with_capacity(text.len());
+                result.push_str(&text[..first_pos]);
+                result.push_str(replace);
+                let mut last_end = first_pos + search.len();
+                let mut count = 1usize;
+                for (pos, _) in iter {
+                    result.push_str(&text[last_end..pos]);
+                    result.push_str(replace);
+                    last_end = pos + search.len();
+                    count += 1;
                 }
+                result.push_str(&text[last_end..]);
+                Some((result, count))
             }
         }
         ReplaceMode::Regex => {
             let re = regex.expect("regex validated above");
             if params.first_only {
-                match re.find(text) {
-                    Some(m) => {
-                        let mut result = String::with_capacity(text.len());
-                        result.push_str(&text[..m.start()]);
-                        result.push_str(&re.replace(&text[m.start()..m.end()], params.replace.as_str()));
-                        result.push_str(&text[m.end()..]);
-                        (result, 1)
-                    }
-                    None => (text.to_string(), 0),
-                }
-            } else {
-                let count = re.find_iter(text).count();
-                if count == 0 {
-                    (text.to_string(), 0)
+                if regex_has_no_dollar {
+                    let m = re.find(text)?;
+                    let mut result = String::with_capacity(
+                        text.len()
+                            .saturating_sub(m.end() - m.start())
+                            .saturating_add(replace.len()),
+                    );
+                    result.push_str(&text[..m.start()]);
+                    result.push_str(replace);
+                    result.push_str(&text[m.end()..]);
+                    Some((result, 1))
                 } else {
-                    (re.replace_all(text, params.replace.as_str()).to_string(), count)
+                    let caps = re.captures(text)?;
+                    let m = caps.get(0).expect("group 0 always present");
+                    let mut result = String::with_capacity(text.len());
+                    result.push_str(&text[..m.start()]);
+                    caps.expand(replace, &mut result);
+                    result.push_str(&text[m.end()..]);
+                    Some((result, 1))
                 }
+            } else if regex_has_no_dollar {
+                let mut out: Option<String> = None;
+                let mut last_end = 0usize;
+                let mut count = 0usize;
+                for m in re.find_iter(text) {
+                    let dst = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    dst.push_str(&text[last_end..m.start()]);
+                    dst.push_str(replace);
+                    last_end = m.end();
+                    count += 1;
+                }
+                out.map(|mut dst| {
+                    dst.push_str(&text[last_end..]);
+                    (dst, count)
+                })
+            } else {
+                let mut out: Option<String> = None;
+                let mut last_end = 0usize;
+                let mut count = 0usize;
+                for caps in re.captures_iter(text) {
+                    let m = caps.get(0).expect("group 0 always present");
+                    let dst = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    dst.push_str(&text[last_end..m.start()]);
+                    caps.expand(replace, dst);
+                    last_end = m.end();
+                    count += 1;
+                }
+                out.map(|mut dst| {
+                    dst.push_str(&text[last_end..]);
+                    (dst, count)
+                })
             }
         }
     }
 }
 
 /// Case-insensitive literal replacement.
+///
+/// Returns `None` without allocating when there is no match.
 fn replace_literal_case_insensitive(
     text: &str,
     search: &str,
+    search_lower: &str,
     replace: &str,
     first_only: bool,
-) -> (String, usize) {
-    let text_lower = text.to_lowercase();
-    let search_lower = search.to_lowercase();
-    let mut result = String::with_capacity(text.len());
-    let mut remaining = text;
-    let mut remaining_lower = text_lower.as_str();
-    let mut count = 0;
+) -> Option<(String, usize)> {
+    // Zero-allocation scan fast-path when both text and search are pure ASCII.
+    if text.is_ascii() && search.is_ascii() {
+        let haystack = text.as_bytes();
+        let needle = search.as_bytes();
+        let nlen = needle.len();
+        if nlen > haystack.len() {
+            return None;
+        }
+        let limit = haystack.len() - nlen;
+        let mut pos = 0usize;
+        let first_match = loop {
+            if pos > limit {
+                return None;
+            }
+            if haystack[pos..pos + nlen].eq_ignore_ascii_case(needle) {
+                break pos;
+            }
+            pos += 1;
+        };
 
-    loop {
-        match remaining_lower.find(&search_lower) {
-            Some(pos) => {
-                result.push_str(&remaining[..pos]);
-                result.push_str(replace);
-                let advance = pos + search.len();
-                remaining = &remaining[advance..];
-                remaining_lower = &remaining_lower[advance..];
-                count += 1;
-                if first_only {
-                    result.push_str(remaining);
+        let mut result = String::with_capacity(text.len());
+        let mut last_end = 0usize;
+        let mut count = 0usize;
+        let mut cur = first_match;
+        loop {
+            result.push_str(&text[last_end..cur]);
+            result.push_str(replace);
+            last_end = cur + nlen;
+            count += 1;
+            if first_only {
+                break;
+            }
+            cur = last_end;
+            let mut found = None;
+            while cur <= limit {
+                if haystack[cur..cur + nlen].eq_ignore_ascii_case(needle) {
+                    found = Some(cur);
                     break;
                 }
+                cur += 1;
             }
-            None => {
-                result.push_str(remaining);
+            match found {
+                Some(next_pos) => cur = next_pos,
+                None => break,
+            }
+        }
+        result.push_str(&text[last_end..]);
+        return Some((result, count));
+    }
+
+    let text_lower = text.to_lowercase();
+    if !text_lower.contains(search_lower) {
+        return None;
+    }
+
+    let mut result = String::with_capacity(text.len());
+    let mut count = 0usize;
+
+    if text_lower.len() == text.len() && search_lower.len() == search.len() {
+        let mut remaining = text;
+        let mut remaining_lower = text_lower.as_str();
+        while let Some(pos) = remaining_lower.find(search_lower) {
+            let advance = pos + search.len();
+            if !remaining.is_char_boundary(pos) || !remaining.is_char_boundary(advance) {
+                break;
+            }
+            result.push_str(&remaining[..pos]);
+            result.push_str(replace);
+            remaining = &remaining[advance..];
+            remaining_lower = &remaining_lower[advance..];
+            count += 1;
+            if first_only {
                 break;
             }
         }
+        if count == 0 {
+            return None;
+        }
+        result.push_str(remaining);
+        return Some((result, count));
     }
 
-    (result, count)
+    // Fallback when Unicode case folding changes UTF-8 byte lengths.
+    let mut lower_to_orig: Vec<usize> = Vec::with_capacity(text_lower.len() + 1);
+    for (orig_idx, ch) in text.char_indices() {
+        for lc in ch.to_lowercase() {
+            for _ in 0..lc.len_utf8() {
+                lower_to_orig.push(orig_idx);
+            }
+        }
+    }
+    lower_to_orig.push(text.len());
+    let mut search_from = 0usize;
+    let mut orig_last_end = 0usize;
+    let s_len = search_lower.len();
+    while let Some(rel) = text_lower[search_from..].find(search_lower) {
+        let l_start = search_from + rel;
+        let l_end = l_start + s_len;
+        if l_end >= lower_to_orig.len() {
+            break;
+        }
+        let o_start = lower_to_orig[l_start];
+        let o_end = lower_to_orig[l_end];
+        if o_start < orig_last_end
+            || !text.is_char_boundary(o_start)
+            || !text.is_char_boundary(o_end)
+        {
+            search_from =
+                l_start + text_lower[l_start..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        result.push_str(&text[orig_last_end..o_start]);
+        result.push_str(replace);
+        orig_last_end = o_end;
+        search_from = l_end;
+        count += 1;
+        if first_only {
+            break;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    result.push_str(&text[orig_last_end..]);
+    Some((result, count))
 }
 
 #[cfg(test)]

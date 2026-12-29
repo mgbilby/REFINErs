@@ -17,8 +17,8 @@ use crate::value::CellValue;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cell {
     value: CellValue,
-    recon: Option<Recon>,
-    ext_data: Option<CellExtData>,
+    recon: Option<Box<Recon>>,
+    ext_data: Option<Box<CellExtData>>,
 }
 
 impl Cell {
@@ -58,33 +58,49 @@ impl Cell {
 
     /// The cell's reconciliation data, if any.
     pub fn recon(&self) -> Option<&Recon> {
-        self.recon.as_ref()
+        self.recon.as_deref()
     }
 
     /// Mutable access to the cell's reconciliation data, if any.
     pub fn recon_mut(&mut self) -> Option<&mut Recon> {
-        self.recon.as_mut()
+        self.recon.as_deref_mut()
     }
 
     /// Sets or clears the cell's reconciliation data.
     pub fn set_recon(&mut self, recon: Option<Recon>) {
-        self.recon = recon;
+        match (&mut self.recon, recon) {
+            (Some(existing), Some(new)) => **existing = new,
+            (slot, value) => *slot = value.map(Box::new),
+        }
+    }
+
+    /// Removes and returns the cell's reconciliation data, if any.
+    pub fn take_recon(&mut self) -> Option<Recon> {
+        self.recon.take().map(|r| *r)
     }
 
     /// The cell's data-extension data (fetched property values), if
     /// any.
     pub fn ext_data(&self) -> Option<&CellExtData> {
-        self.ext_data.as_ref()
+        self.ext_data.as_deref()
     }
 
     /// Mutable access to the cell's data-extension data, if any.
     pub fn ext_data_mut(&mut self) -> Option<&mut CellExtData> {
-        self.ext_data.as_mut()
+        self.ext_data.as_deref_mut()
     }
 
     /// Sets or clears the cell's data-extension data.
     pub fn set_ext_data(&mut self, ext_data: Option<CellExtData>) {
-        self.ext_data = ext_data;
+        match (&mut self.ext_data, ext_data) {
+            (Some(existing), Some(new)) => **existing = new,
+            (slot, value) => *slot = value.map(Box::new),
+        }
+    }
+
+    /// Removes and returns the cell's data-extension data, if any.
+    pub fn take_ext_data(&mut self) -> Option<CellExtData> {
+        self.ext_data.take().map(|e| *e)
     }
 }
 
@@ -158,8 +174,9 @@ mod tests {
         assert_eq!(a.recon(), Some(&Recon::default()));
     }
 
+    // ext data defaults to none and is settable
     #[test]
-    fn ext_data_defaults_to_none_and_is_settable() {
+    fn ext_data_dfls_to_none_and_is_settable() {
         use crate::data_extend::CellExtData;
 
         let mut cell = Cell::new(CellValue::string("Douglas Adams"));
@@ -189,8 +206,9 @@ mod tests {
         assert_eq!(cell.ext_data(), None);
     }
 
+    // ext data participates in equality and clone
     #[test]
-    fn ext_data_participates_in_equality_and_clone() {
+    fn ext_data_participates_equality_clone() {
         use crate::data_extend::CellExtData;
 
         let mut a = Cell::new(CellValue::string("x"));

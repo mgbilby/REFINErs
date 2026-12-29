@@ -1,0 +1,80 @@
+category	full	abbr	occurrences	bytes	safety	note
+meta	source_baseline	148_rs_6506323B	148	6506323	info	excl target/; prod+tests; LLM symbol stripping means idents shrink source/tokens not stripped wasm
+meta	test_fn_cap	<=40_chars	0	0	rule	<subj>_<verb>_<cond>; put full sentence in 1-line comment above #[test]
+meta	wasm_shrink	dedup_literals	0	0	rule	factor repeated format!/error/CSS strings into helpers/consts (e.g. err_col_oob, err_proj_missing)
+forbid	grel_syntax	KEEP	0	0	never	external GREL contract (toLowercase, isBlank, facetCount, ...)
+forbid	http_mcp_wire	KEEP	0	0	never	HTTP paths, MCP tool names, serde JSON keys
+forbid	persisted_json	KEEP	0	0	never	PROJECT_ARCHIVE_*, OPFS sidecars, Operation serde tags
+forbid	sql_functions	KEEP	0	0	never	DuckDB SQL names incl. extensions/viaf-duckdb/
+stem	column	col	1807	0	internal	never c outside 5-line loops
+stem	columns	cols	388	0	internal	plural of col
+stem	import	imp	897	0	internal	private helpers/tests; keep pub import_*
+stem	facet	fct	810	0	internal	long internal names (fct_lbls)
+stem	history	hist	732	0	internal	hist_op, hist_rev
+stem	export	expt	657	0	internal	use expt (never exp) to avoid expr collision
+stem	project	proj	608	0	internal	proj_name, norm_proj
+stem	validate	vld	569	0	internal	never val (reserved for value)
+stem	error	err	557	0	internal	on_err, err_msg
+stem	numeric	num	467	0	internal	num_fct, num_buf
+stem	status	sts	447	0	internal	sts_err, sts_msg
+stem	value	val	428	0	internal	cell_val, new_vals
+stem	values	vals	0	0	internal	plural of val
+stem	capacity	cap	426	0	internal	est_cap, row_cap
+stem	count	cnt	410	0	internal	row_cnt, non_num_cnt
+stem	transform	xform	408	0	internal	xform_col, xform_opts
+stem	format	fmt	400	0	internal	fmt_kind, out_fmt
+stem	index	idx	389	0	internal	col_idx, row_idxs
+stem	indices	idxs	0	0	internal	plural of idx
+stem	reconciliation	recon	357	0	internal	already standard across refiners-core
+stem	expression	expr	0	0	internal	never exp
+stem	options	opts	214	0	internal	csv_opts, xform_opts
+stem	preview	prv	267	0	internal	never prev (reserved for previous)
+stem	previous	prev	0	0	internal	reserved strictly for previous
+stem	default	dfl	266	0	internal	dfl_opts
+stem	normalize	norm	0	0	internal	norm_proj, norm_id
+stem	config	cfg	0	0	internal	standard Rust idiom
+stem	directory	dir	0	0	internal	standard
+stem	delimiter	delim	0	0	internal	standard
+stem	identifier	id	0	0	internal	standard
+stem	length	len	0	0	internal	standard
+stem	maximum	max	0	0	internal	standard
+stem	minimum	min	0	0	internal	standard
+stem	message	msg	0	0	internal	standard
+stem	parameter	param	0	0	internal	standard
+stem	parameters	params	0	0	internal	standard
+stem	reference	ref_	0	0	internal	ref is a Rust keyword
+stem	request	req	0	0	internal	HTTP/MCP idiom
+stem	response	resp	0	0	internal	use resp when res means Result
+stem	revision	rev	0	0	internal	grid_rev
+stem	source	src	0	0	internal	src_col
+stem	string	txt	0	0	internal	str is primitive; use txt for display text
+stem	temporary	tmp	0	0	internal	standard
+stem	transpose	xpose	0	0	internal	xpose_rows_to_cols
+stem	with_options	w_opts	0	0	internal	internal wrappers
+stem	multi_valued	mv	0	0	internal	join_mv_cells, split_mv_cells
+stem	non_numeric	non_num	0	0	internal	non_num_cnt
+stem	representative	repr	93	1302	internal	local/internal field
+stem	persistence	persist	0	0	internal	PersistErr
+stem	button	btn	0	0	internal	BTN_PRI_CSS
+stem	label	lbl	0	0	internal	fct_lbl
+stem	labels	lbls	0	0	internal	val_lbls
+stem	duplicate	dup	0	0	internal	dedup.rs / views.rs
+stem	duplicates	dups	0	0	internal	plural of dup
+stem	benchmark	bench	0	0	internal	already standard
+stem	column_index	col_idx	0	0	internal	compound stem
+stem	out_of_bounds	oob	0	0	internal	ColOob, RowOob
+target	old_key_column_index	old_key_idx	100	2000	internal	saves ~900B
+target	parse_project_history_json	parse_hist_json	68	1768	public_alias	saves ~748B; alias if external callers exist
+target	status_is_error	sts_err	114	1710	internal	UI signal; saves ~912B
+target	key_column_index	key_idx	103	1648	internal	saves ~927B
+target	transform_column_with_options	xform_col_opts	48	1392	public_alias	saves ~720B; alias if external callers exist
+target	non_numeric_count	non_num_cnt	79	1343	check_serde	check serde/public struct fields first; saves ~474B
+target	rewrite_controls	rw_ctrl	77	1232	internal	private helper in grel.rs; saves ~693B
+target	history_invalid	hist_inv	79	1185	internal	private helper; saves ~553B
+target	assert_translate_error	assert_tr_err	51	1122	test_only	sparql.rs test helper; saves ~459B
+target	normalized_project_name	norm_proj	48	1104	internal	saves ~672B
+target	join_multi_valued_cells	join_mv_cells	43	989	public_alias	saves ~430B; alias if external callers exist
+target	transpose_rows_into_columns	xpose_rows_to_cols	36	972	public_alias	saves ~324B; alias if external callers exist
+target	APP_BUTTON_STYLE	BTN_PRI_CSS	80	1280	internal	UI const; saves ~400B
+target	ColumnIndexOutOfBounds	ColOob	207	4554	public_keep	public enum variant; saves ~3312B only if atomic
+target	ImportFormatKind	ImpFmt	263	4208	internal	state.rs enum; saves ~2630B

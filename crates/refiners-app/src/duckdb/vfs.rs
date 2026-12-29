@@ -174,15 +174,17 @@ pub async fn drop_vfs_file(vfs_path: &str) -> Result<(), DuckDbError> {
 mod tests {
     use super::*;
 
+    // opfs path validation accepts clean relative paths
     #[test]
-    fn opfs_path_validation_accepts_clean_relative_paths() {
+    fn opfs_path_vld_accepts_clean_relative() {
         assert_eq!(validate_opfs_path("file.csv"), Ok(()));
         assert_eq!(validate_opfs_path("uploads/batch/file.csv"), Ok(()));
         assert_eq!(validate_opfs_path("a/b/c/d.parquet"), Ok(()));
     }
 
+    // opfs path validation rejects unclean paths
     #[test]
-    fn opfs_path_validation_rejects_unclean_paths() {
+    fn opfs_path_vld_rej_unclean_paths() {
         assert_eq!(validate_opfs_path(""), Err(VfsError::EmptyPath));
         assert_eq!(validate_opfs_path("a\0b"), Err(VfsError::NulByteInPath));
         assert_eq!(validate_opfs_path("/abs.csv"), Err(VfsError::InvalidOpfsPath));
@@ -193,8 +195,9 @@ mod tests {
         assert_eq!(validate_opfs_path(".."), Err(VfsError::InvalidOpfsPath));
     }
 
+    // vfs path validation rejects only empty and nul
     #[test]
-    fn vfs_path_validation_rejects_only_empty_and_nul() {
+    fn vfs_path_vld_rej_only_emp_and_nul() {
         assert_eq!(validate_vfs_path("/file.csv"), Ok(()));
         // The absolute-path convention is documented, not enforced.
         assert_eq!(validate_vfs_path("file.csv"), Ok(()));
@@ -203,8 +206,9 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host stub validates then reports unavailable
     #[test]
-    fn host_stub_validates_then_reports_unavailable() {
+    fn host_stub_vld_then_reports_unavailable() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

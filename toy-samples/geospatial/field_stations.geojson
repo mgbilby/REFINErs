@@ -1,0 +1,127 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": "GS-001",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          -122.6784,
+          45.5152
+        ]
+      },
+      "properties": {
+        "name": "Cedar Ridge",
+        "region": "Pacific NW",
+        "elevation_m": 124.5,
+        "status": "active"
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "GS-002",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          -83.0458,
+          42.3314
+        ]
+      },
+      "properties": {
+        "name": "Marsh Point",
+        "region": "Great Lakes",
+        "elevation_m": 176.0,
+        "status": "active"
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "GS-003",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          -106.6504,
+          35.0844
+        ]
+      },
+      "properties": {
+        "name": "Red Mesa Station",
+        "region": "Southwest",
+        "elevation_m": 1619.0,
+        "status": "maintenance"
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "GS-004",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          -111.891,
+          40.7608
+        ]
+      },
+      "properties": {
+        "name": "Salt Flats North",
+        "region": "Intermountain",
+        "elevation_m": 1288.0,
+        "status": "active"
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "GS-005",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          -71.0589,
+          42.3601
+        ]
+      },
+      "properties": {
+        "name": "Harbor Buoy #4",
+        "region": "Atlantic",
+        "elevation_m": 0.0,
+        "status": "active"
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "GS-006",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -93.3,
+              44.9
+            ],
+            [
+              -93.2,
+              44.9
+            ],
+            [
+              -93.2,
+              45.0
+            ],
+            [
+              -93.3,
+              45.0
+            ],
+            [
+              -93.3,
+              44.9
+            ]
+          ]
+        ]
+      },
+      "properties": {
+        "name": "Pine Bluff Parcel",
+        "region": "Midwest",
+        "elevation_m": 253.0,
+        "status": "surveyed"
+      }
+    }
+  ]
+}

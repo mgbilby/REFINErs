@@ -204,15 +204,44 @@ fn cell_from_dto(dto: &CellDto) -> Result<CellValue, String> {
     }
 }
 
+fn scan_grid_extras(grid: &Grid) -> (bool, bool, bool, bool) {
+    let mut any_recon = false;
+    let mut any_ext_data = false;
+    let mut any_flagged = false;
+    let mut any_starred = false;
+    for row in grid.rows() {
+        if row.flagged() {
+            any_flagged = true;
+        }
+        if row.starred() {
+            any_starred = true;
+        }
+        if !any_recon || !any_ext_data {
+            for cell in row.cells() {
+                if !any_recon && cell.recon().is_some() {
+                    any_recon = true;
+                }
+                if !any_ext_data && cell.ext_data().is_some() {
+                    any_ext_data = true;
+                }
+                if any_recon && any_ext_data {
+                    break;
+                }
+            }
+        }
+        if any_recon && any_ext_data && any_flagged && any_starred {
+            break;
+        }
+    }
+    (any_recon, any_ext_data, any_flagged, any_starred)
+}
+
 /// Converts a `Grid` into its wire-format DTO using only refiners-core's
 /// public accessors. The recon and ext_data matrices are collected only
 /// when some cell carries the respective data, so grids without it
 /// omit those matrices from the serialized JSON.
 pub fn grid_to_dto(grid: &Grid) -> GridDto {
-    let any_recon = grid
-        .rows()
-        .iter()
-        .any(|row| row.cells().iter().any(|c| c.recon().is_some()));
+    let (any_recon, any_ext_data, any_flagged, any_starred) = scan_grid_extras(grid);
     let recon = if any_recon {
         Some(
             grid.rows()
@@ -228,10 +257,6 @@ pub fn grid_to_dto(grid: &Grid) -> GridDto {
     } else {
         None
     };
-    let any_ext_data = grid
-        .rows()
-        .iter()
-        .any(|row| row.cells().iter().any(|c| c.ext_data().is_some()));
     let ext_data = if any_ext_data {
         Some(
             grid.rows()
@@ -250,16 +275,8 @@ pub fn grid_to_dto(grid: &Grid) -> GridDto {
     // Per-row flagged/starred state: collected only when some row
     // carries it, so unflagged grids omit the `flagged`/`starred`
     // vectors (same principle as the recon/ext_data matrices).
-    let flagged = grid
-        .rows()
-        .iter()
-        .any(|row| row.flagged())
-        .then(|| grid.rows().iter().map(|row| row.flagged()).collect());
-    let starred = grid
-        .rows()
-        .iter()
-        .any(|row| row.starred())
-        .then(|| grid.rows().iter().map(|row| row.starred()).collect());
+    let flagged = any_flagged.then(|| grid.rows().iter().map(|row| row.flagged()).collect());
+    let starred = any_starred.then(|| grid.rows().iter().map(|row| row.starred()).collect());
     GridDto {
         columns: grid.column_model().names().to_vec(),
         key_column_index: grid.column_model().key_column_index(),
@@ -276,21 +293,7 @@ pub fn grid_to_dto(grid: &Grid) -> GridDto {
     }
 }
 
-/// Rebuilds a `Grid` from its wire-format DTO using only refiners-core's
-/// public constructors (`ColumnModel::new`, `Grid::with_rows`,
-/// `Row::new`, `Cell::new`, `CellValue` variants). Returns a
-/// human-readable error string on invalid input (bad mode, duplicate
-/// columns, row-width mismatch, out-of-range key column, invalid date
-/// cell, malformed recon or ext-data JSON, ...).
-///
-/// Untrusted input (e.g. OPFS-loaded JSON) is budget-checked before any
-/// grid is built: column count, row count, per-row width, and total
-/// cells reuse the importer's limits, every cell is validated, and the
-/// optional recon and ext_data matrices must match the row shape with
-/// every entry parsing via [`Recon::from_json`] /
-/// [`CellExtData::from_json`] (malicious JSON surfaces as a load error).
-/// The optional `flagged`/`starred` vectors must match the row count.
-pub fn grid_from_dto(dto: &GridDto) -> Result<Grid, String> {
+fn validate_grid_dto(dto: &GridDto) -> Result<(), String> {
     if dto.columns.len() > MAX_COLUMNS {
         return Err(format!(
             "{} columns exceed the {MAX_COLUMNS}-column budget",
@@ -378,50 +381,88 @@ pub fn grid_from_dto(dto: &GridDto) -> Result<Grid, String> {
             ));
         }
     }
+    Ok(())
+}
+
+fn cell_from_dto_owned(dto: CellDto) -> Result<CellValue, String> {
+    match dto {
+        CellDto::Null => Ok(CellValue::Null),
+        CellDto::String(s) => {
+            if s.len() > MAX_CELL_TEXT_BYTES {
+                return Err(format!(
+                    "string cell of {} bytes exceeds the {MAX_CELL_TEXT_BYTES}-byte cell text budget",
+                    s.len()
+                ));
+            }
+            Ok(CellValue::String(s))
+        }
+        CellDto::Number(n) => Ok(CellValue::Number(n)),
+        CellDto::Boolean(b) => Ok(CellValue::Boolean(b)),
+        CellDto::Date(d) => {
+            if d.len() > MAX_CELL_TEXT_BYTES {
+                return Err(format!(
+                    "date cell of {} bytes exceeds the {MAX_CELL_TEXT_BYTES}-byte cell text budget",
+                    d.len()
+                ));
+            }
+            CellValue::date(&d).map_err(|e| format!("invalid date cell: {e}"))
+        }
+        CellDto::Error(e) => {
+            if e.len() > MAX_CELL_TEXT_BYTES {
+                return Err(format!(
+                    "error cell of {} bytes exceeds the {MAX_CELL_TEXT_BYTES}-byte cell text budget",
+                    e.len()
+                ));
+            }
+            Ok(CellValue::Error(e))
+        }
+    }
+}
+
+/// Rebuilds a `Grid` from its wire-format DTO using only refiners-core's
+/// public constructors (`ColumnModel::new`, `Grid::with_rows`,
+/// `Row::new`, `Cell::new`, `CellValue` variants). Returns a
+/// human-readable error string on invalid input (bad mode, duplicate
+/// columns, row-width mismatch, out-of-range key column, invalid date
+/// cell, malformed recon or ext-data JSON, ...).
+///
+/// Untrusted input (e.g. OPFS-loaded JSON) is budget-checked before any
+/// grid is built: column count, row count, per-row width, and total
+/// cells reuse the importer's limits, every cell is validated, and the
+/// optional recon and ext_data matrices must match the row shape with
+/// every entry parsing via [`Recon::from_json`] /
+/// [`CellExtData::from_json`] (malicious JSON surfaces as a load error).
+/// The optional `flagged`/`starred` vectors must match the row count.
+pub fn grid_from_dto(dto: &GridDto) -> Result<Grid, String> {
+    validate_grid_dto(dto)?;
     let mut column_model = ColumnModel::new(dto.columns.clone()).map_err(|e| e.to_string())?;
     column_model
         .set_key_column_index(dto.key_column_index)
         .map_err(|e| e.to_string())?;
-    let mut rows: Vec<Row> = dto
-        .rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            r.iter()
-                .enumerate()
-                .map(|(j, cell_dto)| {
-                    let value = cell_from_dto(cell_dto).map_err(|e| format!("row {i}: {e}"))?;
-                    let mut cell = Cell::new(value);
-                    if let Some(recon_value) = dto
-                        .recon
-                        .as_ref()
-                        .and_then(|m| m.get(i))
-                        .and_then(|r| r.get(j))
-                        .and_then(|o| o.as_ref())
-                    {
-                        let recon = Recon::from_json(recon_value).map_err(|e| {
-                            format!("row {i} column {j}: invalid recon JSON: {e}")
-                        })?;
-                        cell.set_recon(Some(recon));
-                    }
-                    if let Some(ext_value) = dto
-                        .ext_data
-                        .as_ref()
-                        .and_then(|m| m.get(i))
-                        .and_then(|r| r.get(j))
-                        .and_then(|o| o.as_ref())
-                    {
-                        let ext = CellExtData::from_json(ext_value).map_err(|e| {
-                            format!("row {i} column {j}: invalid ext data JSON: {e}")
-                        })?;
-                        cell.set_ext_data(Some(ext));
-                    }
-                    Ok(cell)
-                })
-                .collect::<Result<Vec<Cell>, String>>()
-                .map(Row::new)
-        })
-        .collect::<Result<_, String>>()?;
+    let recon_matrix = dto.recon.as_deref();
+    let ext_matrix = dto.ext_data.as_deref();
+    let mut rows = Vec::with_capacity(dto.rows.len());
+    for (i, r) in dto.rows.iter().enumerate() {
+        let recon_row = recon_matrix.map(|m| &m[i]);
+        let ext_row = ext_matrix.map(|m| &m[i]);
+        let mut cells = Vec::with_capacity(r.len());
+        for (j, cell_dto) in r.iter().enumerate() {
+            let value = cell_from_dto(cell_dto).map_err(|e| format!("row {i}: {e}"))?;
+            let mut cell = Cell::new(value);
+            if let Some(recon_value) = recon_row.and_then(|rr| rr[j].as_ref()) {
+                let recon = Recon::from_json(recon_value)
+                    .map_err(|e| format!("row {i} column {j}: invalid recon JSON: {e}"))?;
+                cell.set_recon(Some(recon));
+            }
+            if let Some(ext_value) = ext_row.and_then(|er| er[j].as_ref()) {
+                let ext = CellExtData::from_json(ext_value)
+                    .map_err(|e| format!("row {i} column {j}: invalid ext data JSON: {e}"))?;
+                cell.set_ext_data(Some(ext));
+            }
+            cells.push(cell);
+        }
+        rows.push(Row::new(cells));
+    }
     // Apply the per-row flagged/starred state (lengths validated
     // above against dto.rows).
     if let Some(flags) = &dto.flagged {
@@ -443,6 +484,65 @@ pub fn grid_from_dto(dto: &GridDto) -> Result<Grid, String> {
     Ok(grid)
 }
 
+fn grid_from_dto_owned(dto: GridDto) -> Result<Grid, String> {
+    validate_grid_dto(&dto)?;
+    let GridDto {
+        columns,
+        key_column_index,
+        mode,
+        rows: dto_rows,
+        recon,
+        ext_data,
+        flagged,
+        starred,
+    } = dto;
+    let mut column_model = ColumnModel::new(columns).map_err(|e| e.to_string())?;
+    column_model
+        .set_key_column_index(key_column_index)
+        .map_err(|e| e.to_string())?;
+    let recon_matrix = recon.as_deref();
+    let ext_matrix = ext_data.as_deref();
+    let mut rows = Vec::with_capacity(dto_rows.len());
+    for (i, r) in dto_rows.into_iter().enumerate() {
+        let recon_row = recon_matrix.map(|m| &m[i]);
+        let ext_row = ext_matrix.map(|m| &m[i]);
+        let mut cells = Vec::with_capacity(r.len());
+        for (j, cell_dto) in r.into_iter().enumerate() {
+            let value = cell_from_dto_owned(cell_dto).map_err(|e| format!("row {i}: {e}"))?;
+            let mut cell = Cell::new(value);
+            if let Some(recon_value) = recon_row.and_then(|rr| rr[j].as_ref()) {
+                let recon = Recon::from_json(recon_value)
+                    .map_err(|e| format!("row {i} column {j}: invalid recon JSON: {e}"))?;
+                cell.set_recon(Some(recon));
+            }
+            if let Some(ext_value) = ext_row.and_then(|er| er[j].as_ref()) {
+                let ext = CellExtData::from_json(ext_value)
+                    .map_err(|e| format!("row {i} column {j}: invalid ext data JSON: {e}"))?;
+                cell.set_ext_data(Some(ext));
+            }
+            cells.push(cell);
+        }
+        rows.push(Row::new(cells));
+    }
+    if let Some(flags) = &flagged {
+        for (row, &is_flagged) in rows.iter_mut().zip(flags.iter()) {
+            row.set_flagged(is_flagged);
+        }
+    }
+    if let Some(flags) = &starred {
+        for (row, &is_starred) in rows.iter_mut().zip(flags.iter()) {
+            row.set_starred(is_starred);
+        }
+    }
+    let mut grid = Grid::with_rows(column_model, rows).map_err(|e| e.to_string())?;
+    match mode.as_str() {
+        "rows" => grid.set_mode(GridMode::Rows),
+        "records" => grid.set_mode(GridMode::Records),
+        other => return Err(format!("unknown grid mode: {other:?}")),
+    }
+    Ok(grid)
+}
+
 /// Parses a GridDto JSON string into a `Grid`. The input size is
 /// checked before deserializing so an oversized payload is rejected
 /// without allocating for it.
@@ -455,12 +555,208 @@ pub fn parse_grid(json: &str) -> Result<Grid, String> {
     }
     let dto: GridDto =
         serde_json::from_str(json).map_err(|e| format!("JSON parse error: {e}"))?;
-    grid_from_dto(&dto)
+    grid_from_dto_owned(dto)
+}
+
+const MAX_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
+
+/// Single-pass JSON string escaping matching `serde_json` compact output
+/// byte-for-byte (`\b`, `\f`, `\n`, `\r`, `\t`, `\"`, `\\`, and `\u00xx`
+/// for remaining control bytes `< 0x20`).
+fn push_serde_json_str(out: &mut Vec<u8>, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            b'\t' => b"\\t",
+            b'\n' => b"\\n",
+            0x0c => b"\\f",
+            b'\r' => b"\\r",
+            0x00..=0x1f => {
+                out.extend_from_slice(&bytes[start..i]);
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ]);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.extend_from_slice(&bytes[start..i]);
+        out.extend_from_slice(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+}
+
+#[inline]
+fn push_usize(out: &mut Vec<u8>, mut n: usize) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+fn push_cell_dto_json(out: &mut Vec<u8>, value: &CellValue) {
+    match value {
+        CellValue::Null => out.extend_from_slice(br#""null""#),
+        CellValue::String(s) => {
+            out.extend_from_slice(br#"{"string":""#);
+            push_serde_json_str(out, s);
+            out.extend_from_slice(br#""}"#);
+        }
+        CellValue::Number(n) => {
+            out.extend_from_slice(br#"{"number":"#);
+            // Delegate float formatting to serde_json so non-finite values
+            // become `null` and finite floats match byte-for-byte.
+            serde_json::to_writer(&mut *out, n).expect("f64 JSON serialization cannot fail");
+            out.push(b'}');
+        }
+        CellValue::Boolean(true) => out.extend_from_slice(br#"{"boolean":true}"#),
+        CellValue::Boolean(false) => out.extend_from_slice(br#"{"boolean":false}"#),
+        CellValue::Date(d) => {
+            out.extend_from_slice(br#"{"date":""#);
+            push_serde_json_str(out, d);
+            out.extend_from_slice(br#""}"#);
+        }
+        CellValue::Error(e) => {
+            out.extend_from_slice(br#"{"error":""#);
+            push_serde_json_str(out, e);
+            out.extend_from_slice(br#""}"#);
+        }
+    }
 }
 
 /// Serializes a `Grid` to its GridDto JSON string (compact).
 pub fn grid_json(grid: &Grid) -> String {
-    serde_json::to_string(&grid_to_dto(grid)).expect("GridDto serialization cannot fail")
+    let names = grid.column_model().names();
+    let rows = grid.rows();
+    let (any_recon, any_ext_data, any_flagged, any_starred) = scan_grid_extras(grid);
+
+    let col_bytes: usize = names.iter().map(|n| n.len().saturating_add(3)).sum();
+    let est = 64usize
+        .saturating_add(col_bytes)
+        .saturating_add(rows.len().saturating_mul(names.len().saturating_mul(16).saturating_add(3)))
+        .min(MAX_PREALLOC_BYTES);
+    let mut out = Vec::with_capacity(est);
+
+    out.extend_from_slice(br#"{"columns":["#);
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'"');
+        push_serde_json_str(&mut out, name);
+        out.push(b'"');
+    }
+    out.extend_from_slice(br#"],"key_column_index":"#);
+    push_usize(&mut out, grid.column_model().key_column_index());
+    out.extend_from_slice(br#","mode":""#);
+    out.extend_from_slice(mode_str(grid.mode()).as_bytes());
+    out.extend_from_slice(br#"","rows":["#);
+    for (ri, row) in rows.iter().enumerate() {
+        if ri > 0 {
+            out.push(b',');
+        }
+        out.push(b'[');
+        for (ci, cell) in row.cells().iter().enumerate() {
+            if ci > 0 {
+                out.push(b',');
+            }
+            push_cell_dto_json(&mut out, cell.value());
+        }
+        out.push(b']');
+    }
+    out.push(b']');
+
+    if any_recon {
+        out.extend_from_slice(br#","recon":["#);
+        for (ri, row) in rows.iter().enumerate() {
+            if ri > 0 {
+                out.push(b',');
+            }
+            out.push(b'[');
+            for (ci, cell) in row.cells().iter().enumerate() {
+                if ci > 0 {
+                    out.push(b',');
+                }
+                match cell.recon() {
+                    Some(r) => serde_json::to_writer(&mut out, &r.to_json())
+                        .expect("Recon JSON serialization cannot fail"),
+                    None => out.extend_from_slice(b"null"),
+                }
+            }
+            out.push(b']');
+        }
+        out.push(b']');
+    }
+
+    if any_ext_data {
+        out.extend_from_slice(br#","ext_data":["#);
+        for (ri, row) in rows.iter().enumerate() {
+            if ri > 0 {
+                out.push(b',');
+            }
+            out.push(b'[');
+            for (ci, cell) in row.cells().iter().enumerate() {
+                if ci > 0 {
+                    out.push(b',');
+                }
+                match cell.ext_data() {
+                    Some(ext) => serde_json::to_writer(&mut out, &ext.to_json())
+                        .expect("CellExtData JSON serialization cannot fail"),
+                    None => out.extend_from_slice(b"null"),
+                }
+            }
+            out.push(b']');
+        }
+        out.push(b']');
+    }
+
+    if any_flagged {
+        out.extend_from_slice(br#","flagged":["#);
+        for (ri, row) in rows.iter().enumerate() {
+            if ri > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(if row.flagged() { b"true" } else { b"false" });
+        }
+        out.push(b']');
+    }
+
+    if any_starred {
+        out.extend_from_slice(br#","starred":["#);
+        for (ri, row) in rows.iter().enumerate() {
+            if ri > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(if row.starred() { b"true" } else { b"false" });
+        }
+        out.push(b']');
+    }
+
+    out.push(b'}');
+    String::from_utf8(out).expect("GridDto serialization cannot fail")
 }
 
 // ---------------------------------------------------------------------------
@@ -511,18 +807,38 @@ pub fn demo_grid() -> Grid {
 
 /// Minimal JSON string escaping (sufficient for the demo data).
 fn escape_json_into(out: &mut String, s: &str) {
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                write!(out, "\\u{:04x}", c as u32).expect("writing to String cannot fail");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                out.push_str(&s[start..i]);
+                let buf = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ];
+                out.push_str(std::str::from_utf8(&buf).expect("ASCII escape sequence"));
+                start = i + 1;
+                continue;
             }
-            c => out.push(c),
-        }
+            _ => continue,
+        };
+        out.push_str(&s[start..i]);
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
 }
 
@@ -533,7 +849,7 @@ pub fn demo_summary_json() -> String {
     let records = grid.records();
     let key_idx = grid.column_model().key_column_index();
 
-    let mut s = String::new();
+    let mut s = String::with_capacity(512);
     s.push_str("{\"grid\":\"refiners-core wasm demo\"");
     write!(s, ",\"mode\":\"{}\"", mode_str(grid.mode()))
         .expect("writing to String cannot fail");
@@ -594,40 +910,57 @@ pub fn roundtrip_check(json: &str) -> i32 {
         Ok(g) => g,
         Err(_) => return -1,
     };
-    match serde_json::to_string(&grid_to_dto(&grid)) {
-        Ok(out) => {
-            if out == json {
-                1
-            } else {
-                0
-            }
-        }
-        Err(_) => -1,
+    if grid_json(&grid) == json {
+        1
+    } else {
+        0
     }
 }
 
 fn error_json(msg: &str) -> String {
-    serde_json::json!({ "error": msg }).to_string()
+    let mut out = Vec::with_capacity(msg.len().saturating_add(14));
+    out.extend_from_slice(br#"{"error":""#);
+    push_serde_json_str(&mut out, msg);
+    out.extend_from_slice(br#""}"#);
+    String::from_utf8(out).expect("error JSON is valid UTF-8")
 }
 
 /// Builds the small JSON summary of a grid: row/column/record counts,
 /// column names, mode, key column, and the first row's first cell.
 fn build_summary_json(grid: &Grid) -> String {
-    let first_cell = grid
-        .rows()
-        .first()
-        .and_then(|r| r.get(0))
-        .map(|c| cell_to_dto(c.value()));
-    serde_json::json!({
-        "row_count": grid.len(),
-        "column_count": grid.column_model().len(),
-        "columns": grid.column_model().names(),
-        "key_column_index": grid.column_model().key_column_index(),
-        "mode": mode_str(grid.mode()),
-        "record_count": grid.records().len(),
-        "first_row_first_cell": first_cell,
-    })
-    .to_string()
+    let names = grid.column_model().names();
+    let col_bytes: usize = names.iter().map(|n| n.len().saturating_add(3)).sum();
+    let mut out = Vec::with_capacity(160usize.saturating_add(col_bytes));
+
+    // Keys emitted in alphabetical order to match `serde_json::json!`
+    // (BTreeMap-backed without `preserve_order`).
+    out.extend_from_slice(br#"{"column_count":"#);
+    push_usize(&mut out, grid.column_model().len());
+    out.extend_from_slice(br#","columns":["#);
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'"');
+        push_serde_json_str(&mut out, name);
+        out.push(b'"');
+    }
+    out.extend_from_slice(br#"],"first_row_first_cell":"#);
+    match grid.rows().first().and_then(|r| r.get(0)) {
+        Some(cell) => push_cell_dto_json(&mut out, cell.value()),
+        None => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(br#","key_column_index":"#);
+    push_usize(&mut out, grid.column_model().key_column_index());
+    out.extend_from_slice(br#","mode":""#);
+    out.extend_from_slice(mode_str(grid.mode()).as_bytes());
+    out.extend_from_slice(br#"","record_count":"#);
+    push_usize(&mut out, grid.records().len());
+    out.extend_from_slice(br#","row_count":"#);
+    push_usize(&mut out, grid.len());
+    out.push(b'}');
+
+    String::from_utf8(out).expect("summary JSON is valid UTF-8")
 }
 
 /// Returns the JSON summary of the grid described by `json`, or an
@@ -962,8 +1295,9 @@ mod tests {
         assert_eq!(json, grid_json(&grid2));
     }
 
+    // dto roundtrip preserves mode and key column
     #[test]
-    fn dto_roundtrip_preserves_mode_and_key_column() {
+    fn dto_rt_keep_mode_and_key_col() {
         let mut grid = demo_grid();
         grid.set_mode(GridMode::Records);
         grid.column_model_mut().set_key_column_index(1).unwrap();
@@ -995,8 +1329,9 @@ mod tests {
         assert!(grid_from_dto(&dto).is_err());
     }
 
+    // parse grid reports parse and validation errors
     #[test]
-    fn parse_grid_reports_parse_and_validation_errors() {
+    fn parse_grid_reports_parse_and_vld_errs() {
         let err = parse_grid("this is not json {").unwrap_err();
         assert!(err.contains("JSON parse error"));
         // valid JSON, but not a valid GridDto
@@ -1047,22 +1382,25 @@ mod tests {
         assert!(err.contains("cell text budget"), "unexpected error: {err}");
     }
 
+    // roundtrip check returns 1 for valid input
     #[test]
-    fn roundtrip_check_returns_1_for_valid_input() {
+    fn rt_check_ret_1_for_valid_input() {
         let json = grid_json(&demo_grid());
         assert_eq!(roundtrip_check(&json), 1);
     }
 
+    // roundtrip check returns 0 for reformatted but equal json
     #[test]
-    fn roundtrip_check_returns_0_for_reformatted_but_equal_json() {
+    fn rt_check_ret_0_reformatted_but_equal() {
         // Same data, pretty-printed: parses and validates fine, but the
         // compact re-serialization differs byte-wise.
         let pretty = serde_json::to_string_pretty(&grid_to_dto(&demo_grid())).unwrap();
         assert_eq!(roundtrip_check(&pretty), 0);
     }
 
+    // roundtrip check returns minus 1 for garbage
     #[test]
-    fn roundtrip_check_returns_minus_1_for_garbage() {
+    fn rt_check_ret_minus_1_for_garbage() {
         assert_eq!(roundtrip_check("this is not json {"), -1);
         assert_eq!(roundtrip_check("{\"hello\":\"world\"}"), -1);
         assert_eq!(roundtrip_check(""), -1);
@@ -1170,8 +1508,9 @@ mod tests {
         assert_eq!(json, grid_json(&grid2));
     }
 
+    // grid json omits recon when no cell has it
     #[test]
-    fn grid_json_omits_recon_when_no_cell_has_it() {
+    fn grid_json_omits_recon_no_cell_has() {
         // Recon-free grids omit the recon matrix.
         let json = grid_json(&demo_grid());
         assert!(!json.contains("\"recon\""), "unexpected recon key: {json}");
@@ -1179,8 +1518,9 @@ mod tests {
         assert!(dto.recon.is_none());
     }
 
+    // older files without recon field still load
     #[test]
-    fn older_files_without_recon_field_still_load() {
+    fn older_files_wo_recon_field_still_load() {
         // A pre-recon saved file (no "recon" key) deserializes with the
         // field defaulting to None and loads fine.
         let json = grid_json(&demo_grid());
@@ -1189,8 +1529,9 @@ mod tests {
         assert!(grid_from_dto(&dto).is_ok());
     }
 
+    // grid json round trips flagged and starred rows
     #[test]
-    fn grid_json_round_trips_flagged_and_starred_rows() {
+    fn grid_json_round_trips_flagged_starred() {
         let mut grid = demo_grid();
         grid.row_mut(0).unwrap().set_flagged(true);
         grid.row_mut(2).unwrap().set_starred(true);
@@ -1216,8 +1557,9 @@ mod tests {
         );
     }
 
+    // grid json omits flagged and starred when no row has them
     #[test]
-    fn grid_json_omits_flagged_and_starred_when_no_row_has_them() {
+    fn grid_json_omits_flagged_starred_no_row() {
         // Unflagged grids omit the flagged/starred vectors.
         let json = grid_json(&demo_grid());
         assert!(!json.contains("\"flagged\""), "unexpected flagged: {json}");
@@ -1229,8 +1571,9 @@ mod tests {
         assert!(grid_from_dto(&dto).is_ok());
     }
 
+    // grid from dto rejects flag vector shape mismatch
     #[test]
-    fn grid_from_dto_rejects_flag_vector_shape_mismatch() {
+    fn grid_dto_rej_flag_vector_shape_mismatch() {
         let mut dto = grid_to_dto(&demo_grid());
         dto.flagged = Some(vec![true, false]); // 2 entries, expected 5
         let err = grid_from_dto(&dto).unwrap_err();
@@ -1242,8 +1585,9 @@ mod tests {
         assert!(err.contains("starred vector"), "unexpected error: {err}");
     }
 
+    // grid from dto rejects malicious recon json
     #[test]
-    fn grid_from_dto_rejects_malicious_recon_json() {
+    fn grid_from_dto_rej_malicious_recon_json() {
         // Error message together with a non-empty candidate list
         // violates OpenRefine's invariant.
         let mut dto = grid_to_dto(&demo_grid());
@@ -1272,8 +1616,9 @@ mod tests {
         assert!(grid_from_dto(&dto).unwrap_err().contains("recon"));
     }
 
+    // grid from dto rejects recon matrix shape mismatch
     #[test]
-    fn grid_from_dto_rejects_recon_matrix_shape_mismatch() {
+    fn grid_dto_rej_recon_matrix_shape_mismatch() {
         let mut dto = grid_to_dto(&demo_grid());
         dto.recon = Some(vec![vec![None; 3]]); // 1 row, expected 5
         let err = grid_from_dto(&dto).unwrap_err();
@@ -1287,8 +1632,9 @@ mod tests {
         assert!(err.contains("recon row 0"), "unexpected error: {err}");
     }
 
+    // parse grid surfaces recon errors end to end
     #[test]
-    fn parse_grid_surfaces_recon_errors_end_to_end() {
+    fn parse_grid_surfaces_recon_errs_end_end() {
         // Through the full JSON path (serde -> grid_from_dto), as an
         // OPFS-loaded file would arrive.
         let mut dto = grid_to_dto(&demo_grid());
@@ -1348,8 +1694,9 @@ mod tests {
         assert_eq!(json, grid_json(&grid2));
     }
 
+    // dto roundtrip preserves recon and ext data together
     #[test]
-    fn dto_roundtrip_preserves_recon_and_ext_data_together() {
+    fn dto_rt_keep_recon_and_ext_data_together() {
         let mut grid = ext_data_grid();
         grid.row_mut(1)
             .unwrap()
@@ -1363,8 +1710,9 @@ mod tests {
         assert!(grid2.row(1).unwrap().get(1).unwrap().recon().is_some());
     }
 
+    // grid json omits ext data when no cell has it
     #[test]
-    fn grid_json_omits_ext_data_when_no_cell_has_it() {
+    fn grid_json_omits_ext_data_no_cell_has() {
         // Ext-data-free grids omit the ext_data matrix.
         let json = grid_json(&demo_grid());
         assert!(
@@ -1375,8 +1723,9 @@ mod tests {
         assert!(dto.ext_data.is_none());
     }
 
+    // older files without ext data field still load
     #[test]
-    fn older_files_without_ext_data_field_still_load() {
+    fn older_files_wo_ext_data_field_still_load() {
         // A pre-ext-data saved file (no "ext_data" key) deserializes
         // with the field defaulting to None and loads fine.
         let json = grid_json(&demo_grid());
@@ -1385,8 +1734,9 @@ mod tests {
         assert!(grid_from_dto(&dto).is_ok());
     }
 
+    // ext data date values round trip as plain strings
     #[test]
-    fn ext_data_date_values_round_trip_as_plain_strings() {
+    fn ext_data_date_values_rt_as_plain_strings() {
         // Documented limitation: the ext-data JSON shape carries no
         // type tag, so a date value comes back as a plain string (the
         // re-serialized bytes are still identical).
@@ -1411,8 +1761,9 @@ mod tests {
         assert_eq!(json, grid_json(&grid2));
     }
 
+    // grid from dto rejects malicious ext data json
     #[test]
-    fn grid_from_dto_rejects_malicious_ext_data_json() {
+    fn grid_dto_rej_malicious_ext_data_json() {
         // Not an object at all.
         let mut dto = grid_to_dto(&demo_grid());
         let mut matrix = empty_ext_data_matrix();
@@ -1437,8 +1788,9 @@ mod tests {
         assert!(grid_from_dto(&dto).unwrap_err().contains("ext data"));
     }
 
+    // grid from dto rejects ext data matrix shape mismatch
     #[test]
-    fn grid_from_dto_rejects_ext_data_matrix_shape_mismatch() {
+    fn grid_dto_rej_ext_data_matrix_shape() {
         let mut dto = grid_to_dto(&demo_grid());
         dto.ext_data = Some(vec![vec![None; 3]]); // 1 row, expected 5
         let err = grid_from_dto(&dto).unwrap_err();
@@ -1452,8 +1804,9 @@ mod tests {
         assert!(err.contains("ext_data row 0"), "unexpected error: {err}");
     }
 
+    // parse grid surfaces ext data errors end to end
     #[test]
-    fn parse_grid_surfaces_ext_data_errors_end_to_end() {
+    fn parse_grid_surfaces_ext_data_errs_end() {
         // Through the full JSON path (serde -> grid_from_dto), as an
         // OPFS-loaded file would arrive.
         let mut dto = grid_to_dto(&demo_grid());

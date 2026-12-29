@@ -1,0 +1,50 @@
+[
+  {
+    "transect": "T-1",
+    "date": "2025-05-10",
+    "temp_c": 18.4,
+    "precip_mm": 0.0,
+    "wind_ms": 2.1,
+    "observer": "  M. Alvarez "
+  },
+  {
+    "transect": "T-2",
+    "date": "2025-05-11",
+    "temp_c": 16.9,
+    "precip_mm": 4.2,
+    "wind_ms": 3.8,
+    "observer": "m. alvarez"
+  },
+  {
+    "transect": "T-3",
+    "date": "2025-05-12",
+    "temp_c": 21.0,
+    "precip_mm": 0.0,
+    "wind_ms": 1.4,
+    "observer": "K. Mensah"
+  },
+  {
+    "transect": "T-4",
+    "date": "2025-05-13",
+    "temp_c": null,
+    "precip_mm": 1.5,
+    "wind_ms": 4.0,
+    "observer": "K. Mensah"
+  },
+  {
+    "transect": "T-5",
+    "date": "2025-05-14",
+    "temp_c": 19.3,
+    "precip_mm": 0.2,
+    "wind_ms": 2.6,
+    "observer": "S. Park"
+  },
+  {
+    "transect": "T-6",
+    "date": "2025-05-15",
+    "temp_c": 14.7,
+    "precip_mm": 11.8,
+    "wind_ms": 5.2,
+    "observer": "s. park"
+  }
+]

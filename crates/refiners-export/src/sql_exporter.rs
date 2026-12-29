@@ -38,6 +38,8 @@
 //! dialects.
 
 
+use std::fmt::Write as _;
+
 use refiners_core::{CellValue, Grid, Row};
 
 use crate::error::ExportError;
@@ -70,9 +72,64 @@ impl<'a> Default for SqlExportOptions<'a> {
     }
 }
 
+/// Appends a double-quoted SQL identifier directly to `out` in a single
+/// pass, doubling internal double quotes.
+fn push_escaped_identifier(out: &mut String, name: &str) {
+    out.push('"');
+    let bytes = name.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            if start < i {
+                out.push_str(&name[start..i]);
+            }
+            out.push_str("\"\"");
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&name[start..]);
+    }
+    out.push('"');
+}
+
+/// Appends a single-quoted SQL string literal directly to `out` in a
+/// single pass: doubles `'` and `\`, and rejects NUL bytes.
+fn push_escaped_literal(out: &mut String, text: &str) -> Result<(), ExportError> {
+    if text.as_bytes().contains(&0) {
+        return Err(ExportError::Sql(
+            "string literal contains a NUL byte, which SQL cannot represent".to_string(),
+        ));
+    }
+    out.push('\'');
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escaped: Option<&str> = match b {
+            b'\'' => Some("''"),
+            b'\\' => Some("\\\\"),
+            _ => None,
+        };
+        if let Some(esc) = escaped {
+            if start < i {
+                out.push_str(&text[start..i]);
+            }
+            out.push_str(esc);
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+    out.push('\'');
+    Ok(())
+}
+
 /// Double-quotes an SQL identifier, doubling internal double quotes.
 pub fn escape_identifier(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+    let mut out = String::with_capacity(name.len() + 2);
+    push_escaped_identifier(&mut out, name);
+    out
 }
 
 /// Single-quotes an SQL string literal (see the module docs for the
@@ -80,21 +137,8 @@ pub fn escape_identifier(name: &str) -> String {
 /// doubled (MySQL-style), and a NUL byte is rejected with
 /// [`ExportError::Sql`] because it cannot be represented in a literal.
 pub fn escape_literal(text: &str) -> Result<String, ExportError> {
-    if text.contains('\0') {
-        return Err(ExportError::Sql(
-            "string literal contains a NUL byte, which SQL cannot represent".to_string(),
-        ));
-    }
     let mut out = String::with_capacity(text.len() + 2);
-    out.push('\'');
-    for c in text.chars() {
-        match c {
-            '\'' => out.push_str("''"),
-            '\\' => out.push_str("\\\\"),
-            _ => out.push(c),
-        }
-    }
-    out.push('\'');
+    push_escaped_literal(&mut out, text)?;
     Ok(out)
 }
 
@@ -151,23 +195,27 @@ fn column_kind(rows: &[&Row], col: usize) -> ColumnKind {
     kind.unwrap_or(ColumnKind::Text)
 }
 
-/// Renders one cell as an SQL value literal.
-fn sql_value(value: &CellValue) -> Result<String, ExportError> {
-    Ok(match value {
-        CellValue::Null => "NULL".to_string(),
-        CellValue::String(s) => escape_literal(s)?,
-        CellValue::Number(n) if n.is_finite() => format!("{n}"),
-        CellValue::Number(_) => "NULL".to_string(),
-        CellValue::Boolean(b) => {
-            if *b {
-                "TRUE".to_string()
-            } else {
-                "FALSE".to_string()
-            }
+/// Appends one cell rendered as an SQL value literal directly into `out`,
+/// reusing `num_buf` for finite numbers.
+fn push_sql_value(
+    out: &mut String,
+    value: &CellValue,
+    num_buf: &mut String,
+) -> Result<(), ExportError> {
+    match value {
+        CellValue::Null => out.push_str("NULL"),
+        CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => {
+            push_escaped_literal(out, s)?;
         }
-        CellValue::Date(iso) => escape_literal(iso)?,
-        CellValue::Error(msg) => escape_literal(msg)?,
-    })
+        CellValue::Number(n) if n.is_finite() => {
+            num_buf.clear();
+            let _ = write!(num_buf, "{n}");
+            out.push_str(num_buf);
+        }
+        CellValue::Number(_) => out.push_str("NULL"),
+        CellValue::Boolean(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
+    }
+    Ok(())
 }
 
 /// Streams the grid (or the given row subset) as SQL statements to `out`,
@@ -181,40 +229,67 @@ pub fn export_sql_to_writer(
     let names = grid.column_model().names();
     let table = escape_identifier(&opts.table_name);
 
+    let mut column_list = String::with_capacity(names.len().saturating_mul(16));
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            column_list.push_str(", ");
+        }
+        push_escaped_identifier(&mut column_list, name);
+    }
+
+    let mut stmt_buf = String::with_capacity(
+        table
+            .len()
+            .saturating_add(column_list.len())
+            .saturating_add(names.len().saturating_mul(24))
+            .saturating_add(64),
+    );
+
     if opts.include_drop_table {
-        writeln!(out, "DROP TABLE IF EXISTS {table};")?;
+        stmt_buf.push_str("DROP TABLE IF EXISTS ");
+        stmt_buf.push_str(&table);
+        stmt_buf.push_str(";\n");
+        out.write_all(stmt_buf.as_bytes())?;
     }
 
     if opts.include_create_table {
-        let columns: Vec<String> = (0..names.len())
-            .map(|i| {
-                format!(
-                    "{} {}",
-                    escape_identifier(&names[i]),
-                    column_kind(&rows, i).sql_type()
-                )
-            })
-            .collect();
-        writeln!(out, "CREATE TABLE {table} ({});", columns.join(", "))?;
+        stmt_buf.clear();
+        stmt_buf.push_str("CREATE TABLE ");
+        stmt_buf.push_str(&table);
+        stmt_buf.push_str(" (");
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                stmt_buf.push_str(", ");
+            }
+            push_escaped_identifier(&mut stmt_buf, name);
+            stmt_buf.push(' ');
+            stmt_buf.push_str(column_kind(&rows, i).sql_type());
+        }
+        stmt_buf.push_str(");\n");
+        out.write_all(stmt_buf.as_bytes())?;
     }
 
-    let column_list = names
-        .iter()
-        .map(|n| escape_identifier(n))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut insert_prefix = String::with_capacity(
+        "INSERT INTO ".len() + table.len() + " (".len() + column_list.len() + ") VALUES (".len(),
+    );
+    insert_prefix.push_str("INSERT INTO ");
+    insert_prefix.push_str(&table);
+    insert_prefix.push_str(" (");
+    insert_prefix.push_str(&column_list);
+    insert_prefix.push_str(") VALUES (");
 
+    let mut num_buf = String::with_capacity(32);
     for row in &rows {
-        let values: Vec<String> = row
-            .cells()
-            .iter()
-            .map(|c| sql_value(c.value()))
-            .collect::<Result<_, _>>()?;
-        writeln!(
-            out,
-            "INSERT INTO {table} ({column_list}) VALUES ({});",
-            values.join(", ")
-        )?;
+        stmt_buf.clear();
+        stmt_buf.push_str(&insert_prefix);
+        for (i, cell) in row.cells().iter().enumerate() {
+            if i > 0 {
+                stmt_buf.push_str(", ");
+            }
+            push_sql_value(&mut stmt_buf, cell.value(), &mut num_buf)?;
+        }
+        stmt_buf.push_str(");\n");
+        out.write_all(stmt_buf.as_bytes())?;
     }
 
     Ok(())
@@ -304,8 +379,9 @@ mod tests {
         assert_eq!(escape_literal("C:\\temp").unwrap(), "'C:\\\\temp'");
     }
 
+    // backslash quote cannot terminate the literal
     #[test]
-    fn backslash_quote_cannot_terminate_the_literal() {
+    fn backslash_quote_cannot_terminate_literal() {
         // The classic MySQL injection: `\'` makes the backslash escape
         // the closing quote, so the rest of the value is parsed as SQL.
         // With backslashes doubled, every backslash is itself escaped
@@ -314,8 +390,9 @@ mod tests {
         assert_eq!(literal, "'x\\\\'' OR ''1''=''1'");
     }
 
+    // quote only injection is neutralized through export
     #[test]
-    fn quote_only_injection_is_neutralized_through_export() {
+    fn quote_injection_neutralized_through_expt() {
         let g = grid(
             &["a"],
             vec![vec![CellValue::string("' OR '1'='1")]],
@@ -324,8 +401,9 @@ mod tests {
         assert!(out.contains("VALUES (''' OR ''1''=''1');"));
     }
 
+    // backslash injection is neutralized through export
     #[test]
-    fn backslash_injection_is_neutralized_through_export() {
+    fn backslash_injection_neutralized_through() {
         let g = grid(
             &["a"],
             vec![vec![CellValue::string("x\\'; DROP TABLE t; --")]],
@@ -352,8 +430,9 @@ mod tests {
         ));
     }
 
+    // drop table option prepends a drop statement
     #[test]
-    fn drop_table_option_prepends_a_drop_statement() {
+    fn drop_table_opt_prepends_a_drop_statement() {
         let g = grid(&["a"], vec![]);
         let opts = SqlExportOptions {
             include_drop_table: true,
@@ -382,8 +461,9 @@ mod tests {
         assert!(out.contains("VALUES (NULL);"));
     }
 
+    // empty grid still creates the table with text columns
     #[test]
-    fn empty_grid_still_creates_the_table_with_text_columns() {
+    fn emp_grid_still_creates_table_text_cols() {
         let g = grid(&["a", "b"], vec![]);
         let out = export_sql(&g, &SqlExportOptions::default()).unwrap();
         assert_eq!(

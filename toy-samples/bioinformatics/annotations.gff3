@@ -1,0 +1,7 @@
+##gff-version 3
+chr1	synthetic	gene	1000	4500	.	+	.	ID=gene01;Name=ALPHA1;Note=demo%20gene
+chr1	synthetic	mRNA	1000	4500	.	+	.	ID=mrna01;Parent=gene01;Name=ALPHA1-001
+chr1	synthetic	exon	1000	1600	.	+	.	ID=exon01;Parent=mrna01
+chr1	synthetic	CDS	1200	1600	.	+	0	ID=cds01;Parent=mrna01
+chr7	synthetic	gene	55019017	55211628	.	+	.	ID=gene02;Name=EGFR_DEMO
+chr17	synthetic	gene	7668421	7687490	.	-	.	ID=gene03;Name=TP53_DEMO

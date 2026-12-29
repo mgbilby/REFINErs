@@ -28,8 +28,10 @@
 use crate::cell::Cell;
 use crate::error::RefineError;
 use crate::grid::Grid;
+use crate::row::Row;
 use crate::transforms::unique_column_name;
 use crate::value::CellValue;
+use std::fmt::Write;
 
 /// Parameters for [`merge_columns`].
 #[derive(Clone, Debug)]
@@ -88,55 +90,101 @@ pub fn merge_columns(
         }
     }
 
-    // Sort a copy of the column indices for deterministic insertion.
-    let mut sorted_cols = params.columns.clone();
-    sorted_cols.sort_unstable();
-    // Insert after the last source column so original columns stay in place.
-    let insert_at = sorted_cols[sorted_cols.len() - 1] + 1;
+    // Insert after the last (highest-index) source column so original columns stay in place.
+    let insert_at = params
+        .columns
+        .iter()
+        .copied()
+        .max()
+        .expect("at least two columns checked above")
+        + 1;
 
-    // Compute the output column name. Since insertion happens before
+    // Build the output column model. Since insertion happens before
     // source removal, the name must not collide with ANY existing
     // column (including sources that will later be removed).
-    let taken: Vec<String> = grid.column_model().names().to_vec();
-    let output_name = unique_column_name(&params.output_column_name, &taken);
+    let mut out_cm = grid.column_model().clone();
+    let output_name = unique_column_name(&params.output_column_name, out_cm.names());
+    out_cm.insert_column(insert_at, &output_name)?;
 
-    // Build the merged cell values for each row.
-    let merged_cells: Vec<Cell> = grid
-        .rows()
-        .iter()
-        .map(|row| {
-            let parts: Vec<String> = params
-                .columns
-                .iter()
-                .map(|&col| {
-                    match row.get(col).map(|c| c.value()) {
-                        Some(CellValue::Null) | None => String::new(),
-                        Some(other) => other.to_string(),
-                    }
-                })
-                .collect();
-            Cell::new(CellValue::String(parts.join(&params.delimiter)))
-        })
-        .collect();
-
-    let mut result = grid.clone();
-
-    // Insert the merged column after the last source column (insert_at
-    // computed above), so original columns stay in place.
-    result.insert_column_cells(insert_at, &output_name, merged_cells)?;
-
-    // Remove source columns if requested. Since the merged column was
-    // inserted after all source columns, source indices are unchanged.
-    // Remove in descending order to avoid index shifts during removal.
-    if params.remove_sources {
+    let mut removed_mask: Vec<bool> = Vec::new();
+    let new_width = if params.remove_sources {
         let mut remove_indices: Vec<usize> = params.columns.clone();
         remove_indices.sort_unstable_by(|a, b| b.cmp(a));
         remove_indices.dedup();
-        for idx in remove_indices {
-            result.remove_column(idx)?;
+        removed_mask = vec![false; insert_at];
+        for &idx in &remove_indices {
+            removed_mask[idx] = true;
+            out_cm.remove_column(idx)?;
         }
+        width + 1 - remove_indices.len()
+    } else {
+        width + 1
+    };
+
+    let delim = params.delimiter.as_str();
+    let delim_total_len = delim.len() * (params.columns.len() - 1);
+    let rows = grid.rows();
+    let mut out_rows: Vec<Row> = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        let src_cells = row.cells();
+
+        // Pre-compute total byte capacity across merged columns and delimiters
+        // to allocate once per row without repeated reallocations.
+        let mut cap = delim_total_len;
+        for &col in &params.columns {
+            if let Some(cell) = row.get(col) {
+                cap += match cell.value() {
+                    CellValue::Null => 0,
+                    CellValue::String(s) => s.len(),
+                    CellValue::Date(d) => d.len(),
+                    CellValue::Error(e) => e.len(),
+                    CellValue::Boolean(b) => if *b { 4 } else { 5 },
+                    CellValue::Number(_) => 24,
+                };
+            }
+        }
+
+        let mut merged = String::with_capacity(cap);
+        for (i, &col) in params.columns.iter().enumerate() {
+            if i > 0 {
+                merged.push_str(delim);
+            }
+            if let Some(cell) = row.get(col) {
+                match cell.value() {
+                    CellValue::Null => {}
+                    CellValue::String(s) => merged.push_str(s),
+                    CellValue::Date(d) => merged.push_str(d),
+                    CellValue::Error(e) => merged.push_str(e),
+                    CellValue::Boolean(b) => merged.push_str(if *b { "true" } else { "false" }),
+                    CellValue::Number(n) => {
+                        let _ = write!(&mut merged, "{n}");
+                    }
+                }
+            }
+        }
+
+        let mut new_cells: Vec<Cell> = Vec::with_capacity(new_width);
+        if params.remove_sources {
+            for (idx, cell) in src_cells[..insert_at].iter().enumerate() {
+                if !removed_mask[idx] {
+                    new_cells.push(cell.clone());
+                }
+            }
+        } else {
+            new_cells.extend(src_cells[..insert_at].iter().cloned());
+        }
+        new_cells.push(Cell::new(CellValue::String(merged)));
+        new_cells.extend(src_cells[insert_at..].iter().cloned());
+
+        let mut new_row = Row::new(new_cells);
+        new_row.set_flagged(row.flagged());
+        new_row.set_starred(row.starred());
+        out_rows.push(new_row);
     }
 
+    let mut result = Grid::with_rows(out_cm, out_rows)?;
+    result.set_mode(grid.mode());
     Ok(result)
 }
 
@@ -295,8 +343,9 @@ mod tests {
         );
     }
 
+    // merge output name collision disambiguated
     #[test]
-    fn merge_output_name_collision_disambiguated() {
+    fn merge_output_name_collision() {
         let grid = make_grid(
             &["a", "b", "merged"],
             vec![vec![
@@ -383,8 +432,9 @@ mod tests {
         }
     }
 
+    // merge remove sources output name disambiguated
     #[test]
-    fn merge_remove_sources_output_name_disambiguated() {
+    fn merge_remove_sources_output_name() {
         let grid = make_grid(
             &["first", "last"],
             vec![vec![CellValue::string("Alice"), CellValue::string("Smith")]],

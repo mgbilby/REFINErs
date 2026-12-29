@@ -1,0 +1,9 @@
+obs_id	target	filter	exposure_s	airmass	seeing_arcsec	obs_date
+OB-101	Vega	V	12.5	1.08	1.1	2025-05-01
+OB-102	  vega 	B	15.0	1.09	1.2	2025-05-01
+OB-103	M31	R	300	1.35	1.4	2025-05-02
+OB-104	NGC 224	R	300	1.34		2025-05-02
+OB-105	M42	Ha	600	1.42	1.5	2025-05-03
+OB-106	Sirius	V	2.0	1.65	1.8	2025-05-04
+OB-107	Betelgeuse	I	5.0	1.22	1.3	2025-05-05
+OB-108	Crab Nebula	OIII	900	1.18	1.2	2025-05-06

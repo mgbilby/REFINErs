@@ -107,12 +107,12 @@ pub fn fill_empty(grid: &Grid, params: &FillParams) -> Result<FillResult, Refine
     let blank_empty = params.treat_blank_strings_as_empty;
     let rows = grid.rows();
 
-    let mut result = grid.clone();
     let mut filled = 0;
     let mut unfilled = 0;
 
-    match &params.strategy {
+    let result = match &params.strategy {
         FillStrategy::Constant(value) => {
+            let mut result = grid.clone();
             for (row_idx, row) in rows.iter().enumerate() {
                 let cell_val = row
                     .get(params.column)
@@ -128,17 +128,19 @@ pub fn fill_empty(grid: &Grid, params: &FillParams) -> Result<FillResult, Refine
                     filled += 1;
                 }
             }
+            result
         }
 
         FillStrategy::FillDown => {
-            let mut last_valid: Option<CellValue> = None;
+            let mut result = grid.clone();
+            let mut last_valid: Option<&CellValue> = None;
             for (row_idx, row) in rows.iter().enumerate() {
                 let cell_val = row
                     .get(params.column)
                     .expect("row width invariant")
                     .value();
                 if is_empty(cell_val, blank_empty) {
-                    if let Some(ref v) = last_valid {
+                    if let Some(v) = last_valid {
                         let cell = result
                             .row_mut(row_idx)
                             .expect("row index invariant")
@@ -150,20 +152,22 @@ pub fn fill_empty(grid: &Grid, params: &FillParams) -> Result<FillResult, Refine
                         unfilled += 1;
                     }
                 } else {
-                    last_valid = Some(cell_val.clone());
+                    last_valid = Some(cell_val);
                 }
             }
+            result
         }
 
         FillStrategy::FillUp => {
-            let mut next_valid: Option<CellValue> = None;
+            let mut result = grid.clone();
+            let mut next_valid: Option<&CellValue> = None;
             for (row_idx, row) in rows.iter().enumerate().rev() {
                 let cell_val = row
                     .get(params.column)
                     .expect("row width invariant")
                     .value();
                 if is_empty(cell_val, blank_empty) {
-                    if let Some(ref v) = next_valid {
+                    if let Some(v) = next_valid {
                         let cell = result
                             .row_mut(row_idx)
                             .expect("row index invariant")
@@ -175,20 +179,19 @@ pub fn fill_empty(grid: &Grid, params: &FillParams) -> Result<FillResult, Refine
                         unfilled += 1;
                     }
                 } else {
-                    next_valid = Some(cell_val.clone());
+                    next_valid = Some(cell_val);
                 }
             }
+            result
         }
 
         FillStrategy::Interpolate => {
-            // Collect numeric values and their row indices.
-            let mut numeric: Vec<(usize, f64)> = Vec::new();
+            // Collect numeric values and their row indices (pre-sized).
+            let mut numeric: Vec<(usize, f64)> = Vec::with_capacity(rows.len());
             for (row_idx, row) in rows.iter().enumerate() {
                 let cell_val = row.get(params.column).expect("row width invariant").value();
-                if !is_empty(cell_val, blank_empty) {
-                    if let CellValue::Number(f) = cell_val {
-                        numeric.push((row_idx, *f));
-                    }
+                if let CellValue::Number(f) = cell_val {
+                    numeric.push((row_idx, *f));
                 }
             }
 
@@ -198,6 +201,8 @@ pub fn fill_empty(grid: &Grid, params: &FillParams) -> Result<FillResult, Refine
                 ));
             }
 
+            let mut result = grid.clone();
+            let mut pos = 0usize;
             for (row_idx, row) in rows.iter().enumerate() {
                 let cell_val = row
                     .get(params.column)
@@ -207,9 +212,16 @@ pub fn fill_empty(grid: &Grid, params: &FillParams) -> Result<FillResult, Refine
                     continue;
                 }
 
-                // Find bounding numeric values.
-                let before = numeric.iter().rev().find(|(idx, _)| *idx < row_idx);
-                let after = numeric.iter().find(|(idx, _)| *idx > row_idx);
+                // Advance cursor through sorted numeric indices in O(N) total.
+                while pos < numeric.len() && numeric[pos].0 < row_idx {
+                    pos += 1;
+                }
+                let before = if pos > 0 { Some(&numeric[pos - 1]) } else { None };
+                let after = if pos < numeric.len() {
+                    Some(&numeric[pos])
+                } else {
+                    None
+                };
 
                 let fill_value = match (before, after) {
                     (Some((bi, bv)), Some((ai, av))) => {
@@ -234,16 +246,15 @@ pub fn fill_empty(grid: &Grid, params: &FillParams) -> Result<FillResult, Refine
                     None => unfilled += 1,
                 }
             }
+            result
         }
 
         FillStrategy::ColumnMean | FillStrategy::ColumnMedian => {
-            let mut numbers: Vec<f64> = Vec::new();
+            let mut numbers: Vec<f64> = Vec::with_capacity(rows.len());
             for row in rows {
                 let cell_val = row.get(params.column).expect("row width invariant").value();
-                if !is_empty(cell_val, blank_empty) {
-                    if let CellValue::Number(f) = cell_val {
-                        numbers.push(*f);
-                    }
+                if let CellValue::Number(f) = cell_val {
+                    numbers.push(*f);
                 }
             }
 
@@ -253,23 +264,21 @@ pub fn fill_empty(grid: &Grid, params: &FillParams) -> Result<FillResult, Refine
                 ));
             }
 
-            let fill_value = match params.strategy {
-                FillStrategy::ColumnMean => {
-                    CellValue::Number(numbers.iter().sum::<f64>() / numbers.len() as f64)
-                }
+            let fill_num = match params.strategy {
+                FillStrategy::ColumnMean => numbers.iter().sum::<f64>() / numbers.len() as f64,
                 FillStrategy::ColumnMedian => {
-                    let mut sorted = numbers.clone();
-                    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                    let mid = sorted.len() / 2;
-                    if sorted.len().is_multiple_of(2) {
-                        CellValue::Number((sorted[mid - 1] + sorted[mid]) / 2.0)
+                    numbers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let mid = numbers.len() / 2;
+                    if numbers.len().is_multiple_of(2) {
+                        (numbers[mid - 1] + numbers[mid]) / 2.0
                     } else {
-                        CellValue::Number(sorted[mid])
+                        numbers[mid]
                     }
                 }
                 _ => unreachable!(),
             };
 
+            let mut result = grid.clone();
             for (row_idx, row) in rows.iter().enumerate() {
                 let cell_val = row
                     .get(params.column)
@@ -281,12 +290,13 @@ pub fn fill_empty(grid: &Grid, params: &FillParams) -> Result<FillResult, Refine
                         .expect("row index invariant")
                         .get_mut(params.column)
                         .expect("row width invariant");
-                    *cell = Cell::new(fill_value.clone());
+                    *cell = Cell::new(CellValue::Number(fill_num));
                     filled += 1;
                 }
             }
+            result
         }
-    }
+    };
 
     Ok(FillResult {
         grid: result,
@@ -611,8 +621,9 @@ mod tests {
         assert_eq!(result.filled, 2);
     }
 
+    // fill blank strings not empty when disabled
     #[test]
-    fn fill_blank_strings_not_empty_when_disabled() {
+    fn fill_blank_txts_not_emp_when_disabled() {
         let grid = make_grid(
             &["val"],
             vec![vec![CellValue::string("  ")], vec![CellValue::Null]],

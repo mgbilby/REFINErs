@@ -195,8 +195,9 @@ mod tests {
             .status()
     }
 
+    // tokens are random and non loopback binds are rejected
     #[test]
-    fn tokens_are_random_and_non_loopback_binds_are_rejected() {
+    fn tokens_random_non_loopback_binds_rej() {
         let first = auth();
         let second = auth();
         assert_eq!(first.token().len(), 64);
@@ -205,8 +206,9 @@ mod tests {
         assert!(AuthState::new("192.0.2.1:3333".parse().unwrap()).is_err());
     }
 
+    // authentication checks token host and origin
     #[tokio::test]
-    async fn authentication_checks_token_host_and_origin() {
+    async fn authentication_checks_token_host_origin() {
         let auth = auth();
         assert_eq!(
             request(auth.clone(), "127.0.0.1:3333", None, None).await,

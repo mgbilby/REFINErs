@@ -88,6 +88,7 @@
 
 use std::fmt;
 
+use refiners_core::Grid;
 use refiners_export::sql_exporter::escape_identifier;
 
 use super::DuckDbError;
@@ -247,7 +248,10 @@ pub fn cross_column_search_sql(
     // One literal: '%' + escaped pattern + '%', single-quote-doubled.
     // Plain literals do not process backslashes, so the LIKE escapes
     // reach the matcher intact (CLI-validated).
-    let pattern_sql = super::escape_literal(&format!("%{escaped}%"));
+    let mut pattern_sql = String::with_capacity(escaped.len() + 4);
+    pattern_sql.push_str("'%");
+    super::write_escaped_literal_body(&mut pattern_sql, &escaped);
+    pattern_sql.push_str("%'");
     let table_sql = escape_identifier(table);
     let mut selects = Vec::with_capacity(column_count);
     for i in 0..column_count {
@@ -287,8 +291,8 @@ fn plan_err(err: SearchError) -> DuckDbError {
 /// Parse with [`parse_search_results`].
 ///
 /// Freshness: like every executor in this module, the caller must have
-/// loaded the current grid first (see [`super::load_grid_batched`]) —
-/// this function does not reload.
+/// loaded the current grid first (see [`super::ensure_grid_loaded`] or
+/// [`super::load_grid_batched`]) — this function does not reload.
 ///
 /// Host targets: plans and validates, then reports
 /// [`DuckDbError::Unavailable`] (planning errors surface first).
@@ -312,6 +316,32 @@ pub async fn cross_column_search_json(
     let sql = cross_column_search_sql(table, column_count, pattern).map_err(plan_err)?;
     validate_generated(&sql)?;
     Err(DuckDbError::Unavailable)
+}
+
+/// Cache-aware wrapper over [`cross_column_search_json`]: validates the
+/// search statement first (so bad inputs never trigger a grid load),
+/// ensures `table` is fresh via [`super::ensure_grid_loaded`] (zero
+/// copy on cache hits), then runs the cross-column search.
+pub async fn cross_column_search_cached_json(
+    grid: &Grid,
+    table: &str,
+    rev: u64,
+    pattern: &str,
+) -> Result<String, DuckDbError> {
+    let col_count = grid.column_model().names().len();
+    let sql = cross_column_search_sql(table, col_count, pattern).map_err(plan_err)?;
+    super::validate_query(&sql).map_err(DuckDbError::InvalidSql)?;
+    super::ensure_grid_loaded(grid, table, rev)
+        .await
+        .map_err(super::pushdown_to_duckdb_err)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        bindings::query(&sql).await.map_err(DuckDbError::Failed)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(DuckDbError::Unavailable)
+    }
 }
 
 // ----- result parsing (authoritative, pure, host-tested) -----
@@ -492,8 +522,8 @@ pub fn numeric_range_search_sql(
 /// shadow value). Parse with [`parse_search_results`].
 ///
 /// Freshness: like every executor in this module, the caller must have
-/// loaded the current grid first (see [`super::load_grid_batched`]) —
-/// this function does not reload.
+/// loaded the current grid first (see [`super::ensure_grid_loaded`] or
+/// [`super::load_grid_batched`]) — this function does not reload.
 ///
 /// Host targets: plans and validates, then reports
 /// [`DuckDbError::Unavailable`] (planning errors surface first).
@@ -521,14 +551,42 @@ pub async fn numeric_range_search_json(
     Err(DuckDbError::Unavailable)
 }
 
+/// Cache-aware wrapper over [`numeric_range_search_json`]: validates
+/// the range query first (so bad bounds never trigger a grid load),
+/// ensures `table` is fresh via [`super::ensure_grid_loaded`] (zero
+/// copy on cache hits), then runs the numeric range search.
+pub async fn numeric_range_search_cached_json(
+    grid: &Grid,
+    table: &str,
+    rev: u64,
+    lo: f64,
+    hi: f64,
+) -> Result<String, DuckDbError> {
+    let col_count = grid.column_model().names().len();
+    let sql = numeric_range_search_sql(table, col_count, lo, hi).map_err(plan_err)?;
+    super::validate_query(&sql).map_err(DuckDbError::InvalidSql)?;
+    super::ensure_grid_loaded(grid, table, rev)
+        .await
+        .map_err(super::pushdown_to_duckdb_err)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        bindings::query(&sql).await.map_err(DuckDbError::Failed)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(DuckDbError::Unavailable)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // ----- LIKE escaping (pure) -----
 
+    // escape like pattern escapes wildcards and escape char
     #[test]
-    fn escape_like_pattern_escapes_wildcards_and_escape_char() {
+    fn esc_like_pattern_escapes_wildcards_esc() {
         assert_eq!(escape_like_pattern("paris").unwrap(), "paris");
         assert_eq!(escape_like_pattern("50%").unwrap(), "50\\%");
         assert_eq!(escape_like_pattern("a_b").unwrap(), "a\\_b");
@@ -543,8 +601,9 @@ mod tests {
 
     // ----- exact generator shapes (CLI-validated, s17a–s17c.sql) -----
 
+    // multi column shape matches cli validated sql
     #[test]
-    fn multi_column_shape_matches_cli_validated_sql() {
+    fn multi_col_shape_match_cli_validated_sql() {
         let sql = cross_column_search_sql("t", 2, "paris").unwrap();
         assert_eq!(
             sql,
@@ -552,8 +611,9 @@ mod tests {
         );
     }
 
+    // single column shape matches cli validated sql
     #[test]
-    fn single_column_shape_matches_cli_validated_sql() {
+    fn single_col_shape_match_cli_validated_sql() {
         let sql = cross_column_search_sql("t", 1, "it's").unwrap();
         assert_eq!(
             sql,
@@ -561,8 +621,9 @@ mod tests {
         );
     }
 
+    // wildcard pattern is escaped in the literal
     #[test]
-    fn wildcard_pattern_is_escaped_in_the_literal() {
+    fn wildcard_pattern_is_esc_in_the_literal() {
         let sql = cross_column_search_sql("t", 1, "50%_\\").unwrap();
         // The literal body is %50\%\_\\% — wildcards and the escape
         // char escaped, wrapped in %…%, single quotes doubled by
@@ -597,8 +658,9 @@ mod tests {
     // ----- host stub -----
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host stub validates then reports unavailable
     #[test]
-    fn host_stub_validates_then_reports_unavailable() {
+    fn host_stub_vld_then_reports_unavailable() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -646,8 +708,9 @@ mod tests {
         assert_eq!(parse_search_results("[]").unwrap(), vec![]);
     }
 
+    // parse rejects malformed and non array json
     #[test]
-    fn parse_rejects_malformed_and_non_array_json() {
+    fn parse_rej_malformed_and_non_array_json() {
         assert!(matches!(
             parse_search_results("not json"),
             Err(SearchError::InvalidJson(_))
@@ -721,8 +784,9 @@ mod tests {
         );
     }
 
+    // parse enforces strictly increasing row major order
     #[test]
-    fn parse_enforces_strictly_increasing_row_major_order() {
+    fn parse_enforces_strictly_increasing_row() {
         // Row decreases.
         assert_eq!(
             parse_search_results(
@@ -781,8 +845,9 @@ mod tests {
 
     // ----- numeric_range_search_sql shapes (CLI-validated, s18a.sql) -----
 
+    // numeric range multi column shape matches cli validated sql
     #[test]
-    fn numeric_range_multi_column_shape_matches_cli_validated_sql() {
+    fn num_range_multi_col_shape_match_cli() {
         let sql = numeric_range_search_sql("t", 2, 1.5, 3.0).unwrap();
         assert_eq!(
             sql,
@@ -790,8 +855,9 @@ mod tests {
         );
     }
 
+    // numeric range single column shape and debug float formatting
     #[test]
-    fn numeric_range_single_column_shape_and_debug_float_formatting() {
+    fn num_range_single_col_shape_debug_float() {
         // Debug formatting round-trips: 3.0 renders "3.0", -0.0
         // renders "-0.0", large/small magnitudes use exponent form —
         // all parse as DOUBLE on the engine (CLI-validated).
@@ -804,8 +870,9 @@ mod tests {
         assert!(sql.contains("FROM \"my table\" WHERE \"c0__num\" BETWEEN 5e-324 AND 2.5"));
     }
 
+    // numeric range rejects invalid inputs fail fast
     #[test]
-    fn numeric_range_rejects_invalid_inputs_fail_fast() {
+    fn num_range_rej_inv_inputs_fail_fast() {
         assert_eq!(
             numeric_range_search_sql("", 1, 0.0, 1.0),
             Err(SearchError::EmptyTableName)
@@ -841,8 +908,9 @@ mod tests {
     // ----- numeric-range host stub -----
 
     #[cfg(not(target_arch = "wasm32"))]
+    // numeric range host stub validates then reports unavailable
     #[test]
-    fn numeric_range_host_stub_validates_then_reports_unavailable() {
+    fn num_range_host_stub_vld_then_reports() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -872,6 +940,57 @@ mod tests {
                 assert!(message.contains("inverted"));
             }
             other => panic!("expected planning Failed error, got {other:?}"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    // cached search helpers validate before loading
+    #[test]
+    fn cached_search_helpers_vld_pre_loading() {
+        use refiners_core::{CellValue, ColumnModel, Row};
+        use std::future::Future;
+
+        let cm = ColumnModel::new(vec!["name".to_string(), "score".to_string()]).unwrap();
+        let grid = Grid::with_rows(
+            cm,
+            vec![Row::from_values(vec![
+                CellValue::string("paris"),
+                CellValue::number(2.0),
+            ])],
+        )
+        .unwrap();
+        let table = "search_cached_host_test";
+        super::super::invalidate_table(table);
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        // Planning errors surface before any load attempt.
+        let mut bad_text = std::pin::pin!(cross_column_search_cached_json(&grid, table, 1, ""));
+        match bad_text.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(DuckDbError::Failed(msg))) => {
+                assert!(msg.contains("search planning failed"));
+            }
+            other => panic!("expected planning error, got {other:?}"),
+        }
+        let mut bad_num = std::pin::pin!(numeric_range_search_cached_json(&grid, table, 1, 5.0, 1.0));
+        match bad_num.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(DuckDbError::Failed(msg))) => {
+                assert!(msg.contains("inverted"));
+            }
+            other => panic!("expected range planning error, got {other:?}"),
+        }
+
+        // Valid calls on cold cache attempt load -> Unavailable on host.
+        let mut text = std::pin::pin!(cross_column_search_cached_json(&grid, table, 1, "paris"));
+        match text.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(DuckDbError::Unavailable)) => {}
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        let mut num = std::pin::pin!(numeric_range_search_cached_json(&grid, table, 1, 1.0, 3.0));
+        match num.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(DuckDbError::Unavailable)) => {}
+            other => panic!("expected Unavailable, got {other:?}"),
         }
     }
 }

@@ -3,6 +3,13 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <!-- Security headers: emit HTTP Content-Security-Policy (including
+         frame-ancestors 'none'), X-Frame-Options: DENY, and
+         X-Content-Type-Options: nosniff from your reverse proxy or static
+         host. A <meta http-equiv="Content-Security-Policy"> tag is omitted
+         here because browsers ignore frame-ancestors in <meta> and a meta
+         policy can break Trunk's generated inline loader. -->
     <title>REFINErs</title>
     <!-- PWA: installable + offline app shell (sw.js caches the shell;
          see the caching strategy documented at the top of sw.js). -->

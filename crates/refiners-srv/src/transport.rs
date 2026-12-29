@@ -400,8 +400,9 @@ mod tests {
     use std::sync::Mutex;
     use tokio::task::JoinHandle;
 
+    // egress is default deny and exact host only
     #[test]
-    fn egress_is_default_deny_and_exact_host_only() {
+    fn egress_is_dfl_deny_and_exact_host_only() {
         let mut policy = EgressPolicy::default();
         assert!(!policy.allows_url(&Url::parse("http://127.0.0.1:8080/x").unwrap()));
         assert!(!policy.allows_url(&Url::parse("http://[::1]:8080/x").unwrap()));
@@ -427,8 +428,9 @@ mod tests {
         assert!(header_map(&[("Accept".to_string(), "text/plain".to_string())]).is_ok());
     }
 
+    // non public and transition addresses are rejected
     #[test]
-    fn non_public_and_transition_addresses_are_rejected() {
+    fn non_public_transition_addresses_rej() {
         for address in [
             "0.0.0.0",
             "10.0.0.1",
@@ -502,8 +504,9 @@ mod tests {
         (address, seen, handle)
     }
 
+    // transport validates redirects headers and body caps
     #[tokio::test]
-    async fn transport_validates_redirects_headers_and_body_caps() {
+    async fn transport_vld_redirects_hdrs_body_caps() {
         let (address, seen, handle) = test_server().await;
         let mut policy = EgressPolicy::default();
         policy.allow_loopback_for_test();

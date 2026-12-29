@@ -61,8 +61,14 @@ jobs:
           mkdir -p _site
           cp -r crates/refiners-app/dist/* _site/
           # DuckDB-WASM files are vendored in the repo — no fetch needed.
+          # GitHub Pages cannot send COOP/COEP headers, so crossOriginIsolated
+          # is always false; deploy only the single-threaded EH bundle (~34 MB
+          # saved vs copying unused COI/pthread worker artifacts).
           mkdir -p _site/vendor/duckdb
-          cp -r crates/refiners-web/static/vendor/duckdb/* _site/vendor/duckdb/
+          for f in duckdb-browser.mjs duckdb-browser-eh.worker.js duckdb-eh.wasm \
+                   apache-arrow.esm.js flatbuffers.esm.js tslib.esm.js VERSION; do
+            cp "crates/refiners-web/static/vendor/duckdb/$f" "_site/vendor/duckdb/$f"
+          done
           # Copy duckdb-glue.js to the expected location
           cp crates/refiners-web/static/duckdb-glue.js _site/duckdb-glue.js
           # Add COOP/COEP headers note: GitHub Pages does not support

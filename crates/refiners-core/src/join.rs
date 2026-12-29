@@ -93,7 +93,7 @@ pub struct CrossGridJoinParams {
 /// Null and error values are never indexed — they do not participate
 /// in joins (SQL semantics). Number keys use `f64::to_bits()` with
 /// `-0.0` normalized to `0.0` so that `-0.0 == 0.0` for join purposes.
-#[derive(Hash, PartialEq, Eq, Debug)]
+#[derive(Clone, Hash, PartialEq, Eq, Debug)]
 enum JoinKey {
     String(String),
     Number(u64),
@@ -337,6 +337,351 @@ pub fn cross_grid_join(
     let mut result = Grid::with_rows(out_column_model, out_rows)?;
     result.set_mode(left.mode());
     Ok(result)
+}
+
+/// Maximum number of matching rows returned by a single
+/// [`CrossLookupIndex`] or [`cross_lookup`] query. Prevents runaway
+/// allocations on highly non-unique join keys (mirrors
+/// [`MAX_JOIN_OUTPUT_ROWS`]).
+pub const MAX_CROSS_LOOKUP_MATCHES: usize = 10_000;
+
+/// Reusable hash-lookup index over a single key column of another
+/// [`Grid`], reusing `JoinKey` semantics (no cross-type coercion,
+/// `-0.0 == 0.0`, null/error keys never match).
+///
+/// Designed so future GREL `cross(other_project, other_col, key)`
+/// evaluation can build the index once per target grid and answer
+/// per-row lookups in O(1) average time.
+#[derive(Clone, Debug)]
+pub struct CrossLookupIndex {
+    key_column: usize,
+    index: HashMap<JoinKey, Vec<usize>>,
+}
+
+impl CrossLookupIndex {
+    /// Builds a lookup index over `key_column` in `grid`.
+    pub fn build(grid: &Grid, key_column: usize) -> Result<Self, RefineError> {
+        let width = grid.column_model().len();
+        if width == 0 {
+            return Err(RefineError::EmptyColumnModel);
+        }
+        if key_column >= width {
+            return Err(RefineError::ColumnIndexOutOfBounds {
+                index: key_column,
+                len: width,
+            });
+        }
+        Ok(Self {
+            key_column,
+            index: build_join_index(grid, key_column),
+        })
+    }
+
+    /// Returns the indexed key column index.
+    pub fn key_column(&self) -> usize {
+        self.key_column
+    }
+
+    /// Returns matching row indices for `key`, bounded by
+    /// [`MAX_CROSS_LOOKUP_MATCHES`]. Null, error, and missing keys
+    /// return an empty slice.
+    pub fn lookup_row_indices(&self, key: &CellValue) -> Result<&[usize], RefineError> {
+        self.lookup_row_indices_bounded(key, MAX_CROSS_LOOKUP_MATCHES)
+    }
+
+    /// Returns matching row indices for `key`, bounded by
+    /// `max_matches.min(MAX_CROSS_LOOKUP_MATCHES)`. Returns an error
+    /// when more rows match than the cap allows instead of silently
+    /// truncating.
+    pub fn lookup_row_indices_bounded(
+        &self,
+        key: &CellValue,
+        max_matches: usize,
+    ) -> Result<&[usize], RefineError> {
+        let cap = max_matches.min(MAX_CROSS_LOOKUP_MATCHES);
+        let Some(join_key) = JoinKey::from_value(key) else {
+            return Ok(&[]);
+        };
+        let Some(indices) = self.index.get(&join_key) else {
+            return Ok(&[]);
+        };
+        if indices.len() > cap {
+            return Err(RefineError::Expression(format!(
+                "cross_lookup: key matched {} rows, exceeding cap of {cap}",
+                indices.len()
+            )));
+        }
+        Ok(indices.as_slice())
+    }
+
+    /// Returns the cell values from `value_column` in `other` for all
+    /// rows matching `key`, bounded by [`MAX_CROSS_LOOKUP_MATCHES`].
+    pub fn lookup_values(
+        &self,
+        other: &Grid,
+        key: &CellValue,
+        value_column: usize,
+    ) -> Result<Vec<CellValue>, RefineError> {
+        let width = other.column_model().len();
+        if width == 0 {
+            return Err(RefineError::EmptyColumnModel);
+        }
+        if value_column >= width {
+            return Err(RefineError::ColumnIndexOutOfBounds {
+                index: value_column,
+                len: width,
+            });
+        }
+        let indices = self.lookup_row_indices(key)?;
+        let rows = other.rows();
+        let mut out = Vec::with_capacity(indices.len());
+        for &row_idx in indices {
+            if let Some(cell) = rows.get(row_idx).and_then(|r| r.get(value_column)) {
+                out.push(cell.value().clone());
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One-shot bounded cross-project hash lookup returning all values in
+/// `value_column` of `other` whose `key_column` matches `key`.
+///
+/// For repeated lookups against the same grid, prefer building a
+/// [`CrossLookupIndex`] once and calling
+/// [`CrossLookupIndex::lookup_values`].
+pub fn cross_lookup(
+    other: &Grid,
+    key_column: usize,
+    value_column: usize,
+    key: &CellValue,
+) -> Result<Vec<CellValue>, RefineError> {
+    let index = CrossLookupIndex::build(other, key_column)?;
+    index.lookup_values(other, key, value_column)
+}
+
+/// Cached lookup indices and record model for one registered project.
+type RecCache = (
+    std::sync::Arc<[crate::grid::Record]>,
+    std::sync::Arc<[usize]>,
+);
+
+#[derive(Debug, Default)]
+struct CrossRegCache {
+    idxs: HashMap<(String, usize), std::sync::Arc<CrossLookupIndex>>,
+    recs: HashMap<String, RecCache>,
+}
+
+/// Shared registry of named project grids for GREL `cross()` lookups.
+///
+/// Reuses [`CrossLookupIndex`] and caches both column hash indices and
+/// record models lazily so repeated lookups across 100K rows stay O(1)
+/// average time per row with zero cross-type coercion (`-0.0 == 0.0`,
+/// null/error keys never match).
+#[derive(Clone, Debug, Default)]
+pub struct CrossLookupRegistry {
+    projs: HashMap<String, std::sync::Arc<Grid>>,
+    cache: std::sync::Arc<std::sync::Mutex<CrossRegCache>>,
+}
+
+fn err_proj_missing(proj_name: &str) -> RefineError {
+    if proj_name.is_empty() {
+        RefineError::Expression("cross: target project name is required".to_string())
+    } else {
+        RefineError::Expression(format!(
+            "cross: project {proj_name:?} not found in registry"
+        ))
+    }
+}
+
+impl CrossLookupRegistry {
+    /// Creates an empty project lookup registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers or replaces a project grid under `proj_name`, clearing
+    /// any cached indices/records for that project name.
+    pub fn register(
+        &mut self,
+        proj_name: impl Into<String>,
+        grid: impl Into<std::sync::Arc<Grid>>,
+    ) {
+        let name = proj_name.into();
+        let grid = grid.into();
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.idxs.retain(|(p, _), _| p != &name);
+            guard.recs.remove(&name);
+        }
+        self.projs.insert(name, grid);
+    }
+
+    /// Registers the current grid under the internal empty-name self-join slot.
+    pub(crate) fn register_self(&mut self, grid: std::sync::Arc<Grid>) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.idxs.retain(|(p, _), _| !p.is_empty());
+            guard.recs.remove("");
+        }
+        self.projs.insert(String::new(), grid);
+    }
+
+    /// Removes `proj_name` from the registry and clears its cached indices/records.
+    pub fn unregister(&mut self, proj_name: &str) -> bool {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.idxs.retain(|(p, _), _| p != proj_name);
+            guard.recs.remove(proj_name);
+        }
+        self.projs.remove(proj_name).is_some()
+    }
+
+    /// Returns a sorted list of registered project names (excluding internal self slot).
+    pub fn project_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .projs
+            .keys()
+            .filter(|k| !k.is_empty())
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Returns the column names of `proj_name`, if registered.
+    pub fn column_names(&self, proj_name: &str) -> Option<&[String]> {
+        self.projs
+            .get(proj_name)
+            .map(|g| g.column_model().names())
+    }
+
+    /// Returns whether `proj_name` is registered.
+    pub fn contains(&self, proj_name: &str) -> bool {
+        self.projs.contains_key(proj_name)
+    }
+
+    /// Returns the number of registered projects.
+    pub fn len(&self) -> usize {
+        self.projs.len()
+    }
+
+    /// Returns `true` if no projects are registered.
+    pub fn is_empty(&self) -> bool {
+        self.projs.is_empty()
+    }
+
+    /// Returns the registered grid for `proj_name`, if present.
+    pub fn grid(&self, proj_name: &str) -> Option<&std::sync::Arc<Grid>> {
+        self.projs.get(proj_name)
+    }
+
+    /// Resolves `col_name` (or the key column when empty) and returns a
+    /// cached [`CrossLookupIndex`] for `(proj_name, col_idx)`.
+    fn get_or_build_idx(
+        &self,
+        proj_name: &str,
+        col_name: &str,
+    ) -> Result<(std::sync::Arc<Grid>, std::sync::Arc<CrossLookupIndex>), RefineError> {
+        let grid = self
+            .projs
+            .get(proj_name)
+            .ok_or_else(|| err_proj_missing(proj_name))?;
+        let col_idx = if col_name.is_empty() {
+            grid.column_model().key_column_index()
+        } else {
+            grid.column_model().index_of(col_name).map_err(|_| {
+                RefineError::Expression(format!(
+                    "cross: column {col_name:?} not found in project {proj_name:?}"
+                ))
+            })?
+        };
+        let key = (proj_name.to_string(), col_idx);
+        if let Ok(guard) = self.cache.lock() {
+            if let Some(idx) = guard.idxs.get(&key) {
+                return Ok((std::sync::Arc::clone(grid), std::sync::Arc::clone(idx)));
+            }
+        }
+        let built = std::sync::Arc::new(CrossLookupIndex::build(grid, col_idx)?);
+        if let Ok(mut guard) = self.cache.lock() {
+            let entry = guard
+                .idxs
+                .entry(key)
+                .or_insert_with(|| std::sync::Arc::clone(&built));
+            return Ok((std::sync::Arc::clone(grid), std::sync::Arc::clone(entry)));
+        }
+        Ok((std::sync::Arc::clone(grid), built))
+    }
+
+    /// Looks up matching row indices for `key` in `col_name` of
+    /// `proj_name` (using the project's key column when `col_name` is
+    /// empty).
+    pub fn lookup_row_indices(
+        &self,
+        proj_name: &str,
+        col_name: &str,
+        key: &CellValue,
+    ) -> Result<(std::sync::Arc<Grid>, Vec<usize>), RefineError> {
+        let (grid, idx) = self.get_or_build_idx(proj_name, col_name)?;
+        let idxs = idx.lookup_row_indices(key)?.to_vec();
+        Ok((grid, idxs))
+    }
+
+    /// Looks up matching row indices together with the target project's
+    /// lazily cached record model for building GREL `row` maps.
+    pub fn lookup_with_records(
+        &self,
+        proj_name: &str,
+        col_name: &str,
+        key: &CellValue,
+    ) -> Result<(std::sync::Arc<Grid>, Vec<usize>, RecCache), RefineError> {
+        let (grid, idxs) = self.lookup_row_indices(proj_name, col_name, key)?;
+        if idxs.is_empty() {
+            return Ok((
+                grid,
+                idxs,
+                (std::sync::Arc::from([]), std::sync::Arc::from([])),
+            ));
+        }
+        if let Ok(guard) = self.cache.lock() {
+            if let Some((recs, row_rec_idxs)) = guard.recs.get(proj_name) {
+                return Ok((
+                    grid,
+                    idxs,
+                    (std::sync::Arc::clone(recs), std::sync::Arc::clone(row_rec_idxs)),
+                ));
+            }
+        }
+        let recs: std::sync::Arc<[crate::grid::Record]> = grid.records().into();
+        let row_rec_idxs: std::sync::Arc<[usize]> = grid.row_record_indices().into();
+        if let Ok(mut guard) = self.cache.lock() {
+            let entry = guard
+                .recs
+                .entry(proj_name.to_string())
+                .or_insert_with(|| (std::sync::Arc::clone(&recs), std::sync::Arc::clone(&row_rec_idxs)));
+            return Ok((
+                grid,
+                idxs,
+                (std::sync::Arc::clone(&entry.0), std::sync::Arc::clone(&entry.1)),
+            ));
+        }
+        Ok((grid, idxs, (recs, row_rec_idxs)))
+    }
+
+    /// Looks up values from `val_col_name` in rows of `proj_name` where
+    /// `key_col_name` matches `key`.
+    pub fn lookup_values(
+        &self,
+        proj_name: &str,
+        key_col_name: &str,
+        val_col_name: &str,
+        key: &CellValue,
+    ) -> Result<Vec<CellValue>, RefineError> {
+        let (grid, idx) = self.get_or_build_idx(proj_name, key_col_name)?;
+        let val_col = grid.column_model().index_of(val_col_name).map_err(|_| {
+            RefineError::Expression(format!(
+                "cross: column {val_col_name:?} not found in project {proj_name:?}"
+            ))
+        })?;
+        idx.lookup_values(&grid, key, val_col)
+    }
 }
 
 #[cfg(test)]
@@ -602,8 +947,9 @@ mod tests {
         assert_eq!(result.len(), 0);
     }
 
+    // empty right grid inner join returns empty
     #[test]
-    fn empty_right_grid_inner_join_returns_empty() {
+    fn emp_right_grid_inner_join_ret_emp() {
         let left = make_grid(
             &["id", "name"],
             vec![vec![CellValue::Number(1.0), CellValue::string("alice")]],
@@ -613,8 +959,9 @@ mod tests {
         assert_eq!(result.len(), 0);
     }
 
+    // empty right grid left join keeps left rows
     #[test]
-    fn empty_right_grid_left_join_keeps_left_rows() {
+    fn emp_right_grid_left_join_keeps_left_rows() {
         let left = make_grid(
             &["id", "name"],
             vec![vec![CellValue::Number(1.0), CellValue::string("alice")]],
@@ -690,5 +1037,215 @@ mod tests {
         // Verify the cap constant is exported and has the expected value
         // (MAX_JOIN_OUTPUT_ROWS = 1_000_000).
         assert_eq!(MAX_JOIN_OUTPUT_ROWS, 1_000_000);
+    }
+
+    // cross lookup matches single and multiple rows
+    #[test]
+    fn cross_lookup_match_single_and_multi_rows() {
+        let other = make_grid(
+            &["id", "label"],
+            vec![
+                vec![CellValue::Number(1.0), CellValue::string("alpha")],
+                vec![CellValue::Number(2.0), CellValue::string("beta")],
+                vec![CellValue::Number(1.0), CellValue::string("gamma")],
+            ],
+        );
+        let vals = cross_lookup(&other, 0, 1, &CellValue::Number(1.0)).unwrap();
+        assert_eq!(
+            vals,
+            vec![CellValue::string("alpha"), CellValue::string("gamma")]
+        );
+        let single = cross_lookup(&other, 0, 1, &CellValue::Number(2.0)).unwrap();
+        assert_eq!(single, vec![CellValue::string("beta")]);
+        let miss = cross_lookup(&other, 0, 1, &CellValue::Number(99.0)).unwrap();
+        assert!(miss.is_empty());
+    }
+
+    #[test]
+    fn cross_lookup_reuses_join_key_semantics() {
+        let other = make_grid(
+            &["key", "val"],
+            vec![
+                vec![CellValue::Number(0.0), CellValue::string("zero")],
+                vec![CellValue::Number(1.0), CellValue::string("num_one")],
+                vec![CellValue::Null, CellValue::string("null_row")],
+                vec![CellValue::Error("e".into()), CellValue::string("err_row")],
+                vec![CellValue::Boolean(true), CellValue::string("yes")],
+                vec![
+                    CellValue::Date("2025-05-01T00:00:00Z".into()),
+                    CellValue::string("may"),
+                ],
+            ],
+        );
+        let idx = CrossLookupIndex::build(&other, 0).unwrap();
+        assert_eq!(idx.key_column(), 0);
+        // -0.0 matches 0.0
+        assert_eq!(
+            idx.lookup_values(&other, &CellValue::Number(-0.0), 1)
+                .unwrap(),
+            vec![CellValue::string("zero")]
+        );
+        // No cross-type coercion ("1" != 1.0)
+        assert!(idx
+            .lookup_values(&other, &CellValue::string("1"), 1)
+            .unwrap()
+            .is_empty());
+        // Null and error keys never match
+        assert!(idx
+            .lookup_values(&other, &CellValue::Null, 1)
+            .unwrap()
+            .is_empty());
+        assert!(idx
+            .lookup_values(&other, &CellValue::Error("e".into()), 1)
+            .unwrap()
+            .is_empty());
+        // Boolean and date match
+        assert_eq!(
+            idx.lookup_values(&other, &CellValue::Boolean(true), 1)
+                .unwrap(),
+            vec![CellValue::string("yes")]
+        );
+        assert_eq!(
+            idx.lookup_values(
+                &other,
+                &CellValue::Date("2025-05-01T00:00:00Z".into()),
+                1
+            )
+            .unwrap(),
+            vec![CellValue::string("may")]
+        );
+    }
+
+    // cross lookup enforces match cap and column bounds
+    #[test]
+    fn cross_lookup_enforces_match_cap_col() {
+        let other = make_grid(
+            &["k", "v"],
+            vec![
+                vec![CellValue::string("dup"), CellValue::string("a")],
+                vec![CellValue::string("dup"), CellValue::string("b")],
+                vec![CellValue::string("dup"), CellValue::string("c")],
+            ],
+        );
+        assert_eq!(MAX_CROSS_LOOKUP_MATCHES, 10_000);
+        let idx = CrossLookupIndex::build(&other, 0).unwrap();
+        let ok = idx
+            .lookup_row_indices_bounded(&CellValue::string("dup"), 3)
+            .unwrap();
+        assert_eq!(ok, &[0, 1, 2]);
+        let err = idx
+            .lookup_row_indices_bounded(&CellValue::string("dup"), 2)
+            .unwrap_err();
+        assert!(
+            matches!(&err, RefineError::Expression(m) if m.contains("exceeding cap of 2")),
+            "unexpected: {err:?}"
+        );
+        assert!(matches!(
+            CrossLookupIndex::build(&other, 5),
+            Err(RefineError::ColumnIndexOutOfBounds { index: 5, len: 2 })
+        ));
+        assert!(matches!(
+            idx.lookup_values(&other, &CellValue::string("dup"), 5),
+            Err(RefineError::ColumnIndexOutOfBounds { index: 5, len: 2 })
+        ));
+    }
+
+    // cross registry hits multi-matches misses and errors
+    #[test]
+    fn cross_reg_hit_multi_miss_and_err() {
+        let authors = make_grid(
+            &["id", "name"],
+            vec![
+                vec![CellValue::Number(1.0), CellValue::string("Ada")],
+                vec![CellValue::Number(2.0), CellValue::string("Grace")],
+                vec![CellValue::Number(1.0), CellValue::string("Alan")],
+            ],
+        );
+        let mut reg = CrossLookupRegistry::new();
+        assert!(reg.is_empty());
+        reg.register("Authors", authors);
+        assert_eq!(reg.len(), 1);
+        assert!(reg.contains("Authors"));
+        assert!(reg.grid("Authors").is_some());
+
+        // Multi-match and single-match hits.
+        assert_eq!(
+            reg.lookup_values("Authors", "id", "name", &CellValue::Number(1.0))
+                .unwrap(),
+            vec![CellValue::string("Ada"), CellValue::string("Alan")]
+        );
+        // Empty key column defaults to project's key column (id).
+        assert_eq!(
+            reg.lookup_values("Authors", "", "name", &CellValue::Number(2.0))
+                .unwrap(),
+            vec![CellValue::string("Grace")]
+        );
+        // Miss returns empty.
+        assert!(reg
+            .lookup_values("Authors", "id", "name", &CellValue::Number(99.0))
+            .unwrap()
+            .is_empty());
+        // Missing project and missing column return clear errors.
+        let err = reg
+            .lookup_row_indices("Unknown", "id", &CellValue::Number(1.0))
+            .unwrap_err();
+        assert!(matches!(err, RefineError::Expression(m) if m.contains("Unknown")));
+        let err = reg
+            .lookup_row_indices("", "id", &CellValue::Number(1.0))
+            .unwrap_err();
+        assert!(matches!(err, RefineError::Expression(m) if m.contains("required")));
+        let err = reg
+            .lookup_row_indices("Authors", "missing", &CellValue::Number(1.0))
+            .unwrap_err();
+        assert!(matches!(err, RefineError::Expression(m) if m.contains("missing")));
+    }
+
+    // cross registry invalidates cache on replace
+    #[test]
+    fn cross_reg_replaces_and_clears_cache() {
+        let g1 = make_grid(
+            &["id", "val"],
+            vec![vec![CellValue::string("a"), CellValue::string("old")]],
+        );
+        let g2 = make_grid(
+            &["id", "val"],
+            vec![vec![CellValue::string("a"), CellValue::string("new")]],
+        );
+        let mut reg = CrossLookupRegistry::new();
+        reg.register("P", g1);
+        assert_eq!(
+            reg.lookup_values("P", "id", "val", &CellValue::string("a"))
+                .unwrap(),
+            vec![CellValue::string("old")]
+        );
+        let (_, idxs, (recs, _)) = reg
+            .lookup_with_records("P", "id", &CellValue::string("a"))
+            .unwrap();
+        assert_eq!(idxs, vec![0]);
+        assert_eq!(recs.len(), 1);
+
+        reg.register("P", g2);
+        assert_eq!(
+            reg.lookup_values("P", "id", "val", &CellValue::string("a"))
+                .unwrap(),
+            vec![CellValue::string("new")]
+        );
+    }
+
+    // Tests registry listing, column introspection, and unregister cleanup.
+    #[test]
+    fn reg_helpers_and_unregister() {
+        let mut reg = CrossLookupRegistry::new();
+        reg.register("Beta", make_grid(&["id", "name"], vec![]));
+        reg.register("Alpha", make_grid(&["k"], vec![]));
+        assert_eq!(reg.project_names(), vec!["Alpha", "Beta"]);
+        assert_eq!(
+            reg.column_names("Beta"),
+            Some(["id".to_string(), "name".to_string()].as_slice())
+        );
+        assert_eq!(reg.column_names("Missing"), None);
+        assert!(reg.unregister("Alpha"));
+        assert!(!reg.unregister("Alpha"));
+        assert_eq!(reg.project_names(), vec!["Beta"]);
     }
 }

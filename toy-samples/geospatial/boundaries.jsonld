@@ -1,0 +1,35 @@
+{
+  "@context": {
+    "schema": "http://schema.org/",
+    "name": "schema:name",
+    "containedInPlace": "schema:containedInPlace",
+    "elevation": "schema:elevation"
+  },
+  "@graph": [
+    {
+      "@id": "http://example.org/region/nw",
+      "@type": "schema:AdministrativeArea",
+      "name": "Pacific NW",
+      "elevation": "124.5 m"
+    },
+    {
+      "@id": "http://example.org/region/gl",
+      "@type": "schema:AdministrativeArea",
+      "name": "Great Lakes",
+      "elevation": "176 m"
+    },
+    {
+      "@id": "http://example.org/region/sw",
+      "@type": "schema:AdministrativeArea",
+      "name": "Southwest",
+      "elevation": "1619 m"
+    },
+    {
+      "@id": "http://example.org/place/oak-hollow",
+      "@type": "schema:Place",
+      "name": "Oak Hollow",
+      "containedInPlace": "Appalachian",
+      "elevation": "185 m"
+    }
+  ]
+}

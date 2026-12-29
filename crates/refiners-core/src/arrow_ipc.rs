@@ -33,11 +33,12 @@
 //! - **Parquet pipeline**: Arrow IPC as the intermediate format before
 //!   Parquet write (via `parquet` crate, a separate optional dependency)
 
+use std::fmt::Write as _;
 use std::io::{Read, Seek, Write};
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BooleanArray, BooleanBuilder, Float64Array, Float64Builder, StringArray,
+    Array, ArrayRef, BooleanArray, BooleanBuilder, Float64Array, Float64Builder, StringArray,
     StringBuilder,
 };
 use arrow::datatypes::{DataType, Field, Schema};
@@ -89,24 +90,6 @@ pub fn infer_column_kind(grid: &Grid, col: usize) -> ColumnKind {
         }
     }
     kind.unwrap_or(ColumnKind::Utf8)
-}
-
-/// Renders a cell value as a string for `Utf8` columns.
-///
-/// Numbers and booleans use their `Display` representation; dates are
-/// ISO-8601 strings; errors are rendered as `"#error: <message>"` to
-/// distinguish them from literal strings that happen to start with
-/// `#error:` (a documented lossy edge case — use project archives for
-/// full-fidelity round-trips).
-fn cell_to_text(value: &CellValue) -> Option<String> {
-    match value {
-        CellValue::Null => None,
-        CellValue::String(s) => Some(s.clone()),
-        CellValue::Number(n) => Some(n.to_string()),
-        CellValue::Boolean(b) => Some(b.to_string()),
-        CellValue::Date(s) => Some(s.clone()),
-        CellValue::Error(msg) => Some(format!("#error: {msg}")),
-    }
 }
 
 /// Converts a [`Grid`] to an Arrow [`RecordBatch`].
@@ -172,15 +155,29 @@ fn build_column(
         ColumnKind::Utf8 => {
             let mut builder = StringBuilder::with_capacity(
                 grid.len(),
-                grid.len() * 16, // rough avg bytes-per-cell estimate
+                grid.len().saturating_mul(16), // rough avg bytes-per-cell estimate
             );
+            let mut scratch = String::with_capacity(64);
             for row in grid.rows() {
                 match row.get(col).map(|c| c.value()) {
-                    Some(v) => match cell_to_text(v) {
-                        Some(s) => builder.append_value(&s),
-                        None => builder.append_null(),
-                    },
-                    None => builder.append_null(),
+                    None | Some(CellValue::Null) => builder.append_null(),
+                    Some(CellValue::String(s) | CellValue::Date(s)) => {
+                        builder.append_value(s.as_str());
+                    }
+                    Some(CellValue::Boolean(b)) => {
+                        builder.append_value(if *b { "true" } else { "false" });
+                    }
+                    Some(CellValue::Number(n)) => {
+                        scratch.clear();
+                        let _ = write!(&mut scratch, "{n}");
+                        builder.append_value(scratch.as_str());
+                    }
+                    Some(CellValue::Error(msg)) => {
+                        scratch.clear();
+                        scratch.push_str("#error: ");
+                        scratch.push_str(msg);
+                        builder.append_value(scratch.as_str());
+                    }
                 }
             }
             (
@@ -189,6 +186,18 @@ fn build_column(
             )
         }
     }
+}
+
+/// Pre-downcast Arrow column handle to avoid per-cell `downcast_ref`
+/// and `DataType` formatting overhead in [`record_batch_to_grid`].
+enum TypedArrowColumn<'a> {
+    Float64(&'a Float64Array),
+    Boolean(&'a BooleanArray),
+    Utf8(&'a StringArray),
+    Other {
+        array: &'a ArrayRef,
+        type_label: String,
+    },
 }
 
 /// Converts an Arrow [`RecordBatch`] back to a [`Grid`].
@@ -214,41 +223,68 @@ pub fn record_batch_to_grid(batch: &RecordBatch) -> Result<Grid, RefineError> {
 
     let column_model = ColumnModel::new(names)?;
     let num_rows = batch.num_rows();
-    let mut rows = Vec::with_capacity(num_rows);
-
-    for row_idx in 0..num_rows {
-        let mut values = Vec::with_capacity(batch.num_columns());
-        for col_idx in 0..batch.num_columns() {
+    let num_cols = batch.num_columns();
+    let typed_cols: Vec<TypedArrowColumn<'_>> = (0..num_cols)
+        .map(|col_idx| {
             let array = batch.column(col_idx);
-            values.push(arrow_value_to_cell(array, row_idx));
+            match array.data_type() {
+                DataType::Float64 => TypedArrowColumn::Float64(
+                    array.as_any().downcast_ref::<Float64Array>().unwrap(),
+                ),
+                DataType::Boolean => TypedArrowColumn::Boolean(
+                    array.as_any().downcast_ref::<BooleanArray>().unwrap(),
+                ),
+                DataType::Utf8 => TypedArrowColumn::Utf8(
+                    array.as_any().downcast_ref::<StringArray>().unwrap(),
+                ),
+                other => TypedArrowColumn::Other {
+                    array,
+                    type_label: format!("{other:?}"),
+                },
+            }
+        })
+        .collect();
+
+    let mut rows = Vec::with_capacity(num_rows);
+    for row_idx in 0..num_rows {
+        let mut values = Vec::with_capacity(num_cols);
+        for col in &typed_cols {
+            let val = match col {
+                TypedArrowColumn::Float64(a) => {
+                    if a.is_null(row_idx) {
+                        CellValue::Null
+                    } else {
+                        CellValue::Number(a.value(row_idx))
+                    }
+                }
+                TypedArrowColumn::Boolean(a) => {
+                    if a.is_null(row_idx) {
+                        CellValue::Null
+                    } else {
+                        CellValue::Boolean(a.value(row_idx))
+                    }
+                }
+                TypedArrowColumn::Utf8(a) => {
+                    if a.is_null(row_idx) {
+                        CellValue::Null
+                    } else {
+                        CellValue::String(a.value(row_idx).to_string())
+                    }
+                }
+                TypedArrowColumn::Other { array, type_label } => {
+                    if array.is_null(row_idx) {
+                        CellValue::Null
+                    } else {
+                        CellValue::String(type_label.clone())
+                    }
+                }
+            };
+            values.push(val);
         }
         rows.push(Row::from_values(values));
     }
 
     Grid::with_rows(column_model, rows)
-}
-
-/// Converts one Arrow array slot to a [`CellValue`].
-fn arrow_value_to_cell(array: &ArrayRef, row: usize) -> CellValue {
-    if array.is_null(row) {
-        return CellValue::Null;
-    }
-    match array.data_type() {
-        DataType::Float64 => {
-            let a = array.as_any().downcast_ref::<Float64Array>().unwrap();
-            CellValue::Number(a.value(row))
-        }
-        DataType::Boolean => {
-            let a = array.as_any().downcast_ref::<BooleanArray>().unwrap();
-            CellValue::Boolean(a.value(row))
-        }
-        DataType::Utf8 => {
-            let a = array.as_any().downcast_ref::<StringArray>().unwrap();
-            CellValue::String(a.value(row).to_string())
-        }
-        // Other types (Int32, Int64, Timestamp, etc.) — render as text.
-        other => CellValue::String(format!("{other:?}")),
-    }
 }
 
 /// Writes a [`Grid`] as an Arrow IPC file to `writer`.
@@ -294,14 +330,16 @@ pub fn read_ipc_file<R: Read + Seek>(reader: R) -> Result<Grid, RefineError> {
         return record_batch_to_grid(&batches[0]);
     }
 
-    // Concatenate multiple batches: convert each, then merge rows.
+    // Concatenate multiple batches with exact pre-sized row capacity.
     // Schemas are verified compatible by the IPC reader.
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     let first = record_batch_to_grid(&batches[0])?;
-    let mut all_rows: Vec<Row> = first.rows().to_vec();
+    let mut all_rows: Vec<Row> = Vec::with_capacity(total_rows);
+    all_rows.extend_from_slice(first.rows());
     let column_model = first.column_model().clone();
     for batch in &batches[1..] {
         let grid = record_batch_to_grid(batch)?;
-        all_rows.extend(grid.rows().iter().cloned());
+        all_rows.extend_from_slice(grid.rows());
     }
     Grid::with_rows(column_model, all_rows)
 }

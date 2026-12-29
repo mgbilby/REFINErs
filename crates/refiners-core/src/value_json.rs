@@ -50,7 +50,7 @@ pub fn value_to_json(value: &CellValue) -> serde_json::Value {
         CellValue::Boolean(b) => serde_json::Value::Bool(*b),
         CellValue::Date(iso) => serde_json::Value::String(iso.clone()),
         CellValue::Error(msg) => {
-            let mut obj = serde_json::Map::new();
+            let mut obj = serde_json::Map::with_capacity(1);
             obj.insert(
                 "error".to_string(),
                 serde_json::Value::String(msg.clone()),
@@ -162,8 +162,9 @@ mod tests {
         assert!(json_to_value(&serde_json::json!({"error": "a", "x": 1})).is_err());
     }
 
+    // round trip is exact for storable variants
     #[test]
-    fn round_trip_is_exact_for_storable_variants() {
+    fn rt_is_exact_for_storable_variants() {
         for v in [
             CellValue::Null,
             CellValue::string("hello"),

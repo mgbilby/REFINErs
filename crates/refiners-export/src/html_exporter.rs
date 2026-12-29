@@ -10,9 +10,10 @@
 //! it is meant for quick previews, so row indices outside the grid are
 //! skipped rather than reported as errors.
 
+use std::fmt::Write as _;
 use std::io;
 
-use refiners_core::{CellValue, Grid, Row};
+use refiners_core::{CellValue, Grid};
 
 use crate::error::ExportError;
 
@@ -37,6 +38,80 @@ pub fn escape_html(text: &str) -> String {
     out
 }
 
+/// Writes `text` with HTML-significant characters escaped directly to
+/// `out` in a single pass, copying contiguous safe byte slices without
+/// allocating an intermediate `String`.
+///
+/// Safe on UTF-8 because all five escaped bytes are ASCII (`< 0x80`).
+fn write_html_escaped(
+    text: &str,
+    out: &mut (impl io::Write + ?Sized),
+) -> Result<(), io::Error> {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let replacement: Option<&[u8]> = match b {
+            b'&' => Some(b"&amp;"),
+            b'<' => Some(b"&lt;"),
+            b'>' => Some(b"&gt;"),
+            b'"' => Some(b"&quot;"),
+            b'\'' => Some(b"&#39;"),
+            _ => None,
+        };
+        if let Some(esc) = replacement {
+            if start < i {
+                out.write_all(&bytes[start..i])?;
+            }
+            out.write_all(esc)?;
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.write_all(&bytes[start..])?;
+    }
+    Ok(())
+}
+
+/// Writes one grid row as `<tr>...</tr>\n` using a reusable `num_buf`
+/// so numeric and string cells never allocate per cell.
+fn write_html_row(
+    row: &refiners_core::Row,
+    num_buf: &mut String,
+    out: &mut (impl io::Write + ?Sized),
+) -> Result<(), io::Error> {
+    out.write_all(b"<tr>")?;
+    for cell in row.cells() {
+        match cell.value() {
+            CellValue::Null => out.write_all(b"<td class=\"null\"></td>")?,
+            CellValue::Error(msg) => {
+                out.write_all(b"<td class=\"error\">")?;
+                write_html_escaped(msg, out)?;
+                out.write_all(b"</td>")?;
+            }
+            CellValue::String(s) | CellValue::Date(s) => {
+                out.write_all(b"<td>")?;
+                write_html_escaped(s, out)?;
+                out.write_all(b"</td>")?;
+            }
+            CellValue::Boolean(b) => {
+                out.write_all(if *b {
+                    b"<td>true</td>"
+                } else {
+                    b"<td>false</td>"
+                })?;
+            }
+            CellValue::Number(n) => {
+                num_buf.clear();
+                let _ = write!(num_buf, "{n}");
+                out.write_all(b"<td>")?;
+                out.write_all(num_buf.as_bytes())?;
+                out.write_all(b"</td>")?;
+            }
+        }
+    }
+    out.write_all(b"</tr>\n")
+}
+
 /// Streams the grid (or the given row subset) as a complete HTML
 /// document to `out`. Row indices outside the grid are skipped.
 pub fn export_html_to_writer(
@@ -45,13 +120,6 @@ pub fn export_html_to_writer(
     out: &mut (impl io::Write + ?Sized),
 ) -> Result<(), ExportError> {
     let names = grid.column_model().names();
-    let selected: Vec<&Row> = match rows {
-        None => grid.rows().iter().collect(),
-        Some(indices) => indices
-            .iter()
-            .filter_map(|&i| grid.rows().get(i))
-            .collect(),
-    };
 
     out.write_all(b"<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")?;
     out.write_all(b"<title>REFINErs export</title>\n<style>\n")?;
@@ -63,23 +131,26 @@ pub fn export_html_to_writer(
     out.write_all(b"table.refiners-export td.error{color:#a00;}\n")?;
     out.write_all(b"</style>\n</head>\n<body>\n<table class=\"refiners-export\">\n<thead>\n<tr>")?;
     for name in names {
-        write!(out, "<th>{}</th>", escape_html(name))?;
+        out.write_all(b"<th>")?;
+        write_html_escaped(name, out)?;
+        out.write_all(b"</th>")?;
     }
     out.write_all(b"</tr>\n</thead>\n<tbody>\n")?;
-    for row in selected {
-        out.write_all(b"<tr>")?;
-        for cell in row.cells() {
-            match cell.value() {
-                CellValue::Null => out.write_all(b"<td class=\"null\"></td>")?,
-                CellValue::Error(msg) => {
-                    write!(out, "<td class=\"error\">{}</td>", escape_html(msg))?;
-                }
-                value => {
-                    write!(out, "<td>{}</td>", escape_html(&value.to_string()))?;
+
+    let mut num_buf = String::with_capacity(32);
+    match rows {
+        None => {
+            for row in grid.rows() {
+                write_html_row(row, &mut num_buf, out)?;
+            }
+        }
+        Some(indices) => {
+            for &i in indices {
+                if let Some(row) = grid.rows().get(i) {
+                    write_html_row(row, &mut num_buf, out)?;
                 }
             }
         }
-        out.write_all(b"</tr>\n")?;
     }
     out.write_all(b"</tbody>\n</table>\n</body>\n</html>\n")?;
     Ok(())
@@ -97,7 +168,13 @@ pub fn try_export_html(grid: &Grid, rows: Option<&[usize]>) -> Result<String, Ex
 /// Retained for compatibility with infallible callers; prefer
 /// [`try_export_html`] or [`export_html_to_writer`] for capped exports.
 pub fn export_html(grid: &Grid, rows: Option<&[usize]>) -> String {
-    let mut out = Vec::new();
+    let row_count = rows.map_or(grid.len(), |r| r.len());
+    let est = row_count
+        .saturating_mul(grid.column_model().len())
+        .saturating_mul(24)
+        .saturating_add(512)
+        .min(crate::MAX_EXPORT_OUTPUT_BYTES);
+    let mut out = Vec::with_capacity(est);
     let _ = export_html_to_writer(grid, rows, &mut out);
     String::from_utf8(out).unwrap_or_default()
 }
@@ -116,8 +193,9 @@ mod tests {
         );
     }
 
+    // renders complete document with header and cells
     #[test]
-    fn renders_complete_document_with_header_and_cells() {
+    fn renders_complete_doc_with_hdr_and_cells() {
         let g = grid(
             &["name", "note"],
             vec![vec![
@@ -140,8 +218,9 @@ mod tests {
         assert!(out.contains("<td class=\"null\"></td>"));
     }
 
+    // error cells get a css class and escaped message
     #[test]
-    fn error_cells_get_a_css_class_and_escaped_message() {
+    fn err_cells_get_a_css_class_and_esc_msg() {
         let g = grid(&["a"], vec![vec![CellValue::error("boom <x>")]]);
         let out = export_html(&g, None);
         assert!(out.contains("<td class=\"error\">boom &lt;x&gt;</td>"));
@@ -154,8 +233,9 @@ mod tests {
         assert!(out.contains("<th>a&lt;b</th>"));
     }
 
+    // row subset is honored and unknown indices are skipped
     #[test]
-    fn row_subset_is_honored_and_unknown_indices_are_skipped() {
+    fn row_subset_honored_unk_idxs_skipped() {
         let g = grid(
             &["a"],
             vec![
@@ -184,8 +264,9 @@ mod tests {
         assert!(out.contains("<td>2026-12-20T15:48:18Z</td>"));
     }
 
+    // try export html matches export html and caps output
     #[test]
-    fn try_export_html_matches_export_html_and_caps_output() {
+    fn try_expt_html_match_expt_html_caps() {
         let g = grid(&["name"], vec![vec![CellValue::string("Alice")]]);
         assert_eq!(try_export_html(&g, None).unwrap(), export_html(&g, None));
         let err = crate::capped::collect_capped_with_limit(

@@ -60,6 +60,8 @@
 //! Undefined statistics (non-finite min/max/mean, which occur when
 //! `count = 0`) serialize as JSON `null`.
 
+use std::fmt::Write as _;
+
 use refiners_core::facet::FacetValueLabels;
 use refiners_core::facet::{boolean_facet, BooleanFacetStats};
 use refiners_core::{
@@ -67,22 +69,67 @@ use refiners_core::{
     NumericFacetStats,
 };
 
-use crate::csv_exporter::{textual_field, write_record};
 use crate::error::ExportError;
 
-/// Renders a statistic float for the CSV output: finite values use
-/// their `Display` form, non-finite values (undefined statistics such
-/// as the mean of an empty facet) render as an empty field.
-fn num(v: f64) -> String {
-    if v.is_finite() {
-        v.to_string()
-    } else {
-        String::new()
+const MAX_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
+
+/// Mirrors `csv_exporter::is_formula_like` so text facet rows get the exact
+/// same spreadsheet formula neutralization without allocating a `String`.
+#[inline]
+fn is_formula_like(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return false;
     }
+    let first = bytes[0];
+    if matches!(first, b'\t' | b'\r') {
+        return true;
+    }
+    if (0x21..=0x7E).contains(&first) {
+        return matches!(first, b'=' | b'+' | b'-' | b'@');
+    }
+    text.chars()
+        .find(|c| !c.is_whitespace() && !c.is_control())
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'))
+}
+
+/// Writes one CSV field (comma-delimited) directly into `out` without
+/// allocating, using RFC 4180 quoting (quotes fields containing `,`, `"`,
+/// `\r`, or `\n`, doubles inner `"`, and optionally prefixes `'` for
+/// formula neutralization) matching `csv_exporter::write_field_direct`.
+#[inline]
+fn write_csv_field(out: &mut String, text: &str, prefix_quote: bool, force_quote: bool) {
+    let quoted = force_quote
+        || prefix_quote
+        || text
+            .bytes()
+            .any(|b| matches!(b, b',' | b'"' | b'\r' | b'\n'));
+    if !quoted {
+        out.push_str(text);
+        return;
+    }
+    out.push('"');
+    if prefix_quote {
+        out.push('\'');
+    }
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            out.push_str(&text[start..=i]);
+            out.push('"');
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+    out.push('"');
 }
 
 /// Renders a statistic float for the JSON output: finite values as
 /// numbers, non-finite values as `null`.
+#[inline]
 fn num_json(v: f64) -> serde_json::Value {
     if v.is_finite() {
         serde_json::json!(v)
@@ -94,51 +141,112 @@ fn num_json(v: f64) -> serde_json::Value {
 /// The JSON shape of one numeric-style facet (used for both the
 /// `numeric` and `best_score` sections).
 fn stats_json(stats: &NumericFacetStats) -> serde_json::Value {
-    serde_json::json!({
-        "count": stats.count,
-        "null_count": stats.null_count,
-        "non_numeric_count": stats.non_numeric_count,
-        "min": num_json(stats.min),
-        "max": num_json(stats.max),
-        "mean": num_json(stats.mean),
-        "buckets": stats
-            .buckets
-            .iter()
-            .map(|(lo, hi, count)| {
-                serde_json::json!({"lo": num_json(*lo), "hi": num_json(*hi), "count": count})
-            })
-            .collect::<Vec<_>>(),
-    })
+    let mut buckets = Vec::with_capacity(stats.buckets.len());
+    for &(lo, hi, count) in &stats.buckets {
+        let mut bucket = serde_json::Map::with_capacity(3);
+        let _ = bucket.insert("lo".to_string(), num_json(lo));
+        let _ = bucket.insert("hi".to_string(), num_json(hi));
+        let _ = bucket.insert("count".to_string(), serde_json::Value::from(count));
+        buckets.push(serde_json::Value::Object(bucket));
+    }
+    let mut obj = serde_json::Map::with_capacity(7);
+    let _ = obj.insert("count".to_string(), serde_json::Value::from(stats.count));
+    let _ = obj.insert(
+        "null_count".to_string(),
+        serde_json::Value::from(stats.null_count),
+    );
+    let _ = obj.insert(
+        "non_numeric_count".to_string(),
+        serde_json::Value::from(stats.non_numeric_count),
+    );
+    let _ = obj.insert("min".to_string(), num_json(stats.min));
+    let _ = obj.insert("max".to_string(), num_json(stats.max));
+    let _ = obj.insert("mean".to_string(), num_json(stats.mean));
+    let _ = obj.insert("buckets".to_string(), serde_json::Value::Array(buckets));
+    serde_json::Value::Object(obj)
+}
+
+#[inline]
+fn write_stat_usize_row(
+    writer: &mut crate::capped::CappedWriter<Vec<u8>>,
+    row_buf: &mut String,
+    facet: &str,
+    key: &str,
+    value: usize,
+) -> std::io::Result<()> {
+    row_buf.clear();
+    row_buf.push_str(facet);
+    row_buf.push(',');
+    row_buf.push_str(key);
+    row_buf.push(',');
+    let _ = write!(row_buf, "{value}");
+    row_buf.push('\n');
+    std::io::Write::write_all(writer, row_buf.as_bytes())
+}
+
+#[inline]
+fn write_stat_float_row(
+    writer: &mut crate::capped::CappedWriter<Vec<u8>>,
+    row_buf: &mut String,
+    facet: &str,
+    key: &str,
+    value: f64,
+) -> std::io::Result<()> {
+    row_buf.clear();
+    row_buf.push_str(facet);
+    row_buf.push(',');
+    row_buf.push_str(key);
+    row_buf.push(',');
+    if value.is_finite() {
+        let _ = write!(row_buf, "{value}");
+    }
+    row_buf.push('\n');
+    std::io::Write::write_all(writer, row_buf.as_bytes())
 }
 
 /// Appends the CSV rows of one numeric-style facet (`numeric` or
-/// `best_score`) to `out`.
-fn write_stats_csv(out: &mut String, facet: &str, stats: &NumericFacetStats) {
-    let scalars = [
-        ("count", stats.count.to_string()),
-        ("null_count", stats.null_count.to_string()),
-        ("non_numeric_count", stats.non_numeric_count.to_string()),
-        ("min", num(stats.min)),
-        ("max", num(stats.max)),
-        ("mean", num(stats.mean)),
-    ];
-    for (key, value) in scalars {
-        write_record(
-            out,
-            &[facet.to_string(), key.to_string(), value],
-            &[false, false, false],
-            b',',
-        );
+/// `best_score`) to `writer` using reusable scratch buffers.
+fn write_stats_csv(
+    writer: &mut crate::capped::CappedWriter<Vec<u8>>,
+    row_buf: &mut String,
+    key_buf: &mut String,
+    facet: &str,
+    stats: &NumericFacetStats,
+) -> std::io::Result<()> {
+    write_stat_usize_row(writer, row_buf, facet, "count", stats.count)?;
+    write_stat_usize_row(writer, row_buf, facet, "null_count", stats.null_count)?;
+    write_stat_usize_row(
+        writer,
+        row_buf,
+        facet,
+        "non_numeric_count",
+        stats.non_numeric_count,
+    )?;
+    write_stat_float_row(writer, row_buf, facet, "min", stats.min)?;
+    write_stat_float_row(writer, row_buf, facet, "max", stats.max)?;
+    write_stat_float_row(writer, row_buf, facet, "mean", stats.mean)?;
+    for &(lo, hi, count) in &stats.buckets {
+        key_buf.clear();
+        key_buf.push_str("bucket [");
+        if lo.is_finite() {
+            let _ = write!(key_buf, "{lo}");
+        }
+        key_buf.push_str(", ");
+        if hi.is_finite() {
+            let _ = write!(key_buf, "{hi}");
+        }
+        key_buf.push(')');
+
+        row_buf.clear();
+        row_buf.push_str(facet);
+        row_buf.push(',');
+        write_csv_field(row_buf, key_buf, false, false);
+        row_buf.push(',');
+        let _ = write!(row_buf, "{count}");
+        row_buf.push('\n');
+        std::io::Write::write_all(writer, row_buf.as_bytes())?;
     }
-    for (lo, hi, count) in &stats.buckets {
-        let key = format!("bucket [{}, {})", num(*lo), num(*hi));
-        write_record(
-            out,
-            &[facet.to_string(), key, count.to_string()],
-            &[false, false, false],
-            b',',
-        );
-    }
+    Ok(())
 }
 
 struct ComputedFacets {
@@ -199,57 +307,65 @@ fn export_facets_csv_impl(
         boolean,
     } = compute_facets(grid, col)?;
 
-    let mut out = String::new();
-    write_record(
-        &mut out,
-        &["facet".to_string(), "key".to_string(), "value".to_string()],
-        &[false, false, false],
-        b',',
-    );
-    for (value, count) in &text {
-        let shown = labels.and_then(|l| l.get(value)).unwrap_or(value.as_str());
-        let (field, force_quote) = textual_field(shown, true);
-        write_record(
-            &mut out,
-            &["text".to_string(), field, count.to_string()],
-            &[false, force_quote, false],
-            b',',
-        );
-    }
-    write_stats_csv(&mut out, "numeric", &numeric);
-    for (key, count) in [
-        ("no_recon", judgment.no_recon),
-        ("none", judgment.none),
-        ("matched", judgment.matched),
-        ("new", judgment.new),
-        ("error", judgment.error),
-    ] {
-        write_record(
-            &mut out,
-            &["judgment".to_string(), key.to_string(), count.to_string()],
-            &[false, false, false],
-            b',',
-        );
-    }
-    write_stats_csv(&mut out, "best_score", &best_score);
-    for (key, count) in [
-        ("true", boolean.true_count),
-        ("false", boolean.false_count),
-        ("null", boolean.null_count),
-        ("other", boolean.other_count),
-    ] {
-        write_record(
-            &mut out,
-            &["boolean".to_string(), key.to_string(), count.to_string()],
-            &[false, false, false],
-            b',',
-        );
-    }
-    let bytes = crate::capped::collect_capped(|w| {
-        std::io::Write::write_all(w, out.as_bytes())?;
+    let est_rows = 22usize
+        .saturating_add(text.len())
+        .saturating_add(numeric.buckets.len())
+        .saturating_add(best_score.buckets.len());
+    let limit = crate::MAX_EXPORT_OUTPUT_BYTES;
+    let est_bytes = est_rows
+        .saturating_mul(32)
+        .min(MAX_PREALLOC_BYTES)
+        .min(limit);
+    let mut writer = crate::capped::CappedWriter::new(Vec::with_capacity(est_bytes), limit);
+    let mut row_buf = String::with_capacity(64);
+    let mut key_buf = String::with_capacity(48);
+
+    let res = (|| -> std::io::Result<()> {
+        std::io::Write::write_all(&mut writer, b"facet,key,value\n")?;
+        for (value, count) in &text {
+            let shown = labels.and_then(|l| l.get(value)).unwrap_or(value.as_str());
+            let formula = is_formula_like(shown);
+            row_buf.clear();
+            row_buf.push_str("text,");
+            write_csv_field(&mut row_buf, shown, formula, formula);
+            row_buf.push(',');
+            let _ = write!(row_buf, "{count}");
+            row_buf.push('\n');
+            std::io::Write::write_all(&mut writer, row_buf.as_bytes())?;
+        }
+        write_stats_csv(&mut writer, &mut row_buf, &mut key_buf, "numeric", &numeric)?;
+        for (key, count) in [
+            ("no_recon", judgment.no_recon),
+            ("none", judgment.none),
+            ("matched", judgment.matched),
+            ("new", judgment.new),
+            ("error", judgment.error),
+        ] {
+            write_stat_usize_row(&mut writer, &mut row_buf, "judgment", key, count)?;
+        }
+        write_stats_csv(
+            &mut writer,
+            &mut row_buf,
+            &mut key_buf,
+            "best_score",
+            &best_score,
+        )?;
+        for (key, count) in [
+            ("true", boolean.true_count),
+            ("false", boolean.false_count),
+            ("null", boolean.null_count),
+            ("other", boolean.other_count),
+        ] {
+            write_stat_usize_row(&mut writer, &mut row_buf, "boolean", key, count)?;
+        }
         Ok(())
-    })?;
-    Ok(String::from_utf8(bytes)?)
+    })();
+
+    if writer.tripped() {
+        return Err(ExportError::OutputLimit { limit });
+    }
+    res?;
+    Ok(String::from_utf8(writer.into_inner())?)
 }
 
 /// Exports the facets of the column at `col` as a JSON document (see
@@ -284,37 +400,384 @@ fn export_facets_json_impl(
         boolean,
     } = compute_facets(grid, col)?;
     let column = grid.column_model().name(col).unwrap_or("?");
+    let text_len = text.len();
+    let bucket_len = numeric.buckets.len().saturating_add(best_score.buckets.len());
 
-    let value = serde_json::json!({
-        "column": column,
-        "text": text
-            .iter()
-            .map(|(raw, count)| {
-                let shown = labels.and_then(|l| l.get(raw)).unwrap_or(raw.as_str());
-                serde_json::json!({"value": shown, "raw": raw, "count": count})
-            })
-            .collect::<Vec<_>>(),
-        "numeric": stats_json(&numeric),
-        "judgment": {
-            "no_recon": judgment.no_recon,
-            "none": judgment.none,
-            "matched": judgment.matched,
-            "new": judgment.new,
-            "error": judgment.error,
-        },
-        "best_score": stats_json(&best_score),
-        "boolean": {
-            "true": boolean.true_count,
-            "false": boolean.false_count,
-            "null": boolean.null_count,
-            "other": boolean.other_count,
-        },
-    });
-    let bytes = crate::capped::collect_capped(|w| {
-        serde_json::to_writer_pretty(w, &value)?;
-        Ok(())
-    })?;
-    Ok(String::from_utf8(bytes)?)
+    let mut text_entries = Vec::with_capacity(text_len);
+    for (raw, count) in text {
+        let shown = match labels.and_then(|l| l.get(&raw)) {
+            Some(label) => label.to_string(),
+            None => raw.clone(),
+        };
+        let mut entry = serde_json::Map::with_capacity(3);
+        let _ = entry.insert("value".to_string(), serde_json::Value::String(shown));
+        let _ = entry.insert("raw".to_string(), serde_json::Value::String(raw));
+        let _ = entry.insert("count".to_string(), serde_json::Value::from(count));
+        text_entries.push(serde_json::Value::Object(entry));
+    }
+
+    let mut judgment_obj = serde_json::Map::with_capacity(5);
+    let _ = judgment_obj.insert(
+        "no_recon".to_string(),
+        serde_json::Value::from(judgment.no_recon),
+    );
+    let _ = judgment_obj.insert("none".to_string(), serde_json::Value::from(judgment.none));
+    let _ = judgment_obj.insert(
+        "matched".to_string(),
+        serde_json::Value::from(judgment.matched),
+    );
+    let _ = judgment_obj.insert("new".to_string(), serde_json::Value::from(judgment.new));
+    let _ = judgment_obj.insert(
+        "error".to_string(),
+        serde_json::Value::from(judgment.error),
+    );
+
+    let mut boolean_obj = serde_json::Map::with_capacity(4);
+    let _ = boolean_obj.insert(
+        "true".to_string(),
+        serde_json::Value::from(boolean.true_count),
+    );
+    let _ = boolean_obj.insert(
+        "false".to_string(),
+        serde_json::Value::from(boolean.false_count),
+    );
+    let _ = boolean_obj.insert(
+        "null".to_string(),
+        serde_json::Value::from(boolean.null_count),
+    );
+    let _ = boolean_obj.insert(
+        "other".to_string(),
+        serde_json::Value::from(boolean.other_count),
+    );
+
+    let mut root = serde_json::Map::with_capacity(6);
+    let _ = root.insert("column".to_string(), serde_json::Value::from(column));
+    let _ = root.insert("text".to_string(), serde_json::Value::Array(text_entries));
+    let _ = root.insert("numeric".to_string(), stats_json(&numeric));
+    let _ = root.insert(
+        "judgment".to_string(),
+        serde_json::Value::Object(judgment_obj),
+    );
+    let _ = root.insert("best_score".to_string(), stats_json(&best_score));
+    let _ = root.insert(
+        "boolean".to_string(),
+        serde_json::Value::Object(boolean_obj),
+    );
+    let value = serde_json::Value::Object(root);
+
+    let limit = crate::MAX_EXPORT_OUTPUT_BYTES;
+    let est_bytes = 512usize
+        .saturating_add(text_len.saturating_mul(64))
+        .saturating_add(bucket_len.saturating_mul(64))
+        .min(MAX_PREALLOC_BYTES)
+        .min(limit);
+    let mut writer = crate::capped::CappedWriter::new(Vec::with_capacity(est_bytes), limit);
+    let res = serde_json::to_writer_pretty(&mut writer, &value);
+    if writer.tripped() {
+        return Err(ExportError::OutputLimit { limit });
+    }
+    res?;
+    Ok(String::from_utf8(writer.into_inner())?)
+}
+
+/// Hard upper bound on points emitted by [`export_scatterplot_svg`].
+pub const MAX_SCATTERPLOT_POINTS: usize = 50_000;
+
+/// Options controlling [`export_scatterplot_svg`] layout and bounds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScatterplotSvgOptions {
+    /// SVG canvas width in pixels (clamped to `120..=4096`).
+    pub width: u32,
+    /// SVG canvas height in pixels (clamped to `120..=4096`).
+    pub height: u32,
+    /// Optional chart title (XML-escaped).
+    pub title: Option<String>,
+    /// Optional X-axis label (defaults to the X column name).
+    pub x_label: Option<String>,
+    /// Optional Y-axis label (defaults to the Y column name).
+    pub y_label: Option<String>,
+    /// Maximum plotted points (clamped to `1..=MAX_SCATTERPLOT_POINTS`).
+    pub max_points: usize,
+}
+
+impl Default for ScatterplotSvgOptions {
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 400,
+            title: None,
+            x_label: None,
+            y_label: None,
+            max_points: 10_000,
+        }
+    }
+}
+
+/// Single-pass XML text/attribute escaping directly into `out`.
+fn write_xml_escaped(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&apos;",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&text[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+}
+
+/// Exports a pure-Rust, zero-dependency scatterplot SVG comparing two
+/// numeric columns (`x_col`, `y_col`), streamed through
+/// `crate::capped::CappedWriter` at
+/// [`crate::MAX_EXPORT_OUTPUT_BYTES`].
+///
+/// Output is deterministic across runs: non-numeric, null, and
+/// non-finite rows are skipped and counted; at most
+/// `options.max_points` (clamped to `1..=MAX_SCATTERPLOT_POINTS`)
+/// points are emitted in grid order.
+pub fn export_scatterplot_svg(
+    grid: &Grid,
+    x_col: usize,
+    y_col: usize,
+    options: &ScatterplotSvgOptions,
+) -> Result<String, ExportError> {
+    let names = grid.column_model().names();
+    if x_col >= names.len() {
+        return Err(ExportError::Core(
+            refiners_core::RefineError::ColumnIndexOutOfBounds {
+                index: x_col,
+                len: names.len(),
+            },
+        ));
+    }
+    if y_col >= names.len() {
+        return Err(ExportError::Core(
+            refiners_core::RefineError::ColumnIndexOutOfBounds {
+                index: y_col,
+                len: names.len(),
+            },
+        ));
+    }
+
+    let max_points = options.max_points.clamp(1, MAX_SCATTERPLOT_POINTS);
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    let mut skipped = 0usize;
+    let mut truncated = false;
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+
+    for row in grid.rows() {
+        let x_val = row.get(x_col).map(|c| c.value());
+        let y_val = row.get(y_col).map(|c| c.value());
+        let (Some(refiners_core::CellValue::Number(x)), Some(refiners_core::CellValue::Number(y))) =
+            (x_val, y_val)
+        else {
+            skipped += 1;
+            continue;
+        };
+        if !x.is_finite() || !y.is_finite() {
+            skipped += 1;
+            continue;
+        }
+        if points.len() >= max_points {
+            truncated = true;
+            break;
+        }
+        x_min = x_min.min(*x);
+        x_max = x_max.max(*x);
+        y_min = y_min.min(*y);
+        y_max = y_max.max(*y);
+        points.push((*x, *y));
+    }
+
+    let width = options.width.clamp(120, 4096);
+    let height = options.height.clamp(120, 4096);
+    let margin_left = 68.0_f64;
+    let margin_right = 24.0_f64;
+    let margin_top = if options.title.is_some() { 44.0 } else { 24.0 };
+    let margin_bottom = 52.0_f64;
+    let plot_w = (f64::from(width) - margin_left - margin_right).max(1.0);
+    let plot_h = (f64::from(height) - margin_top - margin_bottom).max(1.0);
+
+    let (x0, x1) = if points.is_empty() {
+        (0.0, 1.0)
+    } else if x_max <= x_min {
+        (x_min - 1.0, x_max + 1.0)
+    } else {
+        (x_min, x_max)
+    };
+    let (y0, y1) = if points.is_empty() {
+        (0.0, 1.0)
+    } else if y_max <= y_min {
+        (y_min - 1.0, y_max + 1.0)
+    } else {
+        (y_min, y_max)
+    };
+
+    let x_label = options.x_label.as_deref().unwrap_or(names[x_col].as_str());
+    let y_label = options.y_label.as_deref().unwrap_or(names[y_col].as_str());
+
+    let limit = crate::MAX_EXPORT_OUTPUT_BYTES;
+    let est_bytes = points
+        .len()
+        .saturating_mul(64)
+        .saturating_add(1024)
+        .min(MAX_PREALLOC_BYTES)
+        .min(limit);
+    let mut writer = crate::capped::CappedWriter::new(Vec::with_capacity(est_bytes), limit);
+    let mut buf = String::with_capacity(192);
+
+    let res = (|| -> std::io::Result<()> {
+        buf.clear();
+        let _ = writeln!(
+            buf,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" font-family=\"sans-serif\">"
+        );
+        let _ = writeln!(
+            buf,
+            "<rect x=\"0\" y=\"0\" width=\"{width}\" height=\"{height}\" fill=\"#ffffff\"/>"
+        );
+        if let Some(title) = &options.title {
+            let _ = write!(
+                buf,
+                "<text x=\"{:.2}\" y=\"24\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"600\" fill=\"#111827\">",
+                f64::from(width) / 2.0
+            );
+            write_xml_escaped(&mut buf, title);
+            buf.push_str("</text>\n");
+        }
+        std::io::Write::write_all(&mut writer, buf.as_bytes())?;
+
+        // Gridlines and 5 deterministic ticks per axis (0%, 25%, 50%, 75%, 100%).
+        let ticks = 4usize;
+        for step in 0..=ticks {
+            let frac = step as f64 / ticks as f64;
+            let px = margin_left + frac * plot_w;
+            let py = margin_top + plot_h - frac * plot_h;
+            let vx = x0 + frac * (x1 - x0);
+            let vy = y0 + frac * (y1 - y0);
+
+            buf.clear();
+            let _ = writeln!(
+                buf,
+                "<line x1=\"{px:.2}\" y1=\"{margin_top:.2}\" x2=\"{px:.2}\" y2=\"{:.2}\" stroke=\"#e5e7eb\" stroke-width=\"1\"/>",
+                margin_top + plot_h
+            );
+            let _ = writeln!(
+                buf,
+                "<line x1=\"{margin_left:.2}\" y1=\"{py:.2}\" x2=\"{:.2}\" y2=\"{py:.2}\" stroke=\"#e5e7eb\" stroke-width=\"1\"/>",
+                margin_left + plot_w
+            );
+            let _ = writeln!(
+                buf,
+                "<text x=\"{px:.2}\" y=\"{:.2}\" text-anchor=\"middle\" font-size=\"10\" fill=\"#4b5563\">{vx:.2}</text>",
+                margin_top + plot_h + 15.0
+            );
+            let _ = writeln!(
+                buf,
+                "<text x=\"{:.2}\" y=\"{:.2}\" text-anchor=\"end\" font-size=\"10\" fill=\"#4b5563\">{vy:.2}</text>",
+                margin_left - 8.0,
+                py + 3.0
+            );
+            std::io::Write::write_all(&mut writer, buf.as_bytes())?;
+        }
+
+        // Axes and labels.
+        buf.clear();
+        let _ = writeln!(
+            buf,
+            "<line x1=\"{margin_left:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"#374151\" stroke-width=\"1.25\"/>",
+            margin_top + plot_h,
+            margin_left + plot_w,
+            margin_top + plot_h
+        );
+        let _ = writeln!(
+            buf,
+            "<line x1=\"{margin_left:.2}\" y1=\"{margin_top:.2}\" x2=\"{margin_left:.2}\" y2=\"{:.2}\" stroke=\"#374151\" stroke-width=\"1.25\"/>",
+            margin_top + plot_h
+        );
+        let _ = write!(
+            buf,
+            "<text x=\"{:.2}\" y=\"{:.2}\" text-anchor=\"middle\" font-size=\"12\" fill=\"#111827\">",
+            margin_left + plot_w / 2.0,
+            f64::from(height) - 18.0
+        );
+        write_xml_escaped(&mut buf, x_label);
+        buf.push_str("</text>\n");
+        let y_mid = margin_top + plot_h / 2.0;
+        let _ = write!(
+            buf,
+            "<text x=\"16\" y=\"{y_mid:.2}\" text-anchor=\"middle\" font-size=\"12\" fill=\"#111827\" transform=\"rotate(-90 16 {y_mid:.2})\">"
+        );
+        write_xml_escaped(&mut buf, y_label);
+        buf.push_str("</text>\n");
+        std::io::Write::write_all(&mut writer, buf.as_bytes())?;
+
+        if points.is_empty() {
+            buf.clear();
+            let _ = writeln!(
+                buf,
+                "<text x=\"{:.2}\" y=\"{y_mid:.2}\" text-anchor=\"middle\" font-size=\"13\" fill=\"#6b7280\">No numeric data</text>",
+                margin_left + plot_w / 2.0
+            );
+            std::io::Write::write_all(&mut writer, buf.as_bytes())?;
+        } else {
+            let x_span = x1 - x0;
+            let y_span = y1 - y0;
+            for (x, y) in &points {
+                let cx = margin_left + ((x - x0) / x_span) * plot_w;
+                let cy = margin_top + plot_h - ((y - y0) / y_span) * plot_h;
+                buf.clear();
+                let _ = writeln!(
+                    buf,
+                    "<circle cx=\"{cx:.2}\" cy=\"{cy:.2}\" r=\"2.5\" fill=\"#2563eb\" fill-opacity=\"0.75\"/>"
+                );
+                std::io::Write::write_all(&mut writer, buf.as_bytes())?;
+            }
+        }
+
+        if truncated || skipped > 0 {
+            buf.clear();
+            let _ = write!(
+                buf,
+                "<text x=\"{:.2}\" y=\"{:.2}\" text-anchor=\"end\" font-size=\"10\" fill=\"#6b7280\">",
+                margin_left + plot_w,
+                f64::from(height) - 4.0
+            );
+            if truncated {
+                let _ = write!(buf, "showing first {} points", points.len());
+                if skipped > 0 {
+                    buf.push_str("; ");
+                }
+            }
+            if skipped > 0 {
+                let _ = write!(buf, "skipped {skipped} non-numeric");
+            }
+            buf.push_str("</text>\n");
+            std::io::Write::write_all(&mut writer, buf.as_bytes())?;
+        }
+
+        std::io::Write::write_all(&mut writer, b"</svg>\n")
+    })();
+
+    if writer.tripped() {
+        return Err(ExportError::OutputLimit { limit });
+    }
+    res?;
+    Ok(String::from_utf8(writer.into_inner())?)
 }
 
 #[cfg(test)]
@@ -390,8 +853,9 @@ mod tests {
         assert!(csv.contains("best_score,mean,68.75"), "unexpected: {csv}");
     }
 
+    // csv numeric column reports stats and buckets
     #[test]
-    fn csv_numeric_column_reports_stats_and_buckets() {
+    fn csv_num_col_reports_stats_and_buckets() {
         let g = facet_grid();
         let csv = export_facets_csv(&g, 1).unwrap();
         assert!(csv.contains("numeric,count,2"), "unexpected: {csv}");
@@ -403,12 +867,13 @@ mod tests {
         assert!(csv.contains("numeric,min,10"), "unexpected: {csv}");
         assert!(csv.contains("numeric,max,20"), "unexpected: {csv}");
         assert!(csv.contains("numeric,mean,15"), "unexpected: {csv}");
-        // Bucket keys contain a comma, so write_record quotes them.
+        // Bucket keys contain a comma, so write_csv_field quotes them.
         assert!(csv.contains("numeric,\"bucket "), "unexpected: {csv}");
     }
 
+    // boolean facet is exported in csv and json
     #[test]
-    fn boolean_facet_is_exported_in_csv_and_json() {
+    fn boolean_fct_is_expt_in_csv_and_json() {
         let g = grid(
             &["active"],
             vec![
@@ -491,8 +956,9 @@ mod tests {
         assert_eq!(v["numeric"]["count"], serde_json::json!(0));
     }
 
+    // label overlay shows labels and keeps raw in json
     #[test]
-    fn label_overlay_shows_labels_and_keeps_raw_in_json() {
+    fn lbl_overlay_shows_lbls_keeps_raw_json() {
         // #1011: the overlay replaces the display value; JSON keeps
         // the raw value alongside so identity is never lost.
         let g = grid(
@@ -523,5 +989,86 @@ mod tests {
         let plain = export_facets_json(&g, 0).unwrap();
         let pv: serde_json::Value = serde_json::from_str(&plain).unwrap();
         assert_eq!(pv["text"][0]["value"], pv["text"][0]["raw"]);
+    }
+
+    // scatterplot svg renders axes labels points and escapes xml
+    #[test]
+    fn scatterplot_svg_renders_axes_lbls_points() {
+        let g = grid(
+            &["x <col>", "y & \"col\""],
+            vec![
+                vec![CellValue::number(0.0), CellValue::number(10.0)],
+                vec![CellValue::number(5.0), CellValue::number(20.0)],
+                vec![CellValue::number(10.0), CellValue::number(30.0)],
+            ],
+        );
+        let opts = ScatterplotSvgOptions {
+            width: 500,
+            height: 300,
+            title: Some("A < B & 'C' \"D\"".to_string()),
+            ..ScatterplotSvgOptions::default()
+        };
+        let svg1 = export_scatterplot_svg(&g, 0, 1, &opts).unwrap();
+        let svg2 = export_scatterplot_svg(&g, 0, 1, &opts).unwrap();
+        assert_eq!(svg1, svg2, "output must be deterministic");
+        assert!(svg1.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"500\" height=\"300\""));
+        assert!(svg1.contains("A &lt; B &amp; &apos;C&apos; &quot;D&quot;"));
+        assert!(svg1.contains("x &lt;col&gt;"));
+        assert!(svg1.contains("y &amp; &quot;col&quot;"));
+        assert_eq!(svg1.matches("<circle ").count(), 3);
+        assert!(svg1.ends_with("</svg>\n"));
+    }
+
+    // scatterplot svg handles empty zero span and skips non numeric
+    #[test]
+    fn scatterplot_svg_hnd_emp_zero_span_skips() {
+        let empty = grid(&["x", "y"], vec![]);
+        let svg_empty =
+            export_scatterplot_svg(&empty, 0, 1, &ScatterplotSvgOptions::default()).unwrap();
+        assert!(svg_empty.contains("No numeric data"));
+        assert_eq!(svg_empty.matches("<circle ").count(), 0);
+
+        let mixed = grid(
+            &["x", "y"],
+            vec![
+                vec![CellValue::number(5.0), CellValue::number(7.0)],
+                vec![CellValue::Null, CellValue::number(8.0)],
+                vec![CellValue::string("bad"), CellValue::number(9.0)],
+                vec![CellValue::number(f64::NAN), CellValue::number(1.0)],
+            ],
+        );
+        let svg_one =
+            export_scatterplot_svg(&mixed, 0, 1, &ScatterplotSvgOptions::default()).unwrap();
+        assert_eq!(svg_one.matches("<circle ").count(), 1);
+        assert!(svg_one.contains("skipped 3 non-numeric"));
+    }
+
+    // scatterplot svg respects max points cap and column bounds
+    #[test]
+    fn scatterplot_svg_respects_max_points_cap() {
+        let rows: Vec<Vec<CellValue>> = (0..10)
+            .map(|i| vec![CellValue::number(i as f64), CellValue::number((i * 2) as f64)])
+            .collect();
+        let g = grid(&["x", "y"], rows);
+        let opts = ScatterplotSvgOptions {
+            max_points: 4,
+            ..ScatterplotSvgOptions::default()
+        };
+        let svg = export_scatterplot_svg(&g, 0, 1, &opts).unwrap();
+        assert_eq!(svg.matches("<circle ").count(), 4);
+        assert!(svg.contains("showing first 4 points"));
+
+        assert!(matches!(
+            export_scatterplot_svg(&g, 9, 0, &ScatterplotSvgOptions::default()),
+            Err(ExportError::Core(
+                refiners_core::RefineError::ColumnIndexOutOfBounds { .. }
+            ))
+        ));
+        assert!(matches!(
+            export_scatterplot_svg(&g, 0, 9, &ScatterplotSvgOptions::default()),
+            Err(ExportError::Core(
+                refiners_core::RefineError::ColumnIndexOutOfBounds { .. }
+            ))
+        ));
     }
 }

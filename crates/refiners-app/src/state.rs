@@ -8,17 +8,18 @@
 use crate::duckdb::{ProjectListingEntry, ProofReport, ProofStep, StorageFormat};
 use refiners_core::facet::FacetValueLabels;
 use refiners_core::importer::{
-    import_archive, import_fixed_width, import_rdf, import_sql, import_xls, ArchiveFormat,
-    ArchiveOptions, FixedWidthOptions, RdfFormat, RdfOptions, SqlOptions, XlsOptions,
+    import_archive, import_fixed_width, import_pc_axis, import_rdf, import_sql, import_wikitext,
+    import_xls, import_zst, ArchiveFormat, ArchiveOptions, FixedWidthOptions, RdfFormat,
+    RdfOptions, SqlOptions, XlsOptions,
 };
 use refiners_core::{
     best_score_facet, cluster_column, cluster_column_knn, import_csv, import_json, import_xml,
-    judgment_facet, transform_column_with_options, Cell, CellValue, Cluster, ColumnModel,
-    ColumnProfile, CsvOptions, DataExtProperty, DataExtendOperation, Distance, EncodingOption,
-    Grid, GridMode, History, JsonOptions, JudgmentFacetStats, Keyer, MarcEncoding,
-    NumericFacetStats, OnError, Operation, QueryOptions, RdfSyntax, Recon, ReconCandidate,
-    ReconJudgment, ReconServiceManifest, ReconV1Manifest, Row, ServiceManifest, TransformOptions,
-    XmlOptions,
+    judgment_facet, transform_column_with_options, Cell, CellValue, Cluster,
+    ColumnModel, ColumnProfile, CsvOptions, DataExtProperty, DataExtendOperation, Distance,
+    EncodingOption, Grid, GridMode, History, JsonOptions, JudgmentFacetStats, Keyer, MarcEncoding,
+    NumericFacetStats, OnError, Operation, OperationRecipe, QueryOptions, RdfSyntax, Recon,
+    ReconCandidate, ReconJudgment, ReconServiceManifest, ReconV1Manifest, Row, ServiceManifest,
+    TransformOptions, XmlOptions,
 };
 use refiners_export::archive_exporter::{history_to_json, operation_to_json};
 use refiners_export::sql_exporter::escape_identifier;
@@ -49,6 +50,172 @@ pub const RESPONSIVE_STYLE: &str = r#"
     box-sizing: border-box;
     min-width: 0;
     max-width: 100%;
+}
+.refiners-col-menu {
+    position: fixed;
+    z-index: 90;
+    min-width: 196px;
+    max-width: calc(100vw - 16px);
+    max-height: calc(100vh - 20px);
+    overflow-y: auto;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-menu, 8px);
+    padding: 5px;
+    box-shadow: var(--shadow-menu, 0 10px 30px rgba(0, 0, 0, 0.14), 0 1px 4px rgba(0, 0, 0, 0.08));
+    box-sizing: border-box;
+}
+.refiners-col-menu-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: var(--radius-control, 6px);
+    list-style: none;
+    cursor: pointer;
+    color: var(--accent);
+    font-size: 0.88rem;
+    transition: background 120ms ease;
+}
+.refiners-col-menu-btn:hover {
+    background: var(--accent-bg);
+}
+.refiners-col-menu button:hover {
+    background: var(--accent-bg) !important;
+    color: var(--text) !important;
+}
+.refiners-col-menu summary:hover {
+    background: var(--surface-alt);
+}
+.refiners-facet-item {
+    border-bottom: 1px solid var(--border-hairline, rgba(52, 58, 68, 0.14));
+    padding: 2px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-height: 24px;
+    justify-content: center;
+}
+.refiners-facet-item:last-child {
+    border-bottom: none;
+}
+.refiners-facet-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    opacity: 0;
+    transition: opacity 120ms ease;
+}
+.refiners-facet-item:hover .refiners-facet-actions,
+.refiners-facet-item:focus-within .refiners-facet-actions {
+    opacity: 1;
+}
+@media (hover: none), (pointer: coarse) {
+    .refiners-facet-actions {
+        opacity: 1;
+    }
+}
+.refiners-home {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 20px 16px 28px;
+    box-sizing: border-box;
+}
+.refiners-home-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+}
+.refiners-home-nav {
+    display: flex;
+    gap: 4px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 14px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+}
+.refiners-home-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card, 10px);
+    padding: 16px 18px;
+    box-shadow: var(--shadow-card, 0 1px 2px rgba(0, 0, 0, 0.04));
+    box-sizing: border-box;
+}
+.refiners-home-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 14px;
+}
+.refiners-persona-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    gap: 7px;
+}
+.refiners-persona-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    padding: 7px 9px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 0.82rem;
+    line-height: 1.28;
+    box-sizing: border-box;
+    transition: border-color 120ms ease, background 120ms ease;
+}
+.refiners-persona-card:hover {
+    border-color: var(--accent);
+    background: var(--accent-bg);
+}
+.refiners-persona-card:has(input:checked) {
+    border-color: var(--accent);
+    background: var(--accent-bg);
+    box-shadow: inset 0 0 0 1px var(--accent);
+}
+.refiners-persona-desc {
+    display: block;
+    font-size: 0.72rem;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.refiners-term-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--surface);
+    margin-top: 12px;
+}
+@media (pointer: coarse) {
+    .refiners-header button,
+    .refiners-header select,
+    .refiners-header details > summary,
+    .refiners-tab,
+    .refiners-link-btn,
+    .refiners-col-menu-btn,
+    .refiners-col-menu button,
+    .refiners-chip {
+        min-height: 44px;
+        min-width: 44px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+    .refiners-col-menu button {
+        justify-content: flex-start;
+    }
 }
 @media (max-width: 900px) {
     .refiners-main {
@@ -82,10 +249,65 @@ pub const RESPONSIVE_STYLE: &str = r#"
         max-width: 100% !important;
     }
 }
+@media (max-width: 640px) {
+    .refiners-header {
+        gap: 6px !important;
+        padding: 6px 10px !important;
+    }
+    .refiners-status {
+        overflow-wrap: anywhere;
+        gap: 6px !important;
+        padding: 5px 10px !important;
+    }
+    .refiners-header .refiners-menu-panel {
+        position: fixed !important;
+        top: auto !important;
+        left: 8px !important;
+        right: 8px !important;
+        width: auto !important;
+        max-width: calc(100vw - 16px) !important;
+        max-height: 70vh !important;
+        box-sizing: border-box;
+    }
+    .refiners-content .refiners-tabs {
+        flex-wrap: nowrap !important;
+        overflow-x: auto !important;
+        -webkit-overflow-scrolling: touch;
+    }
+    .refiners-persona-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    }
+    .refiners-col-menu {
+        left: 8px !important;
+        right: 8px !important;
+        max-width: calc(100vw - 16px) !important;
+    }
+}
 @media (max-width: 480px) {
     .refiners-main {
         gap: 6px !important;
         padding: 6px !important;
+    }
+    .refiners-home {
+        padding: 12px 10px 20px;
+    }
+}
+@media (max-width: 420px) {
+    .refiners-persona-grid {
+        grid-template-columns: 1fr !important;
+    }
+}
+@media (max-width: 340px) {
+    .refiners-header {
+        padding: 5px 6px !important;
+        gap: 4px !important;
+    }
+    .refiners-home-card,
+    .refiners-panel-card {
+        padding: 10px !important;
+    }
+    .refiners-home-grid {
+        grid-template-columns: 1fr !important;
     }
 }
 "#;
@@ -178,6 +400,10 @@ pub enum ImportFormatKind {
     FixedWidth,
     /// SQL dump (`CREATE TABLE` / `INSERT ... VALUES ...`).
     Sql,
+    /// PC-Axis statistical cube file (`.px`).
+    PcAxis,
+    /// MediaWiki wikitext table (`.wiki` / `.wikitext`).
+    Wikitext,
     /// Spreadsheet formats (.xlsx / .xls / .xlsm / .xlsb / .ods) —
     /// imported from the picked file's bytes via `import_xls` with
     /// `XlsOptions` (sheet name/index, header rows, trimming, empty-row
@@ -188,18 +414,27 @@ pub enum ImportFormatKind {
     /// `import_archive_bytes` / `import_archive`, never through the
     /// text pipeline.
     Archive,
+    /// Zstd-compressed single file or tar archive (`.zst` / `.tar.zst` / `.tzst`)
+    /// — imported from the picked file's bytes via `import_zst` or `import_archive`.
+    Zstd,
     /// MARC bibliographic records (.mrc/.marc binary ISO 2709,
     /// .marcxml, .marcjson) — imported from the file BYTES via
     /// `refiners_core::import_marc`, never through the text pipeline
     /// (binary ISO 2709 is not UTF-8 text).
     Marc,
+    /// Offline ORCID v3.0 record files (.xml/.json) — parsed locally
+    /// via `refiners_core::orcid` with NO live ORCID API calls.
+    Orcid,
+    /// Apache Parquet files (.parquet) — read via DuckDB-WASM `read_parquet`
+    /// (requires DuckDB to be initialized in the Projects panel).
+    Parquet,
     /// Nothing recognizable; the user must pick a format explicitly.
     Unknown,
 }
 
 impl ImportFormatKind {
     /// All formats, in dropdown order.
-    pub const ALL: [ImportFormatKind; 12] = [
+    pub const ALL: [ImportFormatKind; 17] = [
         ImportFormatKind::Csv,
         ImportFormatKind::Tsv,
         ImportFormatKind::Json,
@@ -208,9 +443,14 @@ impl ImportFormatKind {
         ImportFormatKind::RdfTurtle,
         ImportFormatKind::FixedWidth,
         ImportFormatKind::Sql,
+        ImportFormatKind::PcAxis,
+        ImportFormatKind::Wikitext,
         ImportFormatKind::Marc,
+        ImportFormatKind::Orcid,
         ImportFormatKind::Spreadsheet,
         ImportFormatKind::Archive,
+        ImportFormatKind::Zstd,
+        ImportFormatKind::Parquet,
         ImportFormatKind::Unknown,
     ];
 
@@ -222,12 +462,17 @@ impl ImportFormatKind {
             ImportFormatKind::Json => "JSON",
             ImportFormatKind::Ndjson => "NDJSON / JSON Lines",
             ImportFormatKind::Xml => "XML",
-            ImportFormatKind::RdfTurtle => "RDF / Turtle (.ttl)",
+            ImportFormatKind::RdfTurtle => "RDF (.ttl/.nt/.rdf/.jsonld)",
             ImportFormatKind::FixedWidth => "Fixed-width text",
             ImportFormatKind::Sql => "SQL dump (.sql)",
+            ImportFormatKind::PcAxis => "PC-Axis (.px)",
+            ImportFormatKind::Wikitext => "Wikitext table (.wiki/.wikitext)",
             ImportFormatKind::Marc => "MARC (.mrc/.marc/.marcxml/.marcjson)",
+            ImportFormatKind::Orcid => "ORCID v3.0 (.xml/.json — offline file)",
             ImportFormatKind::Spreadsheet => "Spreadsheet (.xlsx/.xls/.xlsm/.xlsb/.ods)",
             ImportFormatKind::Archive => "Archive (.zip/.tar.gz)",
+            ImportFormatKind::Zstd => "Zstd (.zst/.tar.zst)",
+            ImportFormatKind::Parquet => "Parquet (.parquet — DuckDB)",
             ImportFormatKind::Unknown => "Unknown — pick a format",
         }
     }
@@ -241,10 +486,24 @@ impl ImportFormatKind {
     }
 }
 
+/// Strips a trailing `.zst` suffix so `import_zst` can detect the inner format.
+pub fn zst_inner_name(file_name: &str) -> String {
+    let trimmed = file_name.trim();
+    if let Some(stem) = trimmed
+        .strip_suffix(".zst")
+        .or_else(|| trimmed.strip_suffix(".ZST"))
+    {
+        if !stem.is_empty() && stem.contains('.') {
+            return stem.to_string();
+        }
+    }
+    "data.csv".to_string()
+}
+
 /// Detects the import format from a file name and a content preview.
 ///
 /// A recognized extension wins; otherwise the first non-whitespace
-/// content is sniffed: `{`/`[` → JSON, `<` → XML, then the first line's
+/// content is sniffed: `{|` → Wikitext, `{`/`[` → JSON, `<` → XML, then the first line's
 /// delimiters are counted *outside quotes* — more tabs than commas →
 /// TSV, otherwise CSV when any comma is present (commas win ties).
 /// Anything else is [`ImportFormatKind::Unknown`]. The preview should
@@ -256,6 +515,9 @@ pub fn detect_format(filename: &str, content_preview: &str) -> ImportFormatKind 
     let lower = filename.to_lowercase();
     if lower.ends_with(".tar.gz") {
         return ImportFormatKind::Archive;
+    }
+    if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") || lower.ends_with(".zst") {
+        return ImportFormatKind::Zstd;
     }
     // Only treat the suffix as an extension when a dot is present, so a
     // dotless file name falls through to content sniffing.
@@ -270,15 +532,20 @@ pub fn detect_format(filename: &str, content_preview: &str) -> ImportFormatKind 
         "json" => return ImportFormatKind::Json,
         "ndjson" | "jsonl" => return ImportFormatKind::Ndjson,
         "xml" => return ImportFormatKind::Xml,
-        "ttl" => return ImportFormatKind::RdfTurtle,
+        "ttl" | "nt" | "ntriples" | "rdf" | "owl" | "jsonld" => {
+            return ImportFormatKind::RdfTurtle
+        }
         "fwf" => return ImportFormatKind::FixedWidth,
         "sql" => return ImportFormatKind::Sql,
+        "px" => return ImportFormatKind::PcAxis,
+        "wiki" | "wikitext" => return ImportFormatKind::Wikitext,
         // MARC: binary ISO 2709 (.mrc/.marc) and the text serializations
         // (.marcxml/.marcjson) all import through `import_marc` on the
         // file bytes; the format option distinguishes them.
         "mrc" | "marc" | "marcxml" | "marcjson" => return ImportFormatKind::Marc,
         "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => return ImportFormatKind::Spreadsheet,
         "zip" => return ImportFormatKind::Archive,
+        "parquet" => return ImportFormatKind::Parquet,
         _ => {}
     }
     sniff_format(content_preview)
@@ -287,6 +554,9 @@ pub fn detect_format(filename: &str, content_preview: &str) -> ImportFormatKind 
 /// Content-only format sniffing for files without a recognized extension.
 fn sniff_format(content_preview: &str) -> ImportFormatKind {
     let trimmed = content_preview.trim_start();
+    if trimmed.starts_with("{|") {
+        return ImportFormatKind::Wikitext;
+    }
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         return ImportFormatKind::Json;
     }
@@ -422,14 +692,175 @@ fn import_ndjson_text(text: &str, max_rows: Option<usize>) -> Result<Grid, Strin
     check_import_budget(grid)
 }
 
-/// Imports Turtle RDF text via `refiners_core::importer::import_rdf`.
-fn import_turtle_text(text: &str, max_rows: Option<usize>) -> Result<Grid, String> {
+/// RDF serialization syntaxes exposed by the Import panel.
+pub const RDF_FORMATS: [RdfFormat; 4] = [
+    RdfFormat::Turtle,
+    RdfFormat::NTriples,
+    RdfFormat::RdfXml,
+    RdfFormat::JsonLd,
+];
+
+/// Human-readable label for an RDF import syntax.
+pub fn rdf_format_label(format: RdfFormat) -> &'static str {
+    match format {
+        RdfFormat::Turtle => "Turtle (.ttl)",
+        RdfFormat::NTriples => "N-Triples (.nt)",
+        RdfFormat::RdfXml => "RDF/XML (.rdf)",
+        RdfFormat::JsonLd => "JSON-LD (.jsonld)",
+    }
+}
+
+/// Parses an RDF import syntax label back to [`RdfFormat`].
+pub fn rdf_format_from_label(label: &str) -> Option<RdfFormat> {
+    RDF_FORMATS
+        .iter()
+        .copied()
+        .find(|f| rdf_format_label(*f) == label)
+}
+
+/// Infers an [`RdfFormat`] from a file extension (defaulting to Turtle).
+pub fn rdf_format_for_file(file_name: &str) -> RdfFormat {
+    let lower = file_name.to_lowercase();
+    if lower.ends_with(".nt") || lower.ends_with(".ntriples") {
+        RdfFormat::NTriples
+    } else if lower.ends_with(".rdf") || lower.ends_with(".owl") {
+        RdfFormat::RdfXml
+    } else if lower.ends_with(".jsonld") {
+        RdfFormat::JsonLd
+    } else {
+        RdfFormat::Turtle
+    }
+}
+
+/// Imports RDF text in the selected [`RdfFormat`] via `refiners_core::importer::import_rdf`.
+fn import_rdf_text(
+    text: &str,
+    format: RdfFormat,
+    max_rows: Option<usize>,
+) -> Result<Grid, String> {
     let options = RdfOptions {
-        format: RdfFormat::Turtle,
+        format,
         max_rows,
         ..RdfOptions::default()
     };
     let grid = import_rdf(text, &options).map_err(|e| e.to_string())?;
+    check_import_budget(grid)
+}
+
+/// Offline ORCID v3.0 file format choice (strictly local file upload; no live API calls).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrcidFileFormat {
+    Auto,
+    Xml,
+    Json,
+}
+
+impl OrcidFileFormat {
+    pub const ALL: [OrcidFileFormat; 3] = [
+        OrcidFileFormat::Auto,
+        OrcidFileFormat::Xml,
+        OrcidFileFormat::Json,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OrcidFileFormat::Auto => "Auto (.xml / .json)",
+            OrcidFileFormat::Xml => "XML (.xml)",
+            OrcidFileFormat::Json => "JSON (.json)",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<OrcidFileFormat> {
+        Self::ALL.iter().copied().find(|f| f.label() == label)
+    }
+}
+
+/// Documented ORCID v3.0 JSON root kinds accepted by `refiners_core::orcid::import_orcid_json`.
+pub const ORCID_JSON_KINDS: [&str; 5] = [
+    "record",
+    "person",
+    "works",
+    "search",
+    "expanded-search",
+];
+
+/// Available ORCID v3.0 flattened sections as `(key, label)` pairs.
+pub const ORCID_SECTIONS: [(&str, &str); 14] = [
+    ("works", "Works"),
+    ("fundings", "Fundings"),
+    ("affiliations", "Affiliations"),
+    ("peer_reviews", "Peer reviews"),
+    ("research_resources", "Research resources"),
+    ("research_resource_items", "Research resource items"),
+    ("research_resource_hosts", "Research resource hosts"),
+    ("contributors", "Contributors"),
+    ("external_ids", "External IDs"),
+    ("person", "Person"),
+    ("person_items", "Person items"),
+    ("history", "History"),
+    ("search_results", "Search results"),
+    ("errors", "Errors"),
+];
+
+/// Maps a UI section key to `refiners_core::orcid::OrcidSection`.
+pub fn orcid_section_from_key(key: &str) -> Option<refiners_core::orcid::OrcidSection> {
+    use refiners_core::orcid::OrcidSection;
+    match key {
+        "works" => Some(OrcidSection::Works),
+        "fundings" => Some(OrcidSection::Fundings),
+        "affiliations" => Some(OrcidSection::Affiliations),
+        "peer_reviews" => Some(OrcidSection::PeerReviews),
+        "research_resources" => Some(OrcidSection::ResearchResources),
+        "research_resource_items" => Some(OrcidSection::ResearchResourceItems),
+        "research_resource_hosts" => Some(OrcidSection::ResearchResourceHosts),
+        "contributors" => Some(OrcidSection::Contributors),
+        "external_ids" => Some(OrcidSection::ExternalIds),
+        "person" => Some(OrcidSection::Person),
+        "person_items" => Some(OrcidSection::PersonItems),
+        "history" => Some(OrcidSection::History),
+        "search_results" => Some(OrcidSection::SearchResults),
+        "errors" => Some(OrcidSection::Errors),
+        _ => None,
+    }
+}
+
+/// Parses an offline ORCID v3.0 XML or JSON file upload into a [`Grid`].
+/// Never performs any network request.
+pub fn import_orcid_bytes(
+    bytes: &[u8],
+    file_name: &str,
+    file_format: OrcidFileFormat,
+    section_key: &str,
+    json_kind: &str,
+) -> Result<Grid, String> {
+    if bytes.is_empty() {
+        return Err("pick a local ORCID v3.0 XML or JSON file with the file picker (offline only — no live API calls)".to_string());
+    }
+    let section = orcid_section_from_key(section_key)
+        .ok_or_else(|| format!("unknown ORCID section '{section_key}'"))?;
+    let use_json = match file_format {
+        OrcidFileFormat::Xml => false,
+        OrcidFileFormat::Json => true,
+        OrcidFileFormat::Auto => {
+            let lower = file_name.to_lowercase();
+            if lower.ends_with(".json") {
+                true
+            } else if lower.ends_with(".xml") {
+                false
+            } else {
+                let first_non_ws = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+                matches!(first_non_ws, Some(b'{') | Some(b'['))
+            }
+        }
+    };
+    let grid = if use_json {
+        let kind = json_kind.trim();
+        let kind = if kind.is_empty() { "record" } else { kind };
+        refiners_core::orcid::import_orcid_json(kind, bytes, section)
+            .map_err(|e| e.to_string())?
+    } else {
+        refiners_core::orcid::import_orcid_xml(bytes, section).map_err(|e| e.to_string())?
+    };
     check_import_budget(grid)
 }
 
@@ -568,9 +999,23 @@ pub fn import_text(text: &str, format: ImportFormatKind) -> Result<Grid, String>
             let grid = import_xml(text, &options).map_err(|e| e.to_string())?;
             check_import_budget(grid)
         }
-        ImportFormatKind::RdfTurtle => import_turtle_text(text, Some(IMPORT_ROW_BUDGET + 1)),
+        ImportFormatKind::RdfTurtle => {
+            import_rdf_text(text, RdfFormat::Turtle, Some(IMPORT_ROW_BUDGET + 1))
+        }
         ImportFormatKind::FixedWidth => import_fixed_width_text(text, Some(IMPORT_ROW_BUDGET + 1)),
         ImportFormatKind::Sql => import_sql_text(text, Some(IMPORT_ROW_BUDGET + 1)),
+        ImportFormatKind::PcAxis => {
+            let grid = import_pc_axis(text).map_err(|e| e.to_string())?;
+            check_import_budget(grid)
+        }
+        ImportFormatKind::Wikitext => {
+            let grid = import_wikitext(text).map_err(|e| e.to_string())?;
+            check_import_budget(grid)
+        }
+        ImportFormatKind::Orcid => Err(
+            "ORCID v3.0 import reads a local XML/JSON file with the file picker (offline only — no live ORCID API calls)"
+                .to_string(),
+        ),
         ImportFormatKind::Spreadsheet => Err(
             "spreadsheet import (.xlsx/.xls/.xlsm/.xlsb/.ods) reads the file bytes directly — \
              pick a spreadsheet file with the file picker, not the text area"
@@ -581,6 +1026,11 @@ pub fn import_text(text: &str, format: ImportFormatKind) -> Result<Grid, String>
              pick an archive file with the file picker, not the text area"
                 .to_string(),
         ),
+        ImportFormatKind::Zstd => Err(
+            "zstd import (.zst/.tar.zst) reads the file bytes directly — \
+             pick a zstd file with the file picker, not the text area"
+                .to_string(),
+        ),
         // Binary ISO 2709 MARC never flows through the text pipeline:
         // the UI reads the file bytes and calls `import_marc` directly
         // (see `import_marc_bytes`). This arm is defensive — the text
@@ -588,6 +1038,11 @@ pub fn import_text(text: &str, format: ImportFormatKind) -> Result<Grid, String>
         ImportFormatKind::Marc => Err(
             "MARC import reads the file bytes directly (binary .mrc/.marc is not text) — \
              pick a MARC file with the file picker, not the text area"
+                .to_string(),
+        ),
+        ImportFormatKind::Parquet => Err(
+            "Parquet import (.parquet) requires DuckDB and reads the file bytes directly — \
+             pick a .parquet file with the file picker, not the text area"
                 .to_string(),
         ),
         ImportFormatKind::Unknown => Err(
@@ -874,6 +1329,10 @@ pub struct ImportConfig {
     pub xls_header_rows: usize,
     pub xls_trim_strings: bool,
     pub xls_skip_empty_rows: bool,
+    pub rdf_format: RdfFormat,
+    pub orcid_file_format: OrcidFileFormat,
+    pub orcid_section: String,
+    pub orcid_json_kind: String,
 }
 
 impl Default for ImportConfig {
@@ -899,6 +1358,10 @@ impl Default for ImportConfig {
             xls_header_rows: 1,
             xls_trim_strings: false,
             xls_skip_empty_rows: true,
+            rdf_format: RdfFormat::Turtle,
+            orcid_file_format: OrcidFileFormat::Auto,
+            orcid_section: "works".to_string(),
+            orcid_json_kind: "record".to_string(),
         }
     }
 }
@@ -1028,7 +1491,12 @@ pub const IMPORT_TEXTAREA_MAX_BYTES: usize = 256 * 1024;
 pub fn import_textarea_text(format: ImportFormatKind, bytes: &[u8]) -> Option<String> {
     if matches!(
         format,
-        ImportFormatKind::Marc | ImportFormatKind::Spreadsheet | ImportFormatKind::Archive
+        ImportFormatKind::Marc
+            | ImportFormatKind::Orcid
+            | ImportFormatKind::Spreadsheet
+            | ImportFormatKind::Archive
+            | ImportFormatKind::Zstd
+            | ImportFormatKind::Parquet
     ) || bytes.len() > IMPORT_TEXTAREA_MAX_BYTES
     {
         return None;
@@ -1096,7 +1564,11 @@ pub fn parse_configured_import(
             })
         }
         ImportFormatKind::RdfTurtle => Ok(ConfiguredImport {
-            grid: import_turtle_text(effective_text, Some(IMPORT_ROW_BUDGET + 1))?,
+            grid: import_rdf_text(
+                effective_text,
+                config.rdf_format,
+                Some(IMPORT_ROW_BUDGET + 1),
+            )?,
             encoding_note: String::new(),
         }),
         ImportFormatKind::FixedWidth => Ok(ConfiguredImport {
@@ -1105,6 +1577,30 @@ pub fn parse_configured_import(
         }),
         ImportFormatKind::Sql => Ok(ConfiguredImport {
             grid: import_sql_text(effective_text, Some(IMPORT_ROW_BUDGET + 1))?,
+            encoding_note: String::new(),
+        }),
+        ImportFormatKind::PcAxis => {
+            let grid = import_pc_axis(effective_text).map_err(|e| e.to_string())?;
+            Ok(ConfiguredImport {
+                grid: check_import_budget(grid)?,
+                encoding_note: String::new(),
+            })
+        }
+        ImportFormatKind::Wikitext => {
+            let grid = import_wikitext(effective_text).map_err(|e| e.to_string())?;
+            Ok(ConfiguredImport {
+                grid: check_import_budget(grid)?,
+                encoding_note: String::new(),
+            })
+        }
+        ImportFormatKind::Orcid => Ok(ConfiguredImport {
+            grid: import_orcid_bytes(
+                bytes,
+                file_name,
+                config.orcid_file_format,
+                &config.orcid_section,
+                &config.orcid_json_kind,
+            )?,
             encoding_note: String::new(),
         }),
         ImportFormatKind::Marc => {
@@ -1166,6 +1662,30 @@ pub fn parse_configured_import(
                 encoding_note: String::new(),
             })
         }
+        ImportFormatKind::Zstd => {
+            if bytes.is_empty() {
+                return Err(
+                    "pick a zstd file (.zst/.tar.zst) with the file picker — binary archives cannot be pasted as text"
+                        .to_string(),
+                );
+            }
+            let lower = file_name.to_lowercase();
+            let opts = ArchiveOptions::default();
+            let grid = if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+                import_archive(bytes, ArchiveFormat::TarZst, &opts).map_err(|e| e.to_string())?
+            } else {
+                let inner = zst_inner_name(file_name);
+                import_zst(bytes, &inner, &opts).map_err(|e| e.to_string())?
+            };
+            Ok(ConfiguredImport {
+                grid: check_import_budget(grid)?,
+                encoding_note: String::new(),
+            })
+        }
+        ImportFormatKind::Parquet => Err(
+            "Parquet import (.parquet) requires DuckDB in the browser — enable DuckDB in Projects and click Import (preview is not available for Parquet)"
+                .to_string(),
+        ),
         ImportFormatKind::Unknown => Err(
             "could not determine the file format — pick one explicitly in the dropdown".to_string(),
         ),
@@ -1244,10 +1764,8 @@ pub fn apply_transform(
     expr: &str,
     on_error: OnError,
 ) -> Result<usize, String> {
-    let options = TransformOptions { on_error };
-    let values =
-        transform_column_with_options(grid, col, expr, &options).map_err(|e| e.to_string())?;
-    apply_column_values(grid, history, col, values)
+    let changes = compute_transform_changes(grid, col, expr, on_error)?;
+    apply_precomputed_changes_with_recipe(grid, history, col, changes, expr, on_error)
 }
 
 /// Non-mutating GREL evaluation preview for the terminal console
@@ -1265,11 +1783,30 @@ pub fn preview_grel(
     expr: &str,
     limit: usize,
 ) -> Result<Vec<String>, String> {
-    Ok(preview_values(grid, col, expr, OnError::KeepOriginal)?
+    Ok(preview_values(grid, col, expr, OnError::KeepOriginal, limit)?
         .iter()
         .take(limit)
         .map(cell_preview_text)
         .collect())
+}
+
+/// Lightweight GREL syntax check for live UI validation: parses and compiles
+/// the expression only without evaluating any rows.
+pub fn syntax_check_grel(_grid: &Grid, _col: usize, expr: &str) -> Result<(), String> {
+    refiners_core::grel::validate_syntax(expr).map_err(|e| e.to_string())
+}
+
+/// Builds a tiny slice grid containing only the specified row indices so
+/// filtered previews never evaluate all 100K+ rows.
+fn slice_grid_rows(grid: &Grid, row_indices: &[usize]) -> Result<Grid, String> {
+    let mut rows = Vec::with_capacity(row_indices.len());
+    let grid_rows = grid.rows();
+    for &idx in row_indices {
+        if let Some(r) = grid_rows.get(idx) {
+            rows.push(r.clone());
+        }
+    }
+    Grid::with_rows(grid.column_model().clone(), rows).map_err(|e| e.to_string())
 }
 
 /// Display text for one previewed cell value: nulls and errors are
@@ -1284,20 +1821,14 @@ fn cell_preview_text(value: &CellValue) -> String {
     }
 }
 
-/// Evaluates `expr` over column `col` with the given on-error policy,
-/// returning one value per row. Shared by the terminal console preview
-/// ([`preview_grel`]) and the transform panel's before/after preview
-/// ([`preview_transform`]). The column is bounds-checked here so both
-/// callers get the same error message; expression-content failures
-/// surface per the policy (rhai parses per row, so under
-/// [`OnError::KeepOriginal`] even unparseable expressions degrade to
-/// originals — only the rewriter's resource guards abort regardless
-/// of policy).
+/// Evaluates `expr` over at most `limit` rows of column `col` with the given
+/// on-error policy while preserving full-grid context (`cells`, `rowAt`).
 fn preview_values(
     grid: &Grid,
     col: usize,
     expr: &str,
     on_error: OnError,
+    limit: usize,
 ) -> Result<Vec<CellValue>, String> {
     if col >= grid.column_model().len() {
         return Err(format!(
@@ -1306,7 +1837,8 @@ fn preview_values(
         ));
     }
     let options = TransformOptions { on_error };
-    transform_column_with_options(grid, col, expr, &options).map_err(|e| e.to_string())
+    refiners_core::grel::preview_column_with_options(grid, col, expr, &options, limit)
+        .map_err(|e| e.to_string())
 }
 
 /// How many rows the transform panel's live preview shows.
@@ -1340,12 +1872,12 @@ pub fn preview_transform(
     on_error: OnError,
     limit: usize,
 ) -> Result<Vec<TransformPreviewRow>, String> {
-    let values = preview_values(grid, col, expr, on_error)?;
-    let mut rows = Vec::new();
+    let values = preview_values(grid, col, expr, on_error, limit)?;
+    let grid_rows = grid.rows();
+    let mut rows = Vec::with_capacity(values.len().min(limit));
     for (i, value) in values.iter().enumerate().take(limit) {
-        let before = grid
-            .row(i)
-            .ok()
+        let before = grid_rows
+            .get(i)
             .and_then(|r| r.get(col))
             .map(|c| preview_pair_text(c.value()))
             .unwrap_or_default();
@@ -1367,60 +1899,162 @@ fn preview_pair_text(value: &CellValue) -> String {
     }
 }
 
-/// Applies precomputed new values for column `col` to the grid as ONE
-/// `Operation::MassEdit` history entry, so a single undo/redo step
-/// reverts/re-applies the whole transform (OpenRefine records one
-/// history entry per transform application, not one per cell). Shared
-/// by [`apply_transform`] and [`apply_common_transform`]. Returns the
-/// number of cells actually changed; no-op results (new value equal to
-/// the old one) are skipped, and nothing is recorded when no cell
-/// changes.
-fn apply_column_values(
-    grid: &mut Grid,
-    history: &mut History,
-    col: usize,
-    values: Vec<CellValue>,
-) -> Result<usize, String> {
-    apply_column_value_changes(
-        grid,
-        history,
-        col,
-        values.into_iter().enumerate().collect(),
-    )
+fn err_col_oob(col: usize, len: usize) -> String {
+    format!("column {col} out of range ({len} columns)")
 }
 
-/// Applies original-row/new-value pairs as one atomic mass edit.
-fn apply_column_value_changes(
+/// Builds a validated [`refiners_core::join::CrossLookupRegistry`] from named
+/// project grids so GREL `cross(val, "proj", "key_col")` expressions work in
+/// browser transforms and previews.
+pub fn build_cross_registry(
+    projects: &[(&str, &Grid)],
+) -> Result<refiners_core::join::CrossLookupRegistry, String> {
+    let mut reg = refiners_core::join::CrossLookupRegistry::new();
+    for &(raw_name, grid) in projects {
+        let proj_name = raw_name.trim();
+        if proj_name.is_empty() {
+            return Err("cross registry: project name cannot be empty".to_string());
+        }
+        if reg.contains(proj_name) {
+            return Err(format!(
+                "cross registry: duplicate project name {proj_name:?}"
+            ));
+        }
+        let col_cnt = grid.column_model().len();
+        if col_cnt == 0 {
+            return Err(format!(
+                "cross registry: project {proj_name:?} has no columns"
+            ));
+        }
+        let key_idx = grid.column_model().key_column_index();
+        if key_idx >= col_cnt {
+            return Err(format!(
+                "cross registry: project {proj_name:?} key {}",
+                err_col_oob(key_idx, col_cnt)
+            ));
+        }
+        reg.register(proj_name, grid.clone());
+    }
+    Ok(reg)
+}
+
+/// Evaluates `expr` over all rows of column `col` with a caller-supplied
+/// [`refiners_core::join::CrossLookupRegistry`].
+pub fn transform_col_with_cross(
+    grid: &Grid,
+    col: usize,
+    expr: &str,
+    opts: &TransformOptions,
+    reg: &refiners_core::join::CrossLookupRegistry,
+) -> Result<Vec<CellValue>, String> {
+    let col_cnt = grid.column_model().len();
+    if col >= col_cnt {
+        return Err(err_col_oob(col, col_cnt));
+    }
+    refiners_core::grel::transform_column_with_cross(grid, col, expr, opts, reg)
+        .map_err(|e| e.to_string())
+}
+
+/// Non-mutating transform preview supporting `cross(...)` lookups while
+/// preserving full-grid context (`cells`, `row.recordIndex`, `row.record.cells`,
+/// and `rowAt`) even when `limit < grid.len()`.
+pub fn preview_col_with_cross(
+    grid: &Grid,
+    col: usize,
+    expr: &str,
+    on_error: OnError,
+    limit: usize,
+    reg: &refiners_core::join::CrossLookupRegistry,
+) -> Result<Vec<TransformPreviewRow>, String> {
+    let col_cnt = grid.column_model().len();
+    if col >= col_cnt {
+        return Err(err_col_oob(col, col_cnt));
+    }
+    let count = grid.len().min(limit);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let grid_rows = grid.rows();
+    let mut rows = Vec::with_capacity(count);
+    for row_idx in 0..count {
+        let before_val = grid_rows
+            .get(row_idx)
+            .and_then(|r| r.get(col))
+            .map(|c| c.value())
+            .unwrap_or(&CellValue::Null);
+        let after_val = match refiners_core::grel::eval_with_cross(expr, grid, row_idx, col, reg) {
+            Ok(val) => val,
+            Err(err) => match on_error {
+                OnError::FailFast => return Err(format!("row {row_idx}: {err}")),
+                OnError::KeepOriginal => before_val.clone(),
+                OnError::StoreError => CellValue::Error(err.to_string()),
+                OnError::StoreBlank => CellValue::Null,
+            },
+        };
+        rows.push(TransformPreviewRow {
+            row: row_idx,
+            before: preview_pair_text(before_val),
+            after: preview_pair_text(&after_val),
+        });
+    }
+    Ok(rows)
+}
+
+/// Computes `(row, new_value)` pairs that actually differ from the grid
+/// without mutating the grid signal or cloning unchanged cell values.
+pub fn compute_transform_changes(
+    grid: &Grid,
+    col: usize,
+    expr: &str,
+    on_error: OnError,
+) -> Result<Vec<(usize, CellValue)>, String> {
+    let options = TransformOptions { on_error };
+    refiners_core::grel::transform_column_diff_with_options(grid, col, expr, &options)
+        .map_err(|e| e.to_string())
+}
+
+/// Applies pre-diffed `(row, new_value)` pairs as one atomic mass edit.
+pub fn apply_precomputed_changes(
     grid: &mut Grid,
     history: &mut History,
     col: usize,
-    values: Vec<(usize, CellValue)>,
+    new_values: Vec<(usize, CellValue)>,
 ) -> Result<usize, String> {
-    // Count the cells that actually change (no-op results are skipped),
-    // then let Operation::mass_edit capture each changed cell's prior
-    // value AND recon data for exact undo; History::execute applies the
-    // MassEdit atomically (validate-then-write) as a single entry.
-    let mut new_values = Vec::new();
-    for (row, new_value) in values {
-        let old_value = grid
-            .row(row)
-            .ok()
-            .and_then(|r| r.get(col))
-            .map(|c| c.value().clone())
-            .ok_or_else(|| format!("row {row} has no cell in column {col}"))?;
-        if old_value != new_value {
-            new_values.push((row, new_value));
-        }
-    }
     if new_values.is_empty() {
         return Ok(0);
     }
-    let applied = new_values.len();
-    let op = Operation::mass_edit(grid, col, new_values).map_err(|e| e.to_string())?;
     history
-        .execute(op, grid)
-        .map_err(|e| e.to_string())?;
-    Ok(applied)
+        .exec_mass_edit(grid, col, new_values)
+        .map_err(|e| e.to_string())
+}
+
+/// Applies pre-diffed whole-column transform `(row, new_value)` pairs as one
+/// atomic mass edit and attaches a lightweight [`OperationRecipe::TextTransform`]
+/// so UI `Extract` stays compact regardless of row count.
+pub fn apply_precomputed_changes_with_recipe(
+    grid: &mut Grid,
+    history: &mut History,
+    col: usize,
+    new_values: Vec<(usize, CellValue)>,
+    expr: &str,
+    on_error: OnError,
+) -> Result<usize, String> {
+    if new_values.is_empty() {
+        return Ok(0);
+    }
+    let col_name = grid
+        .column_model()
+        .name(col)
+        .map_err(|e| e.to_string())?
+        .to_string();
+    let recipe = OperationRecipe::TextTransform {
+        col_name,
+        expr: expr.to_string(),
+        on_error,
+    };
+    history
+        .exec_mass_edit_with_recipe(grid, col, new_values, recipe)
+        .map_err(|e| e.to_string())
 }
 
 /// The on-error policies offered in the transform bar's selector, in UI
@@ -1460,44 +2094,64 @@ pub enum CommonTransform {
     Trim,
     /// "Collapse consecutive whitespace".
     CollapseWhitespace,
-    /// Convert text to uppercase.
-    ToUppercase,
-    /// Convert text to lowercase.
-    ToLowercase,
-    /// Convert text to title case.
-    ToTitlecase,
     /// "Unescape HTML entities".
     UnescapeHtmlEntities,
     /// "Replace smart quotes with ASCII".
     SmartQuotesToAscii,
     /// Replace typographic dashes with the ASCII hyphen-minus.
     DashesToAscii,
+    /// Convert text to title case.
+    ToTitlecase,
+    /// Convert text to uppercase.
+    ToUppercase,
+    /// Convert text to lowercase.
+    ToLowercase,
+    /// Parse strings/booleans into finite numbers (keep original on failure).
+    ToNumber,
+    /// Parse ISO-8601 UTC, `YYYY-MM-DD`, or `MM/DD/YYYY` strings into dates (keep original on failure).
+    ToDate,
+    /// Convert non-null, non-error values to text strings.
+    ToText,
+    /// Blank out cells to `null`.
+    ToNull,
+    /// Blank out cells to the empty string `""`.
+    ToEmptyString,
 }
 
 impl CommonTransform {
-    /// All common transforms, in UI order.
-    pub const ALL: [CommonTransform; 8] = [
-        CommonTransform::Trim,
+    /// All common transforms, in strict alphabetical order by label.
+    pub const ALL: [CommonTransform; 13] = [
         CommonTransform::CollapseWhitespace,
-        CommonTransform::ToUppercase,
-        CommonTransform::ToLowercase,
-        CommonTransform::ToTitlecase,
-        CommonTransform::UnescapeHtmlEntities,
-        CommonTransform::SmartQuotesToAscii,
         CommonTransform::DashesToAscii,
+        CommonTransform::SmartQuotesToAscii,
+        CommonTransform::ToDate,
+        CommonTransform::ToEmptyString,
+        CommonTransform::ToLowercase,
+        CommonTransform::ToNull,
+        CommonTransform::ToNumber,
+        CommonTransform::ToText,
+        CommonTransform::ToTitlecase,
+        CommonTransform::ToUppercase,
+        CommonTransform::Trim,
+        CommonTransform::UnescapeHtmlEntities,
     ];
 
-    /// Human-readable button label.
+    /// Human-readable button/menu label.
     pub fn label(self) -> &'static str {
         match self {
             CommonTransform::Trim => "Trim whitespace",
             CommonTransform::CollapseWhitespace => "Collapse whitespace",
-            CommonTransform::ToUppercase => "To uppercase",
-            CommonTransform::ToLowercase => "To lowercase",
-            CommonTransform::ToTitlecase => "To titlecase",
             CommonTransform::UnescapeHtmlEntities => "Unescape HTML entities",
             CommonTransform::SmartQuotesToAscii => "Smart quotes → ASCII",
             CommonTransform::DashesToAscii => "Dashes → ASCII",
+            CommonTransform::ToTitlecase => "To titlecase",
+            CommonTransform::ToUppercase => "To uppercase",
+            CommonTransform::ToLowercase => "To lowercase",
+            CommonTransform::ToNumber => "To number",
+            CommonTransform::ToDate => "To date",
+            CommonTransform::ToText => "To text",
+            CommonTransform::ToNull => "To null (blank out)",
+            CommonTransform::ToEmptyString => "To empty string",
         }
     }
 
@@ -1511,9 +2165,6 @@ impl CommonTransform {
         match self {
             CommonTransform::Trim => "value.trim()",
             CommonTransform::CollapseWhitespace => r#"value.replace(/[\p{Zs}\s]+/, ' ')"#,
-            CommonTransform::ToUppercase => "value.toUppercase()",
-            CommonTransform::ToLowercase => "value.toLowercase()",
-            CommonTransform::ToTitlecase => "value.toTitlecase()",
             CommonTransform::UnescapeHtmlEntities => "value.unescape('html')",
             CommonTransform::SmartQuotesToAscii => {
                 // Double-quoted replacement strings use bare / escaped
@@ -1524,11 +2175,18 @@ impl CommonTransform {
                 r#"value.replace(/[‘’‚‛‹›]/, "'").replace(/[“”«»„]/, "\"")"#
             }
             CommonTransform::DashesToAscii => r#"value.replace(/[‐‑‒–—―−]/, "-")"#,
+            CommonTransform::ToTitlecase => "value.toTitlecase()",
+            CommonTransform::ToUppercase => "value.toUppercase()",
+            CommonTransform::ToLowercase => "value.toLowercase()",
+            CommonTransform::ToNumber => "value.toNumber()",
+            CommonTransform::ToDate => "value.toDate()",
+            CommonTransform::ToText => "value.toString()",
+            CommonTransform::ToNull => "null",
+            CommonTransform::ToEmptyString => r#""""#,
         }
     }
 
-    /// Applies the transform to one cell value: string cells are
-    /// transformed, every other type passes through unchanged.
+    /// Applies the transform to one cell value.
     fn apply_to_cell(self, value: &CellValue) -> CellValue {
         match self {
             CommonTransform::Trim => match value {
@@ -1559,8 +2217,65 @@ impl CommonTransform {
             CommonTransform::DashesToAscii => {
                 refiners_core::transforms::dashes_to_ascii_cell(value)
             }
+            CommonTransform::ToNumber => match value {
+                CellValue::String(s) => match s.trim().parse::<f64>() {
+                    Ok(n) if n.is_finite() => CellValue::Number(n),
+                    _ => value.clone(),
+                },
+                CellValue::Boolean(b) => CellValue::Number(if *b { 1.0 } else { 0.0 }),
+                other => other.clone(),
+            },
+            CommonTransform::ToDate => match value {
+                CellValue::String(s) => parse_common_date(s).unwrap_or_else(|| value.clone()),
+                other => other.clone(),
+            },
+            CommonTransform::ToText => match value {
+                CellValue::Number(_) | CellValue::Boolean(_) | CellValue::Date(_) => {
+                    CellValue::String(value.to_string())
+                }
+                other => other.clone(),
+            },
+            CommonTransform::ToNull => CellValue::Null,
+            CommonTransform::ToEmptyString => CellValue::String(String::new()),
         }
     }
+}
+
+/// Parses ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`), date-only `YYYY-MM-DD`, or
+/// month-first `MM/DD/YYYY` strings into canonical [`CellValue::Date`], matching
+/// `refiners_core::grel::parse_date_with_order(s, true)`.
+fn parse_common_date(input: &str) -> Option<CellValue> {
+    let s = input.trim();
+    if let Ok(d) = CellValue::date(s) {
+        return Some(d);
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        if let Ok(d) = CellValue::date(&format!("{s}T00:00:00Z")) {
+            return Some(d);
+        }
+    }
+    let mut parts = s.split('/');
+    let (Some(m_str), Some(d_str), Some(y_str), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let (Ok(month), Ok(day), Ok(year)) = (
+        m_str.parse::<u32>(),
+        d_str.parse::<u32>(),
+        y_str.parse::<u32>(),
+    ) else {
+        return None;
+    };
+    CellValue::date(&format!("{year:04}-{month:02}-{day:02}T00:00:00Z")).ok()
 }
 
 /// Matches `refiners_core::grel::titlecase(s, None)` and
@@ -1751,56 +2466,67 @@ pub enum MainTab {
 pub const THEME_STYLE: &str = r#"
 html:has(.refiners-root[data-theme="dark"]),
 body:has(.refiners-root[data-theme="dark"]) {
-  background: #11161d;
-  color: #e6edf3;
+  background: #181a1f;
+  color: #f3f4f6;
 }
 html:has(.refiners-root[data-theme="light"]),
 body:has(.refiners-root[data-theme="light"]) {
-  background: #f4f6f8;
-  color: #1c232b;
+  background: #f4f5f7;
+  color: #1d1d1f;
 }
 @media (prefers-color-scheme: dark) {
   html:has(.refiners-root[data-theme="system"]),
   body:has(.refiners-root[data-theme="system"]) {
-    background: #11161d;
-    color: #e6edf3;
+    background: #181a1f;
+    color: #f3f4f6;
   }
 }
 @media (prefers-color-scheme: light) {
   html:has(.refiners-root[data-theme="system"]),
   body:has(.refiners-root[data-theme="system"]) {
-    background: #f4f6f8;
-    color: #1c232b;
+    background: #f4f5f7;
+    color: #1d1d1f;
   }
 }
 .refiners-root {
-  --bg: #f2f2f7;
+  --bg: #f4f5f7;
   --surface: #ffffff;
-  --surface-alt: rgba(120, 120, 128, 0.12);
+  --surface-alt: rgba(118, 118, 128, 0.09);
   --text: #1d1d1f;
-  --muted: #6e6e73;
-  --border: rgba(60, 60, 67, 0.29);
-  --facet-border: rgba(0, 122, 255, 0.28);
-  --facet-bg: rgba(0, 122, 255, 0.06);
-  --header-bg: rgba(250, 250, 252, 0.82);
+  --muted: #555961;
+  --border: rgba(52, 58, 68, 0.58);
+  --border-hairline: rgba(52, 58, 68, 0.14);
+  --table-head-bg: #eef2f6;
+  --table-head-border: #c5cdd6;
+  --facet-border: rgba(0, 98, 204, 0.42);
+  --facet-bg: rgba(0, 98, 204, 0.05);
+  --header-bg: rgba(250, 251, 253, 0.86);
   --header-fg: #1d1d1f;
-  --accent: #007aff;
-  --accent-bg: rgba(0, 122, 255, 0.12);
-  --focus: #007aff;
-  --btn-border: rgba(0, 0, 0, 0.14);
-  --btn-bg: rgba(255, 255, 255, 0.75);
+  --accent: #0062cc;
+  --accent-bg: rgba(0, 98, 204, 0.10);
+  --focus: #0062cc;
+  --ext-marker: #6d47b8;
+  --btn-border: rgba(29, 29, 31, 0.52);
+  --btn-bg: rgba(255, 255, 255, 0.88);
   --btn-fg: #1d1d1f;
-  --btn-hover-border: rgba(0, 0, 0, 0.28);
-  --btn-active-border: rgba(0, 0, 0, 0.38);
+  --btn-hover-border: rgba(29, 29, 31, 0.66);
+  --btn-active-border: rgba(29, 29, 31, 0.78);
   --btn-bg-active: rgba(0, 0, 0, 0.06);
   --btn-radius: 7px;
+  --radius-card: 10px;
+  --radius-menu: 8px;
+  --radius-control: 6px;
   --btn-blur: blur(20px) saturate(180%);
-  --hdr-btn-bg: rgba(0, 0, 0, 0.05);
-  --hdr-btn-border: rgba(0, 0, 0, 0.12);
-  --hdr-btn-hover: rgba(0, 0, 0, 0.09);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-menu: 0 10px 30px rgba(0, 0, 0, 0.14), 0 1px 4px rgba(0, 0, 0, 0.08);
+  --shadow-sheet: 0 18px 48px rgba(0, 0, 0, 0.22), 0 2px 8px rgba(0, 0, 0, 0.10);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%231d1d1f' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
+  --hdr-btn-bg: rgba(255, 255, 255, 0.65);
+  --hdr-btn-border: rgba(29, 29, 31, 0.52);
+  --hdr-btn-hover: rgba(0, 0, 0, 0.06);
   --cell-border: #d0d7de;
   --recon-border: #cccccc;
-  --profile-cell-border: #eeeeee;
+  --profile-cell-border: #e5e8ec;
   --cell-null-bg: #fff8dc;
   --cell-null-fg: #666666;
   --cell-error-bg: #fdecea;
@@ -1813,11 +2539,41 @@ body:has(.refiners-root[data-theme="light"]) {
   --record-start-border: #333333;
   --row-focus-bg: #fff3e0;
   --cell-focus-bg: #ffe0b2;
-  --cell-focus-outline: #e65100;
+  --cell-focus-outline: #c2410c;
   color-scheme: light;
   background: var(--bg);
   color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
   min-height: 100vh;
+}
+.refiners-root select {
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: var(--select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 12px 12px;
+  padding-right: 26px !important;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+  color: var(--text);
+  min-height: 26px;
+}
+.refiners-root input[type="text"],
+.refiners-root input[type="search"],
+.refiners-root input[type="number"],
+.refiners-root input[type="url"],
+.refiners-root textarea {
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+.refiners-root td,
+.refiners-status {
+  font-variant-numeric: tabular-nums;
 }
 .refiners-header {
   display: flex;
@@ -1826,26 +2582,44 @@ body:has(.refiners-root[data-theme="light"]) {
   padding: 8px 14px;
   background: var(--header-bg);
   backdrop-filter: var(--btn-blur);
+  -webkit-backdrop-filter: var(--btn-blur);
   position: relative;
   z-index: 50;
   color: var(--header-fg);
-  border-bottom: 1px solid rgba(255,255,255,0.08);
+  border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
+}
+@supports not (backdrop-filter: blur(1px)) {
+  .refiners-header {
+    background: #fafbfd;
+  }
+  .refiners-root[data-theme="dark"] .refiners-header {
+    background: #1c1e24;
+  }
 }
 .refiners-header button,
 .refiners-header select {
   appearance: none;
-  background: var(--hdr-btn-bg);
+  background-color: var(--hdr-btn-bg);
   color: var(--header-fg);
   border: 1px solid var(--hdr-btn-border);
   border-radius: var(--btn-radius);
   padding: 4px 10px;
   font-size: 0.85rem;
   cursor: pointer;
+  min-height: 26px;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.refiners-header select {
+  background-image: var(--select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 12px 12px;
+  padding-right: 26px !important;
 }
 .refiners-header button:hover:not(:disabled),
 .refiners-header select:hover {
-  background: var(--hdr-btn-hover);
+  background-color: var(--hdr-btn-hover);
 }
 .refiners-header button:disabled {
   opacity: 0.45;
@@ -1853,28 +2627,33 @@ body:has(.refiners-root[data-theme="light"]) {
 }
 .refiners-header select option {
   background: #ffffff;
-  color: #1c232b;
+  color: #1d1d1f;
 }
 .refiners-header details > summary {
   list-style: none;
-  background: rgba(255,255,255,0.12);
+  background: var(--hdr-btn-bg);
   color: var(--header-fg);
-  border: 1px solid rgba(255,255,255,0.22);
-  border-radius: 4px;
+  border: 1px solid var(--hdr-btn-border);
+  border-radius: var(--btn-radius);
   padding: 4px 10px;
   font-size: 0.85rem;
   cursor: pointer;
   user-select: none;
+  min-height: 26px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  transition: background-color 120ms ease, border-color 120ms ease;
 }
 .refiners-header details > summary::-webkit-details-marker {
   display: none;
 }
 .refiners-header details > summary:hover {
-  background: rgba(255,255,255,0.22);
+  background: var(--hdr-btn-hover);
 }
 .refiners-header .refiners-menu-panel {
   position: absolute;
-  top: calc(100% + 4px);
+  top: calc(100% + 5px);
   right: 0;
   z-index: 40;
   width: 310px;
@@ -1883,21 +2662,21 @@ body:has(.refiners-root[data-theme="light"]) {
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-menu);
   padding: 10px;
-  box-shadow: 0 6px 20px rgba(0,0,0,0.18);
+  box-shadow: var(--shadow-menu);
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 .refiners-header .refiners-menu-panel button,
 .refiners-header .refiners-menu-panel select {
-  background: var(--surface-alt);
+  background-color: var(--surface-alt);
   color: var(--text);
   border: 1px solid var(--border);
 }
 .refiners-header .refiners-menu-panel button:hover:not(:disabled) {
-  background: var(--accent-bg);
+  background-color: var(--accent-bg);
   border-color: var(--accent);
 }
 .refiners-header .refiners-menu-panel details > summary {
@@ -1913,7 +2692,7 @@ body:has(.refiners-root[data-theme="light"]) {
   padding: 5px 14px;
   font-size: 0.8rem;
   background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-hairline);
   color: var(--muted);
 }
 .refiners-tabs {
@@ -1930,21 +2709,22 @@ body:has(.refiners-root[data-theme="light"]) {
   color: var(--muted);
   border: 1px solid transparent;
   border-bottom: 2px solid transparent;
-  border-radius: 4px 4px 0 0;
+  border-radius: 6px 6px 0 0;
   padding: 6px 10px;
   font-size: 0.83rem;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
   margin-bottom: -1px;
+  transition: color 120ms ease, background 120ms ease;
 }
 .refiners-sidebar .refiners-tabs {
   flex-wrap: nowrap;
   overflow-x: auto;
 }
 .refiners-sidebar .refiners-tab {
-  padding: 6px 6px;
-  font-size: 0.77rem;
+  padding: 6px 7px;
+  font-size: 0.78rem;
 }
 .refiners-tab:hover {
   color: var(--text);
@@ -1979,13 +2759,60 @@ body:has(.refiners-root[data-theme="light"]) {
   border-radius: var(--btn-radius);
   font-weight: 600;
   cursor: pointer;
+  transition: filter 120ms ease, border-color 120ms ease;
+}
+.refiners-btn-primary:hover:not(:disabled) {
+  filter: brightness(0.92);
+}
+.refiners-persona-combo {
+  position: relative;
+  display: inline-block;
+  min-width: 220px;
+  max-width: min(420px, calc(100vw - 32px));
+}
+.refiners-persona-listbox {
+  margin-top: 6px;
+  list-style: none;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-menu);
+  box-shadow: var(--shadow-menu);
+  max-height: 280px;
+  overflow-y: auto;
+  box-sizing: border-box;
+  width: 100%;
+}
+.refiners-persona-option {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  box-sizing: border-box;
+  text-align: left;
+  padding: 6px 9px;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  transition: background 100ms ease, border-color 100ms ease;
+}
+.refiners-persona-option:hover,
+.refiners-persona-option[data-focused="true"] {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+}
+.refiners-persona-option[aria-selected="true"] {
+  background: var(--accent-bg);
+  font-weight: 600;
 }
 .refiners-root ::placeholder {
   color: #59636e;
   opacity: 1;
 }
 .refiners-root[data-theme="dark"] ::placeholder {
-  color: #94a3b8;
+  color: #a3b1c2;
   opacity: 1;
 }
 .refiners-root[data-theme="dark"] .refiners-skip {
@@ -2008,13 +2835,21 @@ body:has(.refiners-root[data-theme="light"]) {
 .refiners-root[data-theme="dark"] [style*="color: #8a5a00"] {
   color: #fbbf24 !important;
 }
+.refiners-root[data-theme="dark"] [style*="color: #7a5cc4"],
+.refiners-root[data-theme="dark"] [style*="color:#7a5cc4"] {
+  color: var(--ext-marker) !important;
+}
+.refiners-root[data-theme="dark"] [style*="color: #b06000"] {
+  color: #f59e0b !important;
+}
 .refiners-root details > summary::-webkit-details-marker {
   display: none;
 }
 .refiners-facet-box {
   border: 1px solid var(--facet-border, var(--border)) !important;
   background: var(--facet-bg, var(--surface)) !important;
-  border-radius: 5px;
+  border-radius: var(--radius-card, 10px) !important;
+  box-shadow: var(--shadow-card);
 }
 .refiners-root[data-theme="dark"] .refiners-facet-box {
   border-color: var(--border) !important;
@@ -2040,26 +2875,38 @@ body:has(.refiners-root[data-theme="light"]) {
 .refiners-tab-sep {
   width: 1px;
   height: 18px;
-  background: var(--border);
+  background: var(--border-hairline);
   margin: 0 4px;
   align-self: center;
 }
 .refiners-link-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 24px;
+  min-width: 24px;
   background: none !important;
   border: none !important;
   color: var(--accent) !important;
-  padding: 0 4px !important;
+  padding: 2px 6px !important;
   font-size: 0.8rem !important;
   cursor: pointer;
   text-decoration: underline;
+  border-radius: 5px !important;
+  transition: background 120ms ease;
+}
+.refiners-link-btn:hover:not(:disabled):not([data-active="true"]) {
+  background: var(--accent-bg) !important;
 }
 .refiners-link-btn[data-active="true"] {
   color: var(--text) !important;
+  background: var(--accent-bg) !important;
   font-weight: 700;
   text-decoration: none;
   cursor: default;
+  opacity: 1;
 }
-.refiners-link-btn:disabled {
+.refiners-link-btn:disabled:not([data-active="true"]) {
   color: var(--muted) !important;
   text-decoration: none;
   cursor: default;
@@ -2073,19 +2920,20 @@ body:has(.refiners-root[data-theme="light"]) {
   padding: 2px 9px;
   font-size: 0.78rem;
   cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
 }
 .refiners-chip:hover {
   background: var(--accent-bg);
   border-color: var(--accent);
 }
 .refiners-menu-group {
-  font-size: 0.72rem;
+  font-size: 0.7rem;
   font-weight: 600;
   color: var(--muted);
   text-transform: uppercase;
-  letter-spacing: 0.04em;
-  padding: 4px 8px 2px;
-  border-top: 1px solid var(--border);
+  letter-spacing: 0.05em;
+  padding: 5px 8px 2px;
+  border-top: 1px solid var(--border-hairline);
   margin-top: 3px;
 }
 .refiners-menu-group:first-child {
@@ -2094,7 +2942,7 @@ body:has(.refiners-root[data-theme="light"]) {
 }
 @media (prefers-color-scheme: dark) {
   .refiners-root[data-theme="system"] ::placeholder {
-    color: #94a3b8;
+    color: #a3b1c2;
     opacity: 1;
   }
   .refiners-root[data-theme="system"] .refiners-skip {
@@ -2117,6 +2965,13 @@ body:has(.refiners-root[data-theme="light"]) {
   .refiners-root[data-theme="system"] [style*="color: #8a5a00"] {
     color: #fbbf24 !important;
   }
+  .refiners-root[data-theme="system"] [style*="color: #7a5cc4"],
+  .refiners-root[data-theme="system"] [style*="color:#7a5cc4"] {
+    color: var(--ext-marker) !important;
+  }
+  .refiners-root[data-theme="system"] [style*="color: #b06000"] {
+    color: #f59e0b !important;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .refiners-root *,
@@ -2130,38 +2985,47 @@ body:has(.refiners-root[data-theme="light"]) {
 .refiners-panel-card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 10px 12px;
+  border-radius: var(--radius-card);
+  padding: 12px 14px;
   margin-bottom: 12px;
+  box-shadow: var(--shadow-card);
 }
 .refiners-root[data-theme="dark"] {
-  --bg: #1c1c1e;
-  --surface: #2c2c2e;
-  --surface-alt: rgba(118, 118, 128, 0.24);
-  --text: #f5f5f7;
-  --muted: #98989d;
-  --border: rgba(84, 84, 88, 0.65);
-  --facet-border: rgba(10, 132, 255, 0.35);
-  --facet-bg: rgba(10, 132, 255, 0.10);
-  --header-bg: rgba(28, 28, 30, 0.82);
-  --header-fg: #f5f5f7;
-  --accent: #0a84ff;
-  --accent-bg: rgba(10, 132, 255, 0.20);
-  --focus: #0a84ff;
-  --btn-border: rgba(255, 255, 255, 0.16);
-  --btn-bg: rgba(255, 255, 255, 0.10);
-  --btn-fg: #f5f5f7;
-  --btn-hover-border: rgba(255, 255, 255, 0.32);
-  --btn-active-border: rgba(255, 255, 255, 0.45);
-  --btn-bg-active: rgba(255, 255, 255, 0.18);
+  --bg: #181a1f;
+  --surface: #23262d;
+  --surface-alt: rgba(142, 148, 160, 0.16);
+  --text: #f3f4f6;
+  --muted: #adb5c2;
+  --border: rgba(160, 168, 182, 0.72);
+  --border-hairline: rgba(255, 255, 255, 0.10);
+  --table-head-bg: #2b2f38;
+  --table-head-border: rgba(160, 168, 182, 0.45);
+  --facet-border: rgba(121, 192, 255, 0.42);
+  --facet-bg: rgba(121, 192, 255, 0.08);
+  --header-bg: rgba(28, 30, 36, 0.86);
+  --header-fg: #f3f4f6;
+  --accent: #79c0ff;
+  --accent-bg: rgba(121, 192, 255, 0.14);
+  --focus: #79c0ff;
+  --ext-marker: #c4b5fd;
+  --btn-border: rgba(243, 244, 246, 0.44);
+  --btn-bg: rgba(255, 255, 255, 0.08);
+  --btn-fg: #f3f4f6;
+  --btn-hover-border: rgba(243, 244, 246, 0.62);
+  --btn-active-border: rgba(243, 244, 246, 0.74);
+  --btn-bg-active: rgba(255, 255, 255, 0.16);
   --btn-radius: 7px;
   --btn-blur: blur(20px) saturate(180%);
-  --hdr-btn-bg: rgba(255, 255, 255, 0.10);
-  --hdr-btn-border: rgba(255, 255, 255, 0.18);
-  --hdr-btn-hover: rgba(255, 255, 255, 0.16);
-  --cell-border: #344152;
-  --recon-border: #344152;
-  --profile-cell-border: #344152;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-menu: 0 12px 34px rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.30);
+  --shadow-sheet: 0 22px 56px rgba(0, 0, 0, 0.56), 0 2px 10px rgba(0, 0, 0, 0.36);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%23f3f4f6' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
+  --hdr-btn-bg: rgba(255, 255, 255, 0.09);
+  --hdr-btn-border: rgba(243, 244, 246, 0.44);
+  --hdr-btn-hover: rgba(255, 255, 255, 0.15);
+  --cell-border: #343b46;
+  --recon-border: #343b46;
+  --profile-cell-border: #343b46;
   --cell-null-bg: #2b2615;
   --cell-null-fg: #d7c47a;
   --cell-error-bg: #3a1c20;
@@ -2179,33 +3043,41 @@ body:has(.refiners-root[data-theme="light"]) {
 }
 @media (prefers-color-scheme: dark) {
   .refiners-root[data-theme="system"] {
-    --bg: #1c1c1e;
-    --surface: #2c2c2e;
-    --surface-alt: rgba(118, 118, 128, 0.24);
-    --text: #f5f5f7;
-    --muted: #98989d;
-    --border: rgba(84, 84, 88, 0.65);
-    --facet-border: rgba(10, 132, 255, 0.35);
-    --facet-bg: rgba(10, 132, 255, 0.10);
-    --header-bg: rgba(28, 28, 30, 0.82);
-    --header-fg: #f5f5f7;
-    --accent: #0a84ff;
-    --accent-bg: rgba(10, 132, 255, 0.20);
-    --focus: #0a84ff;
-    --btn-border: rgba(255, 255, 255, 0.16);
-    --btn-bg: rgba(255, 255, 255, 0.10);
-    --btn-fg: #f5f5f7;
-    --btn-hover-border: rgba(255, 255, 255, 0.32);
-    --btn-active-border: rgba(255, 255, 255, 0.45);
-    --btn-bg-active: rgba(255, 255, 255, 0.18);
+    --bg: #181a1f;
+    --surface: #23262d;
+    --surface-alt: rgba(142, 148, 160, 0.16);
+    --text: #f3f4f6;
+    --muted: #adb5c2;
+    --border: rgba(160, 168, 182, 0.72);
+    --border-hairline: rgba(255, 255, 255, 0.10);
+    --table-head-bg: #2b2f38;
+    --table-head-border: rgba(160, 168, 182, 0.45);
+    --facet-border: rgba(121, 192, 255, 0.42);
+    --facet-bg: rgba(121, 192, 255, 0.08);
+    --header-bg: rgba(28, 30, 36, 0.86);
+    --header-fg: #f3f4f6;
+    --accent: #79c0ff;
+    --accent-bg: rgba(121, 192, 255, 0.14);
+    --focus: #79c0ff;
+    --ext-marker: #c4b5fd;
+    --btn-border: rgba(243, 244, 246, 0.44);
+    --btn-bg: rgba(255, 255, 255, 0.08);
+    --btn-fg: #f3f4f6;
+    --btn-hover-border: rgba(243, 244, 246, 0.62);
+    --btn-active-border: rgba(243, 244, 246, 0.74);
+    --btn-bg-active: rgba(255, 255, 255, 0.16);
     --btn-radius: 7px;
     --btn-blur: blur(20px) saturate(180%);
-    --hdr-btn-bg: rgba(255, 255, 255, 0.10);
-    --hdr-btn-border: rgba(255, 255, 255, 0.18);
-    --hdr-btn-hover: rgba(255, 255, 255, 0.16);
-    --cell-border: #344152;
-    --recon-border: #344152;
-    --profile-cell-border: #344152;
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24);
+    --shadow-menu: 0 12px 34px rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.30);
+    --shadow-sheet: 0 22px 56px rgba(0, 0, 0, 0.56), 0 2px 10px rgba(0, 0, 0, 0.36);
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%23f3f4f6' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
+    --hdr-btn-bg: rgba(255, 255, 255, 0.09);
+    --hdr-btn-border: rgba(243, 244, 246, 0.44);
+    --hdr-btn-hover: rgba(255, 255, 255, 0.15);
+    --cell-border: #343b46;
+    --recon-border: #343b46;
+    --profile-cell-border: #343b46;
     --cell-null-bg: #2b2615;
     --cell-null-fg: #d7c47a;
     --cell-error-bg: #3a1c20;
@@ -2234,7 +3106,7 @@ body:has(.refiners-root[data-theme="light"]) {
 .refiners-root[data-theme="dark"] input,
 .refiners-root[data-theme="dark"] select,
 .refiners-root[data-theme="dark"] textarea {
-  background: var(--surface-alt);
+  background-color: var(--surface-alt);
   color: var(--text);
   border: 1px solid var(--border);
 }
@@ -2245,20 +3117,73 @@ body:has(.refiners-root[data-theme="light"]) {
   border-color: var(--border);
 }
 .refiners-root[data-theme="dark"] th {
-  background: var(--surface-alt) !important;
+  background: var(--table-head-bg) !important;
   color: var(--text) !important;
-  border-color: var(--border) !important;
+  border-color: var(--table-head-border) !important;
 }
 .refiners-root[data-theme="dark"] td {
   background: var(--surface);
   color: var(--text);
-  border-color: var(--border);
+  border-color: var(--cell-border);
 }
 /* Focused rows keep their tint on every cell in every theme; inline
    cell tints (null/error/recon/focus cell) still win over this rule
    because inline styles beat stylesheet rules. */
 .refiners-root tr.refiners-row-focus > td {
   background: var(--row-focus-bg);
+}
+/* Data-grid cell classes avoid rewriting inline style strings across every <td>
+   when toggling Rows/Records mode or reordering sorted rows. Specificity (0,3,1+)
+   intentionally beats theme-scoped td resets (0,2,1) while matching the exact
+   colors, borders, and focus precedence of the previous inline styles. */
+.refiners-root .refiners-grid td {
+  border: 1px solid var(--cell-border, #d0d7de);
+  padding: 5px 10px;
+  text-align: left;
+}
+.refiners-root .refiners-grid td.refiners-cell-rownum {
+  color: var(--muted);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  white-space: nowrap;
+}
+.refiners-root .refiners-grid td.refiners-cell-null {
+  background: var(--cell-null-bg, #fff8dc);
+  color: var(--cell-null-fg, #666);
+  font-style: italic;
+}
+.refiners-root .refiners-grid td.refiners-cell-error {
+  background: var(--cell-error-bg, #fdecea);
+  color: var(--cell-error-fg, #b00020);
+}
+.refiners-root .refiners-grid td.refiners-recon-none {
+  border: 1px solid var(--recon-border, #ccc);
+  padding: 2px 8px;
+  background: var(--recon-none-bg, #fff3cd);
+}
+.refiners-root .refiners-grid td.refiners-recon-matched {
+  border: 1px solid var(--recon-border, #ccc);
+  padding: 2px 8px;
+  background: var(--recon-matched-bg, #e6f4e6);
+}
+.refiners-root .refiners-grid td.refiners-recon-new {
+  border: 1px solid var(--recon-border, #ccc);
+  padding: 2px 8px;
+  background: var(--recon-new-bg, #e6f0fa);
+}
+.refiners-root .refiners-grid td.refiners-recon-error {
+  border: 1px solid var(--recon-border, #ccc);
+  padding: 2px 8px;
+  background: var(--recon-error-bg, #f8d7da);
+  color: var(--recon-error-fg, #b00020);
+}
+.refiners-root .refiners-grid td.refiners-cell-focus {
+  background: var(--cell-focus-bg, #ffe0b2);
+  outline: 2px solid var(--cell-focus-outline, #e65100);
+}
+.refiners-root .refiners-grid tr.refiners-rec-start > td {
+  border-top: 2px solid var(--record-start-border, #333);
 }
 /* Hybrid button skin: OpenRefine's compact rectangular type (common.css
    padding/proportions) with macOS materials — 7px radius, translucent fill
@@ -2267,10 +3192,10 @@ body:has(.refiners-root[data-theme="light"]) {
    keep their own styling. Inline APP_BUTTON_STYLE carries the same rules. */
 .refiners-root .refiners-main button:not(.refiners-tab) {
   appearance: none;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
   font-size: 0.9rem;
   line-height: 1.4;
-  padding: 1px 6px;
+  padding: 2px 8px;
   border: 1px solid var(--btn-border);
   border-radius: var(--btn-radius);
   background: var(--btn-bg);
@@ -2278,6 +3203,7 @@ body:has(.refiners-root[data-theme="light"]) {
   color: var(--btn-fg);
   cursor: pointer;
   white-space: nowrap;
+  transition: border-color 120ms ease, background 120ms ease;
 }
 .refiners-root .refiners-main button:not(.refiners-tab):disabled {
   opacity: 0.45;
@@ -2285,9 +3211,9 @@ body:has(.refiners-root[data-theme="light"]) {
 }
 .refiners-root .refiners-main input[type="file"]::file-selector-button {
   appearance: none;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
   font-size: 0.9rem;
-  padding: 1px 6px;
+  padding: 2px 8px;
   border: 1px solid var(--btn-border);
   border-radius: var(--btn-radius);
   background: var(--btn-bg);
@@ -2382,7 +3308,7 @@ body:has(.refiners-root[data-theme="light"]) {
   .refiners-root[data-theme="system"] input,
   .refiners-root[data-theme="system"] select,
   .refiners-root[data-theme="system"] textarea {
-    background: var(--surface-alt);
+    background-color: var(--surface-alt);
     color: var(--text);
     border: 1px solid var(--border);
   }
@@ -2393,14 +3319,14 @@ body:has(.refiners-root[data-theme="light"]) {
     border-color: var(--border);
   }
   .refiners-root[data-theme="system"] th {
-    background: var(--surface-alt) !important;
+    background: var(--table-head-bg) !important;
     color: var(--text) !important;
-    border-color: var(--border) !important;
+    border-color: var(--table-head-border) !important;
   }
   .refiners-root[data-theme="system"] td {
     background: var(--surface);
     color: var(--text);
-    border-color: var(--border);
+    border-color: var(--cell-border);
   }
   .refiners-root[data-theme="system"] details > div {
     background: var(--surface) !important;
@@ -2424,8 +3350,8 @@ pub fn apply_common_transform(
     col: usize,
     transform: CommonTransform,
 ) -> Result<usize, String> {
-    let rows: Vec<usize> = (0..grid.len()).collect();
-    apply_common_transform_to_rows(grid, history, col, transform, &rows)
+    let len = grid.len();
+    apply_common_xform_iter(grid, history, col, transform, 0..len, len)
 }
 
 /// Applies a common transform only to the supplied original row indices,
@@ -2438,23 +3364,48 @@ pub fn apply_common_transform_to_rows(
     transform: CommonTransform,
     rows: &[usize],
 ) -> Result<usize, String> {
+    apply_common_xform_iter(grid, history, col, transform, rows.iter().copied(), rows.len())
+}
+
+fn apply_common_xform_iter<I: Iterator<Item = usize>>(
+    grid: &mut Grid,
+    history: &mut History,
+    col: usize,
+    transform: CommonTransform,
+    rows: I,
+    row_cnt: usize,
+) -> Result<usize, String> {
     let width = grid.column_model().len();
     if col >= width {
         return Err(format!(
             "column index {col} out of bounds for {width} columns"
         ));
     }
-    let mut values = Vec::with_capacity(rows.len());
-    for &row in rows {
-        let old_value = grid
-            .row(row)
-            .ok()
-            .and_then(|r| r.get(col))
-            .map(|c| c.value().clone())
-            .ok_or_else(|| format!("row {row} has no cell in column {col}"))?;
-        values.push((row, transform.apply_to_cell(&old_value)));
+    let grid_rows = grid.rows();
+    let len = grid_rows.len();
+    let mut edits = Vec::new();
+    for (i, row) in rows.enumerate() {
+        if row >= len {
+            return Err(format!("row {row} has no cell in column {col}"));
+        }
+        let val = grid_rows[row].cells()[col].value();
+        let new_val = transform.apply_to_cell(val);
+        if *val != new_val {
+            if edits.is_empty() {
+                edits.reserve(row_cnt - i);
+            }
+            edits.push((row, new_val));
+        }
     }
-    apply_column_value_changes(grid, history, col, values)
+    if edits.is_empty() {
+        return Ok(0);
+    }
+    if edits.capacity() > 16 && edits.capacity() > edits.len().saturating_mul(2) {
+        edits.shrink_to_fit();
+    }
+    history
+        .exec_mass_edit(grid, col, edits)
+        .map_err(|e| e.to_string())
 }
 
 /// Undoes the most recent operation; returns a human-readable status.
@@ -2472,6 +3423,37 @@ pub fn redo(grid: &mut Grid, history: &mut History) -> String {
         "redid operation".to_string()
     } else {
         "nothing to redo".to_string()
+    }
+}
+
+/// Reverts or redoes `history` until `history.past().len() == target_past_len`
+/// (clamped to the total undo + redo length). Returns `(changed, status_msg)`.
+pub fn revert_history_to(
+    grid: &mut Grid,
+    history: &mut History,
+    target_past_len: usize,
+) -> (bool, String) {
+    let total = history.past().len() + history.future().len();
+    let clamped = target_past_len.min(total);
+    let current = history.past().len();
+    if clamped == current {
+        return (false, format!("already at step {current}"));
+    }
+    let mut steps = 0usize;
+    if clamped < current {
+        let needed = current - clamped;
+        while steps < needed && history.undo(grid) {
+            steps += 1;
+        }
+        let now = history.past().len();
+        (steps > 0, format!("reverted {steps} step(s) to step {now}"))
+    } else {
+        let needed = clamped - current;
+        while steps < needed && history.redo(grid) {
+            steps += 1;
+        }
+        let now = history.past().len();
+        (steps > 0, format!("redid {steps} step(s) to step {now}"))
     }
 }
 
@@ -2519,10 +3501,23 @@ pub fn add_column_based_on(
         return Err("new column name must not be empty".to_string());
     }
     let options = TransformOptions { on_error };
+    let source_col_name = grid
+        .column_model()
+        .name(source_col)
+        .map_err(|e| e.to_string())?
+        .to_string();
     let op =
         Operation::add_column(grid, source_col, name, expr, &options).map_err(|e| e.to_string())?;
     let index = source_col + 1;
-    history.execute(op, grid).map_err(|e| e.to_string())?;
+    let recipe = OperationRecipe::AddColumn {
+        source_col_name,
+        name: name.to_string(),
+        expr: expr.to_string(),
+        on_error,
+    };
+    history
+        .execute_with_recipe(op, grid, recipe)
+        .map_err(|e| e.to_string())?;
     Ok(index)
 }
 
@@ -2536,6 +3531,22 @@ pub fn remove_column_at(
 ) -> Result<(), String> {
     let op = Operation::remove_column(grid, index).map_err(|e| e.to_string())?;
     history.execute(op, grid).map_err(|e| e.to_string())
+}
+
+/// Removes multiple columns as one undoable `Operation::RemoveColumns`.
+/// Rejects an empty selection or removing every remaining column.
+pub fn remove_columns_at(
+    grid: &mut Grid,
+    history: &mut History,
+    indices: &[usize],
+) -> Result<usize, String> {
+    let op = Operation::remove_columns(grid, indices).map_err(|e| e.to_string())?;
+    let mut unique = indices.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let count = unique.len();
+    history.execute(op, grid).map_err(|e| e.to_string())?;
+    Ok(count)
 }
 
 /// Moves column `index` one position in direction `delta` (-1 = left,
@@ -2715,7 +3726,7 @@ pub enum ClusterMethod {
 impl ClusterMethod {
     /// All methods, in UI order. The n-gram keyer is fixed at n=2
     /// (OpenRefine's default).
-    pub const ALL: [ClusterMethod; 9] = [
+    pub const ALL: [ClusterMethod; 10] = [
         ClusterMethod::Keyer(Keyer::Fingerprint),
         ClusterMethod::Keyer(Keyer::NGramFingerprint(2)),
         ClusterMethod::Keyer(Keyer::Cologne),
@@ -2725,6 +3736,7 @@ impl ClusterMethod {
         ClusterMethod::Knn(Distance::Levenshtein),
         ClusterMethod::Knn(Distance::JaroWinkler),
         ClusterMethod::Knn(Distance::SorensenDice),
+        ClusterMethod::Knn(Distance::Ppm),
     ];
 
     /// Human-readable label (also used as the selector option value).
@@ -2739,6 +3751,7 @@ impl ClusterMethod {
             ClusterMethod::Knn(Distance::Levenshtein) => "kNN - Levenshtein",
             ClusterMethod::Knn(Distance::JaroWinkler) => "kNN - Jaro-Winkler",
             ClusterMethod::Knn(Distance::SorensenDice) => "kNN - Sorensen-Dice",
+            ClusterMethod::Knn(Distance::Ppm) => "kNN - PPM",
         }
     }
 
@@ -2846,6 +3859,9 @@ pub fn parse_knn_block_size(text: &str) -> Result<usize, String> {
     }
     Ok(value)
 }
+
+/// Maximum number of cluster rows mounted in the sidebar before clicking "Show more".
+pub const CLUSTER_DISPLAY_LIMIT: usize = 50;
 
 /// Runs clustering from the panel's raw option inputs — the method,
 /// the fingerprint separator text, and the kNN threshold/block-size
@@ -3319,6 +4335,66 @@ pub fn apply_judgment(
     };
     let op = Operation::set_recon(grid, row, col, new_recon).map_err(|e| e.to_string())?;
     history.execute(op, grid).map_err(|e| e.to_string())
+}
+
+/// Request from the grid cell's inline reconciliation chooser: `Some(id)`
+/// matches the cell to the candidate with that id; `None` clears the match
+/// back to unjudged while preserving candidates and service metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconPickRequest {
+    pub row: usize,
+    pub col: usize,
+    pub candidate_id: Option<String>,
+}
+
+/// Applies an inline cell-level reconciliation candidate choice as a single
+/// undoable `Operation::SetRecon`. Returns `false` (no history recorded) if
+/// the cell's recon state is unchanged.
+pub fn apply_recon_candidate_pick(
+    grid: &mut Grid,
+    history: &mut History,
+    row: usize,
+    col: usize,
+    candidate_id: Option<&str>,
+) -> Result<bool, String> {
+    let current = grid
+        .row(row)
+        .map_err(|e| e.to_string())?
+        .get(col)
+        .ok_or_else(|| format!("column index {col} out of bounds"))?
+        .recon()
+        .cloned()
+        .ok_or_else(|| "cell has no reconciliation data".to_string())?;
+    let next = match candidate_id {
+        None | Some("") => Recon {
+            judgment: ReconJudgment::None,
+            matched: None,
+            candidates: current.candidates.clone(),
+            service: current.service.clone(),
+            error: None,
+        },
+        Some(id) => {
+            let candidate = current
+                .candidates
+                .iter()
+                .find(|c| c.id == id)
+                .cloned()
+                .ok_or_else(|| format!("reconciliation candidate '{id}' not found on cell"))?;
+            Recon {
+                judgment: ReconJudgment::Matched,
+                matched: Some(candidate),
+                candidates: current.candidates.clone(),
+                service: current.service.clone(),
+                error: None,
+            }
+        }
+    };
+    if current == next {
+        return Ok(false);
+    }
+    let op = Operation::set_recon(grid, row, col, Some(next)).map_err(|e| e.to_string())?;
+    history.execute(op, grid).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// Executes a mass recon operation, recording it only when it actually
@@ -3972,7 +5048,7 @@ pub const VENDOR_PREFIX: &str = "/vendor/duckdb/";
 /// caches, which is what propagates changes to installed users. The
 /// discipline is manual: no build step injects a build id (deferred to
 /// the owner).
-pub const CACHE_VERSION: &str = "v3";
+pub const CACHE_VERSION: &str = "v4";
 
 /// The service worker source, embedded so host tests assert the real
 /// file stays in sync with the mirrors above (same pattern as
@@ -4128,12 +5204,185 @@ pub fn history_json(history: &History) -> String {
     serde_json::to_string(&history_to_json(history)).expect("history serialization cannot fail")
 }
 
+fn on_error_to_wire(on_error: OnError) -> &'static str {
+    match on_error {
+        OnError::FailFast => "fail_fast",
+        OnError::KeepOriginal => "keep_original",
+        OnError::StoreError => "store_error",
+        OnError::StoreBlank => "store_blank",
+    }
+}
+
+fn on_error_from_wire(value: &str) -> Result<OnError, String> {
+    match value {
+        "fail_fast" => Ok(OnError::FailFast),
+        "keep_original" => Ok(OnError::KeepOriginal),
+        "store_error" => Ok(OnError::StoreError),
+        "store_blank" => Ok(OnError::StoreBlank),
+        other => Err(format!("unknown on_error policy '{other}'")),
+    }
+}
+
+fn is_recipe_op(value: &serde_json::Value) -> bool {
+    matches!(
+        value.get("op").and_then(serde_json::Value::as_str),
+        Some("text_transform" | "add_column_transform")
+    )
+}
+
+fn parse_recipe_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<&'a str, String> {
+    obj.get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("recipe op missing string field '{field}'"))
+}
+
+fn parse_recipe_on_error(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<OnError, String> {
+    match obj.get("on_error") {
+        None => Ok(OnError::FailFast),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| "recipe op field 'on_error' must be a string".to_string())
+            .and_then(on_error_from_wire),
+    }
+}
+
+fn apply_recipe_op(
+    value: &serde_json::Value,
+    grid: &mut Grid,
+    history: &mut History,
+) -> Result<bool, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "recipe op must be a JSON object".to_string())?;
+    let op = parse_recipe_field(obj, "op")?;
+    match op {
+        "text_transform" => {
+            let col_name = parse_recipe_field(obj, "col_name")?.to_string();
+            let expr = parse_recipe_field(obj, "expr")?.to_string();
+            let on_error = parse_recipe_on_error(obj)?;
+            let col = grid
+                .column_model()
+                .index_of(&col_name)
+                .map_err(|e| e.to_string())?;
+            let changes = compute_transform_changes(grid, col, &expr, on_error)?;
+            if changes.is_empty() {
+                return Ok(false);
+            }
+            let recipe = OperationRecipe::TextTransform {
+                col_name,
+                expr,
+                on_error,
+            };
+            let applied = history
+                .exec_mass_edit_with_recipe(grid, col, changes, recipe)
+                .map_err(|e| e.to_string())?;
+            Ok(applied > 0)
+        }
+        "add_column_transform" => {
+            let source_col_name = parse_recipe_field(obj, "source_col_name")?.to_string();
+            let name = parse_recipe_field(obj, "name")?.trim().to_string();
+            if name.is_empty() {
+                return Err("new column name must not be empty".to_string());
+            }
+            let expr = parse_recipe_field(obj, "expr")?.to_string();
+            let on_error = parse_recipe_on_error(obj)?;
+            let source_col = grid
+                .column_model()
+                .index_of(&source_col_name)
+                .map_err(|e| e.to_string())?;
+            let options = TransformOptions { on_error };
+            let operation = Operation::add_column(grid, source_col, &name, &expr, &options)
+                .map_err(|e| e.to_string())?;
+            let recipe = OperationRecipe::AddColumn {
+                source_col_name,
+                name,
+                expr,
+                on_error,
+            };
+            history
+                .execute_with_recipe(operation, grid, recipe)
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+        other => Err(format!("unknown recipe op '{other}'")),
+    }
+}
+
 /// Serializes both history branches for the browser's Extract action.
-/// This is the same archive/OPFS shape as [`history_json`], pretty-printed
-/// for editing rather than changing to a second portable-operation format.
+/// Operations recorded with a replayable [`OperationRecipe`] emit compact
+/// recipe descriptors (`text_transform` / `add_column_transform`) instead of
+/// per-row `CellChange` arrays, keeping 100K-row extracts tiny and fast.
+/// Operations without a recipe fall back to compact [`operation_to_json`].
+/// Project archive / OPFS persistence continues to use full [`history_json`].
 pub fn extract_history_json(history: &History) -> String {
-    serde_json::to_string_pretty(&history_to_json(history))
-        .expect("history serialization cannot fail")
+    use std::io::Write as _;
+
+    fn write_entry(
+        buf: &mut Vec<u8>,
+        op: &Operation,
+        recipe: Option<&OperationRecipe>,
+    ) {
+        match recipe {
+            Some(OperationRecipe::TextTransform {
+                col_name,
+                expr,
+                on_error,
+            }) => {
+                buf.extend_from_slice(br#"{"op":"text_transform","col_name":"#);
+                serde_json::to_writer(&mut *buf, col_name).expect("str JSON cannot fail");
+                buf.extend_from_slice(br#","expr":"#);
+                serde_json::to_writer(&mut *buf, expr).expect("str JSON cannot fail");
+                buf.extend_from_slice(br#","on_error":""#);
+                buf.extend_from_slice(on_error_to_wire(*on_error).as_bytes());
+                buf.extend_from_slice(br#""}"#);
+            }
+            Some(OperationRecipe::AddColumn {
+                source_col_name,
+                name,
+                expr,
+                on_error,
+            }) => {
+                buf.extend_from_slice(br#"{"op":"add_column_transform","source_col_name":"#);
+                serde_json::to_writer(&mut *buf, source_col_name).expect("str JSON cannot fail");
+                buf.extend_from_slice(br#","name":"#);
+                serde_json::to_writer(&mut *buf, name).expect("str JSON cannot fail");
+                buf.extend_from_slice(br#","expr":"#);
+                serde_json::to_writer(&mut *buf, expr).expect("str JSON cannot fail");
+                buf.extend_from_slice(br#","on_error":""#);
+                buf.extend_from_slice(on_error_to_wire(*on_error).as_bytes());
+                buf.extend_from_slice(br#""}"#);
+            }
+            None => {
+                let val = operation_to_json(op);
+                serde_json::to_writer(&mut *buf, &val).expect("history JSON cannot fail");
+            }
+        }
+    }
+
+    let past = history.past();
+    let future = history.future();
+    let mut buf = Vec::with_capacity((past.len() + future.len()) * 96 + 32);
+    buf.extend_from_slice(br#"{"past":["#);
+    for (i, op) in past.iter().enumerate() {
+        if i > 0 {
+            let _ = buf.write_all(b",");
+        }
+        write_entry(&mut buf, op, history.past_recipe(i));
+    }
+    buf.extend_from_slice(br#"],"future":["#);
+    for (i, op) in future.iter().enumerate() {
+        if i > 0 {
+            let _ = buf.write_all(b",");
+        }
+        write_entry(&mut buf, op, history.future_recipe(i));
+    }
+    buf.extend_from_slice(b"]}");
+    String::from_utf8(buf).expect("serde_json emits valid UTF-8")
 }
 
 /// Validates that an operation's captured prior state belongs to the
@@ -4157,17 +5406,114 @@ fn validate_operation_base_state(operation: &Operation, grid: &Grid) -> Result<(
 }
 
 /// Applies the `past` operations from extracted history JSON to the
-/// current grid, appending them to its existing history. The `future`
-/// branch is deliberately not applied, matching the native
-/// `apply_operations` route. Each operation must apply and revert back to
-/// the exact current grid on a scratch clone, rejecting source-captured
-/// prior state that would corrupt target undo. Any failure restores the
-/// original grid and both history branches before returning the error.
+/// current grid, appending them to its existing history. Accepts both
+/// lightweight replayable recipe JSON (emitted by [`extract_history_json`])
+/// and full archive/OPFS `history.json` payloads (including mixed arrays).
+/// The `future` branch is deliberately not applied, matching the native
+/// `apply_operations` route. Any failure restores the original grid and
+/// both history branches before returning the error.
 pub fn apply_history_operations(
     json: &str,
     grid: &mut Grid,
     history: &mut History,
 ) -> Result<usize, String> {
+    let maybe_recipe =
+        json.contains("\"text_transform\"") || json.contains("\"add_column_transform\"");
+    if maybe_recipe {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
+            if let Some(obj) = value.as_object() {
+                let past_opt = obj.get("past").and_then(serde_json::Value::as_array);
+                let future_opt = obj.get("future").and_then(serde_json::Value::as_array);
+                if let (Some(past_arr), Some(future_arr)) = (past_opt, future_opt) {
+                    let has_recipe =
+                        past_arr.iter().any(is_recipe_op) || future_arr.iter().any(is_recipe_op);
+                    if has_recipe {
+                        let count = past_arr.len();
+                        if count == 0 {
+                            return Ok(0);
+                        }
+                        let all_recipes = past_arr.iter().all(is_recipe_op);
+                        if all_recipes {
+                            // Fast path: replay recipe ops directly with O(1)
+                            // future snapshot and undo-based rollback, avoiding
+                            // full 100K-row grid/history clones.
+                            let saved_future = history.take_future();
+                            let mut applied_steps = 0usize;
+                            for entry in past_arr {
+                                match apply_recipe_op(entry, grid, history) {
+                                    Ok(pushed) => {
+                                        if pushed {
+                                            applied_steps += 1;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        for _ in 0..applied_steps {
+                                            history.undo(grid);
+                                        }
+                                        history.restore_future(saved_future);
+                                        return Err(format!(
+                                            "operation application failed; no changes kept: {error}"
+                                        ));
+                                    }
+                                }
+                            }
+                            return Ok(count);
+                        }
+
+                        // Mixed array (recipe + archive ops): full rollback safety.
+                        let previous_grid = grid.clone();
+                        let previous_history = history.clone();
+                        for entry in past_arr {
+                            if is_recipe_op(entry) {
+                                if let Err(error) = apply_recipe_op(entry, grid, history) {
+                                    *grid = previous_grid;
+                                    *history = previous_history;
+                                    return Err(format!(
+                                        "operation application failed; no changes kept: {error}"
+                                    ));
+                                }
+                            } else {
+                                let single = serde_json::json!({
+                                    "past": [entry],
+                                    "future": [],
+                                })
+                                .to_string();
+                                let parsed =
+                                    match refiners_web::history_json::parse_history(&single, grid) {
+                                        Ok(p) => p,
+                                        Err(error) => {
+                                            *grid = previous_grid;
+                                            *history = previous_history;
+                                            return Err(error);
+                                        }
+                                    };
+                                for operation in parsed.past {
+                                    if let Err(error) =
+                                        validate_operation_base_state(&operation, grid)
+                                    {
+                                        *grid = previous_grid;
+                                        *history = previous_history;
+                                        return Err(format!(
+                                            "operation base-state check failed; no changes kept: {error}"
+                                        ));
+                                    }
+                                    if let Err(error) = history.execute(operation, grid) {
+                                        *grid = previous_grid;
+                                        *history = previous_history;
+                                        return Err(format!(
+                                            "operation application failed; no changes kept: {error}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(count);
+                    }
+                }
+            }
+        }
+    }
+
     let parsed = refiners_web::history_json::parse_history(json, grid)?;
     let count = parsed.past.len();
     let previous_grid = grid.clone();
@@ -4491,6 +5837,30 @@ pub fn estimate_export_size(grid: &Grid, kind: ExporterKind) -> usize {
     estimate_export_size_for_rows(grid, kind, None)
 }
 
+/// Returns the approximate Display byte length of `val` without allocating.
+fn cell_byte_len(val: &CellValue) -> usize {
+    use std::fmt::Write;
+
+    struct CountWriter(usize);
+    impl Write for CountWriter {
+        fn write_str(&mut self, txt: &str) -> std::fmt::Result {
+            self.0 += txt.len();
+            Ok(())
+        }
+    }
+
+    match val {
+        CellValue::Null => 0,
+        CellValue::String(txt) | CellValue::Date(txt) | CellValue::Error(txt) => txt.len(),
+        CellValue::Boolean(b) => if *b { 4 } else { 5 },
+        CellValue::Number(n) => {
+            let mut w = CountWriter(0);
+            let _ = write!(&mut w, "{n}");
+            w.0
+        }
+    }
+}
+
 /// Estimates an export over an optional ordered row subset without
 /// materializing a temporary grid. Invalid indices are ignored by this
 /// heuristic; the actual exporter validates them and reports an error.
@@ -4513,7 +5883,7 @@ pub fn estimate_export_size_for_rows(
             for &index in indices {
                 if let Ok(row) = grid.row(index) {
                     for cell in row.cells() {
-                        text_bytes += cell.value().to_string().len();
+                        text_bytes += cell_byte_len(cell.value());
                     }
                 }
             }
@@ -4521,7 +5891,7 @@ pub fn estimate_export_size_for_rows(
         None => {
             for row in grid.rows() {
                 for cell in row.cells() {
-                    text_bytes += cell.value().to_string().len();
+                    text_bytes += cell_byte_len(cell.value());
                 }
             }
         }
@@ -4629,16 +5999,21 @@ pub type TextColorPair = (&'static str, Rgb, Rgb);
 pub const TEXT_COLOR_PAIRS: &[TextColorPair] = &[
     ("status ok", (0x06, 0x7d, 0x06), (0xff, 0xff, 0xff)),
     ("status error", (0xb0, 0x00, 0x20), (0xff, 0xff, 0xff)),
-    ("hint text", (0x6e, 0x6e, 0x73), (0xff, 0xff, 0xff)),
+    ("hint text", (0x59, 0x59, 0x5e), (0xff, 0xff, 0xff)),
+    ("hint text on surface-alt light", (0x59, 0x59, 0x5e), (0xef, 0xef, 0xf0)),
     ("muted status text", (0x55, 0x55, 0x55), (0xff, 0xff, 0xff)),
     ("header text light", (0x1d, 0x1d, 0x1f), (0xfa, 0xfa, 0xfc)),
     ("header text dark", (0xf5, 0xf5, 0xf7), (0x1c, 0x1c, 0x1e)),
     ("body text light", (0x1d, 0x1d, 0x1f), (0xf2, 0xf2, 0xf7)),
     ("body text dark", (0xf5, 0xf5, 0xf7), (0x1c, 0x1c, 0x1e)),
+    ("muted text dark surface-alt", (0xb0, 0xb0, 0xb8), (0x3e, 0x3e, 0x42)),
+    ("accent on accent-bg dark", (0x79, 0xc0, 0xff), (0x37, 0x43, 0x4e)),
+    ("placeholder dark", (0xa3, 0xb1, 0xc2), (0x3e, 0x3e, 0x42)),
     ("error cell text", (0xb0, 0x00, 0x20), (0xfd, 0xec, 0xea)),
     ("recon error cell text", (0xb0, 0x00, 0x20), (0xf8, 0xd7, 0xda)),
     ("null cell text", (0x66, 0x66, 0x66), (0xff, 0xf8, 0xdc)),
-    ("ext data marker", (0x7a, 0x5c, 0xc4), (0xff, 0xff, 0xff)),
+    ("ext data marker", (0x6d, 0x47, 0xb8), (0xff, 0xff, 0xff)),
+    ("ext data marker dark", (0xc4, 0xb5, 0xfd), (0x2c, 0x2c, 0x2e)),
     ("null cell text dark", (0xd7, 0xc4, 0x7a), (0x2b, 0x26, 0x15)),
     ("error cell text dark", (0xff, 0x8a, 0x92), (0x3a, 0x1c, 0x20)),
     ("recon error cell text dark", (0xff, 0x8a, 0x92), (0x3a, 0x1c, 0x20)),
@@ -5199,7 +6574,23 @@ pub fn preview_export(kind: ExporterKind, output: &[u8]) -> String {
             output.len()
         )
     } else {
-        preview_text(&String::from_utf8_lossy(output))
+        // Bound lossy UTF-8 scanning to at most 4 bytes per preview char so
+        // downloading a multi-megabyte CSV/TSV/HTML never decodes the full buffer.
+        let max_bytes = PREVIEW_MAX_CHARS.saturating_mul(4);
+        if output.len() <= max_bytes {
+            preview_text(&String::from_utf8_lossy(output))
+        } else {
+            let mut end = max_bytes;
+            while end > 0 && (output[end] & 0b1100_0000) == 0b1000_0000 {
+                end -= 1;
+            }
+            let prv = preview_text(&String::from_utf8_lossy(&output[..end]));
+            if prv.ends_with(&format!("truncated at {PREVIEW_MAX_CHARS} chars)")) {
+                prv
+            } else {
+                format!("{prv}\n… (preview truncated at {PREVIEW_MAX_CHARS} chars)")
+            }
+        }
     }
 }
 
@@ -5466,6 +6857,7 @@ pub enum ColumnAction {
     TextFacet,
     TextFilter,
     Transform,
+    CommonTransform(CommonTransform),
     Cluster,
     ColumnOps,
     SortAscending,
@@ -5745,9 +7137,14 @@ pub fn import_file_format(kind: ImportFormatKind) -> crate::duckdb::ImportFileFo
         ImportFormatKind::RdfTurtle => ImportFileFormat::Other,
         ImportFormatKind::FixedWidth => ImportFileFormat::Other,
         ImportFormatKind::Sql => ImportFileFormat::Other,
+        ImportFormatKind::PcAxis => ImportFileFormat::Other,
+        ImportFormatKind::Wikitext => ImportFileFormat::Other,
         ImportFormatKind::Marc => ImportFileFormat::Marc,
+        ImportFormatKind::Orcid => ImportFileFormat::Other,
         ImportFormatKind::Spreadsheet => ImportFileFormat::Excel,
         ImportFormatKind::Archive => ImportFileFormat::Other,
+        ImportFormatKind::Zstd => ImportFileFormat::Other,
+        ImportFormatKind::Parquet => ImportFileFormat::Other,
         ImportFormatKind::Unknown => ImportFileFormat::Other,
     }
 }
@@ -5793,6 +7190,14 @@ pub fn import_config_route_hint(
     duckdb_available: bool,
     preview_used: bool,
 ) -> String {
+    if config.format == ImportFormatKind::Parquet {
+        return if duckdb_available {
+            "routing: DuckDB engine path (read_parquet via OPFS/VFS — requires DuckDB)".to_string()
+        } else {
+            "routing: unavailable (initialize DuckDB in the Projects panel to import .parquet files)"
+                .to_string()
+        };
+    }
     if !matches!(
         config.format,
         ImportFormatKind::Json | ImportFormatKind::Csv | ImportFormatKind::Tsv
@@ -6101,19 +7506,169 @@ pub fn core_search_hits(grid: &Grid, query: &str) -> Vec<crate::duckdb::SearchHi
         .collect()
 }
 
+/// Zero-allocation case-insensitive ASCII substring search using pre-lowercased
+/// needle bytes. Callers must ensure both `haystack` and `needle_lower` are ASCII
+/// when Unicode case-folding parity is required.
+#[inline]
+fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    if nlen == 1 {
+        return if first == first_upper {
+            haystack.contains(&first)
+        } else {
+            haystack.iter().any(|&b| b == first || b == first_upper)
+        };
+    }
+    let last_start = haystack.len() - nlen;
+    let rest = &needle_lower[1..];
+    let mut i = 0;
+    if first == first_upper {
+        while i <= last_start {
+            if haystack[i] == first
+                && haystack[i + 1..i + nlen]
+                    .iter()
+                    .zip(rest)
+                    .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+            {
+                return true;
+            }
+            i += 1;
+        }
+    } else {
+        while i <= last_start {
+            let b = haystack[i];
+            if (b == first || b == first_upper)
+                && haystack[i + 1..i + nlen]
+                    .iter()
+                    .zip(rest)
+                    .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+            {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Folds `text` to lowercase into a reusable buffer without per-cell allocation.
+#[inline]
+fn fill_lowercase_buf(text: &str, buf: &mut String) {
+    buf.clear();
+    buf.reserve(text.len());
+    for c in text.chars() {
+        if c.is_ascii() {
+            buf.push(c.to_ascii_lowercase());
+        } else {
+            for lc in c.to_lowercase() {
+                buf.push(lc);
+            }
+        }
+    }
+}
+
+/// Fast single-pass literal case-insensitive substring search across `cols`.
+/// Emits hits directly in `(row, col)` order, stops at `MAX_SEARCH_HITS`, and
+/// avoids per-cell `String` allocations on non-matching rows or re-indexing
+/// `grid.row(r)` to stringify hits.
+fn contains_search_hits(
+    grid: &Grid,
+    query: &str,
+    cols: &[usize],
+) -> Vec<crate::duckdb::SearchHit> {
+    use std::fmt::Write as _;
+
+    let query_is_ascii = query.is_ascii();
+    let query_lower = if query_is_ascii {
+        query.to_ascii_lowercase()
+    } else {
+        query.to_lowercase()
+    };
+    let needle_bytes = query_lower.as_bytes();
+    let match_any_non_null = query_lower.is_empty();
+    let max_hits = crate::duckdb::MAX_SEARCH_HITS;
+    let mut hits = Vec::new();
+    let mut lower_buf = String::new();
+    let mut num_buf = String::new();
+
+    let mut cell_matches = |value: &CellValue| -> bool {
+        let text: &str = match value {
+            CellValue::Null => return false,
+            CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => s.as_str(),
+            CellValue::Boolean(b) => if *b { "true" } else { "false" },
+            CellValue::Number(n) => {
+                num_buf.clear();
+                let _ = write!(num_buf, "{n}");
+                num_buf.as_str()
+            }
+        };
+        if match_any_non_null {
+            return true;
+        }
+        if query_is_ascii && text.is_ascii() {
+            contains_ascii_icase(text.as_bytes(), needle_bytes)
+        } else {
+            fill_lowercase_buf(text, &mut lower_buf);
+            lower_buf.contains(query_lower.as_str())
+        }
+    };
+
+    if cols.len() == 1 {
+        let c = cols[0];
+        for (r, row) in grid.rows().iter().enumerate() {
+            if let Some(cell) = row.get(c) {
+                let val = cell.value();
+                if cell_matches(val) {
+                    hits.push(crate::duckdb::SearchHit {
+                        row: r,
+                        col: c,
+                        value: val.to_string(),
+                    });
+                    if hits.len() >= max_hits {
+                        return hits;
+                    }
+                }
+            }
+        }
+    } else {
+        for (r, row) in grid.rows().iter().enumerate() {
+            for &c in cols {
+                if let Some(cell) = row.get(c) {
+                    let val = cell.value();
+                    if cell_matches(val) {
+                        hits.push(crate::duckdb::SearchHit {
+                            row: r,
+                            col: c,
+                            value: val.to_string(),
+                        });
+                        if hits.len() >= max_hits {
+                            return hits;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hits
+}
+
 /// Searches all columns or one selected column using literal or regex mode
-/// via `refiners_core::search::search_rows`.
+/// via `refiners_core::search::search_rows` (with a fast early-exit literal
+/// substring path for `Contains`).
 pub fn core_search_hits_filtered(
     grid: &Grid,
     query: &str,
     column: Option<usize>,
     use_regex: bool,
 ) -> Result<Vec<crate::duckdb::SearchHit>, String> {
-    let mode = if use_regex {
-        refiners_core::search::SearchMode::Regex(query.to_string())
-    } else {
-        refiners_core::search::SearchMode::Contains
-    };
     let col_range: Vec<usize> = match column {
         Some(c) => {
             if c >= grid.column_model().len() {
@@ -6123,6 +7678,10 @@ pub fn core_search_hits_filtered(
         }
         None => (0..grid.column_model().len()).collect(),
     };
+    if !use_regex {
+        return Ok(contains_search_hits(grid, query, &col_range));
+    }
+    let mode = refiners_core::search::SearchMode::Regex(query.to_string());
     let mut hits = Vec::new();
     for c in col_range {
         let params = refiners_core::search::SearchParams {
@@ -6818,30 +8377,165 @@ pub struct ModuleDescriptor {
     pub requires: &'static [&'static str],
 }
 
-/// The six confirmed personas plus the Custom fallback.
-pub const PERSONAS: [&str; 6] = [
+/// The sixteen curated personas (six core + ten domain-specific
+/// Data Carpentry / messy-data personas) plus the Custom fallback.
+pub const PERSONAS: [&str; 16] = [
     "Librarian",
     "Government",
     "Finance",
     "Researcher",
     "General",
     "Data Engineer",
+    "Geospatial",
+    "Astronomer",
+    "Bioinformatics",
+    "Ecologist",
+    "Social Scientist",
+    "Archivist",
+    "Historian",
+    "Linguist",
+    "Healthcare",
+    "Logs & Telemetry",
 ];
 
 /// The Custom persona: every module defaults to its `enabled_by_default`
 /// and the user toggles individually. The default fallback.
 pub const CUSTOM_PERSONA: &str = "Custom";
 
-/// All persona choices in selector order (the six + Custom).
-pub const PERSONA_CHOICES: [&str; 7] = [
+/// All persona choices in selector order (the sixteen + Custom).
+pub const PERSONA_CHOICES: [&str; 17] = [
     "Librarian",
     "Government",
     "Finance",
     "Researcher",
     "General",
     "Data Engineer",
+    "Geospatial",
+    "Astronomer",
+    "Bioinformatics",
+    "Ecologist",
+    "Social Scientist",
+    "Archivist",
+    "Historian",
+    "Linguist",
+    "Healthcare",
+    "Logs & Telemetry",
     CUSTOM_PERSONA,
 ];
+
+/// Opening home-screen navigation pillars (OpenRefine-style Create/Open/Personas).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HomePillar {
+    #[default]
+    Create,
+    Open,
+    Personas,
+}
+
+impl HomePillar {
+    pub const ALL: [HomePillar; 3] = [HomePillar::Create, HomePillar::Open, HomePillar::Personas];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HomePillar::Create => "Create / Import",
+            HomePillar::Open => "Open project",
+            HomePillar::Personas => "Personas",
+        }
+    }
+}
+
+/// Concise single-line description for each of the 17 persona choices.
+pub fn persona_short_desc(name: &str) -> &'static str {
+    match name {
+        "Librarian" => "MARC, catalog metadata, recon",
+        "Government" => "Public records, audits, privacy",
+        "Finance" => "Ledgers, vendors, clean numbers",
+        "Researcher" => "ORCID, citations, URL fetch",
+        "General" => "Everyday spreadsheets & cleanup",
+        "Data Engineer" => "Pipelines, SQL, DuckDB, sampling",
+        "Geospatial" => "Coordinates, places, recon, SQL",
+        "Astronomer" => "Catalogs, epochs, SQL, sampling",
+        "Bioinformatics" => "Identifiers, URLs, DuckDB, SQL",
+        "Ecologist" => "Field tables, taxonomy, sampling",
+        "Social Scientist" => "Surveys, codes, SQL, sampling",
+        "Archivist" => "Finding aids, editions, recon",
+        "Historian" => "Primary sources, dates, recon",
+        "Linguist" => "Corpora, labels, text facets",
+        "Healthcare" => "Clinical tables, PII protection",
+        "Logs & Telemetry" => "Events, metrics, DuckDB, SQL",
+        _ => "All modules, custom toggles",
+    }
+}
+
+/// Filters [`PERSONA_CHOICES`] case-insensitively by `query`, placing label
+/// prefix matches ahead of label/description substring matches while
+/// preserving preset order inside each tier.
+pub fn filter_persona_choices(query: &str) -> Vec<&'static str> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return PERSONA_CHOICES.to_vec();
+    }
+    let mut prefix = Vec::new();
+    let mut substr = Vec::new();
+    for name in PERSONA_CHOICES {
+        let lower = name.to_ascii_lowercase();
+        let desc_lower = persona_short_desc(name).to_ascii_lowercase();
+        if lower.starts_with(&q) {
+            prefix.push(name);
+        } else if lower.contains(&q) || desc_lower.contains(&q) {
+            substr.push(name);
+        }
+    }
+    prefix.extend(substr);
+    prefix
+}
+
+/// Returns `(enabled_count, total_modules)` for the given persona state.
+pub fn persona_enabled_count(state: &PersonaState) -> (usize, usize) {
+    let enabled = resolved_module_ids(state).len();
+    (enabled, MODULES.len())
+}
+
+/// User-created persona preset stored in memory (and optionally persisted in session).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomPersona {
+    pub name: String,
+    pub toggles: BTreeMap<String, bool>,
+}
+
+/// Validates and stores a custom persona definition, replacing any prior custom entry of the same name.
+pub fn add_custom_persona(
+    list: &mut Vec<CustomPersona>,
+    raw_name: &str,
+    toggles: BTreeMap<String, bool>,
+) -> Result<String, String> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err("enter a persona name".to_string());
+    }
+    if PERSONA_CHOICES
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(name))
+    {
+        return Err(format!("'{name}' is a built-in persona name"));
+    }
+    if let Some(existing) = list.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        existing.name = name.to_string();
+        existing.toggles = toggles;
+    } else {
+        list.push(CustomPersona {
+            name: name.to_string(),
+            toggles,
+        });
+    }
+    Ok(name.to_string())
+}
+
+/// Activates a saved custom persona by switching to `Custom` and applying its module toggles.
+pub fn apply_custom_persona(state: &mut PersonaState, persona: &CustomPersona) {
+    state.active = CUSTOM_PERSONA.to_string();
+    state.toggles = persona.toggles.clone();
+}
 
 /// The static module table — the entire module registry. `personas`
 /// curates each named persona's preset (with
@@ -6861,6 +8555,16 @@ pub const MODULES: &[ModuleDescriptor] = &[
             "Researcher",
             "General",
             "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
         ],
         panel: PanelId::Import,
         enabled_by_default: true,
@@ -6876,6 +8580,16 @@ pub const MODULES: &[ModuleDescriptor] = &[
             "Researcher",
             "General",
             "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
         ],
         panel: PanelId::Facets,
         enabled_by_default: true,
@@ -6891,6 +8605,16 @@ pub const MODULES: &[ModuleDescriptor] = &[
             "Researcher",
             "General",
             "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
         ],
         panel: PanelId::Profiling,
         enabled_by_default: true,
@@ -6906,6 +8630,16 @@ pub const MODULES: &[ModuleDescriptor] = &[
             "Researcher",
             "General",
             "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
         ],
         panel: PanelId::Transform,
         enabled_by_default: true,
@@ -6921,6 +8655,16 @@ pub const MODULES: &[ModuleDescriptor] = &[
             "Researcher",
             "General",
             "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
         ],
         panel: PanelId::ColumnOperations,
         enabled_by_default: true,
@@ -6936,6 +8680,16 @@ pub const MODULES: &[ModuleDescriptor] = &[
             "Researcher",
             "General",
             "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
         ],
         panel: PanelId::Protection,
         enabled_by_default: true,
@@ -6951,6 +8705,15 @@ pub const MODULES: &[ModuleDescriptor] = &[
             "Researcher",
             "General",
             "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Logs & Telemetry",
         ],
         panel: PanelId::Ai,
         enabled_by_default: true,
@@ -6966,6 +8729,16 @@ pub const MODULES: &[ModuleDescriptor] = &[
             "Researcher",
             "General",
             "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
         ],
         panel: PanelId::Clustering,
         enabled_by_default: true,
@@ -6981,6 +8754,16 @@ pub const MODULES: &[ModuleDescriptor] = &[
             "Researcher",
             "General",
             "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
         ],
         panel: PanelId::Search,
         enabled_by_default: true,
@@ -6989,7 +8772,19 @@ pub const MODULES: &[ModuleDescriptor] = &[
     ModuleDescriptor {
         id: "sql-input",
         name: "SQL (read-only)",
-        personas: &["Librarian", "Data Engineer", "General"],
+        personas: &[
+            "Librarian",
+            "Data Engineer",
+            "General",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Historian",
+            "Healthcare",
+            "Logs & Telemetry",
+        ],
         panel: PanelId::Sql,
         enabled_by_default: true,
         requires: &[],
@@ -6997,7 +8792,20 @@ pub const MODULES: &[ModuleDescriptor] = &[
     ModuleDescriptor {
         id: "recon",
         name: "Reconciliation",
-        personas: &["Librarian", "Researcher", "General"],
+        personas: &[
+            "Librarian",
+            "Researcher",
+            "General",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+        ],
         panel: PanelId::Recon,
         enabled_by_default: true,
         requires: &[],
@@ -7005,7 +8813,16 @@ pub const MODULES: &[ModuleDescriptor] = &[
     ModuleDescriptor {
         id: "data-extension",
         name: "Data extension",
-        personas: &["Librarian", "Researcher", "Data Engineer"],
+        personas: &[
+            "Librarian",
+            "Researcher",
+            "Data Engineer",
+            "Geospatial",
+            "Bioinformatics",
+            "Ecologist",
+            "Archivist",
+            "Historian",
+        ],
         panel: PanelId::DataExtension,
         enabled_by_default: true,
         requires: &["recon"],
@@ -7013,7 +8830,7 @@ pub const MODULES: &[ModuleDescriptor] = &[
     ModuleDescriptor {
         id: "fetch-urls",
         name: "Fetch URLs",
-        personas: &["Researcher", "Data Engineer"],
+        personas: &["Researcher", "Data Engineer", "Bioinformatics"],
         panel: PanelId::FetchUrls,
         enabled_by_default: true,
         requires: &[],
@@ -7021,7 +8838,19 @@ pub const MODULES: &[ModuleDescriptor] = &[
     ModuleDescriptor {
         id: "sampling",
         name: "Row sampling",
-        personas: &["Researcher", "Data Engineer"],
+        personas: &[
+            "Researcher",
+            "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
+        ],
         panel: PanelId::Sampling,
         enabled_by_default: true,
         requires: &[],
@@ -7036,6 +8865,16 @@ pub const MODULES: &[ModuleDescriptor] = &[
             "Researcher",
             "General",
             "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
         ],
         panel: PanelId::Export,
         enabled_by_default: true,
@@ -7051,6 +8890,16 @@ pub const MODULES: &[ModuleDescriptor] = &[
             "Researcher",
             "General",
             "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
         ],
         panel: PanelId::Projects,
         enabled_by_default: true,
@@ -7059,7 +8908,19 @@ pub const MODULES: &[ModuleDescriptor] = &[
     ModuleDescriptor {
         id: "show-code",
         name: "Show the code",
-        personas: &["Government", "General", "Data Engineer"],
+        personas: &[
+            "Government",
+            "General",
+            "Data Engineer",
+            "Astronomer",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
+        ],
         panel: PanelId::ShowCode,
         enabled_by_default: true,
         requires: &[],
@@ -7067,7 +8928,14 @@ pub const MODULES: &[ModuleDescriptor] = &[
     ModuleDescriptor {
         id: "duckdb-proof",
         name: "DuckDB Acceleration",
-        personas: &["Data Engineer"],
+        personas: &[
+            "Data Engineer",
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Historian",
+            "Logs & Telemetry",
+        ],
         panel: PanelId::DuckDbProof,
         enabled_by_default: true,
         requires: &[],
@@ -7671,14 +9539,204 @@ pub struct FacetFilterRequest {
     pub rendered: String,
 }
 
-/// A direct text edit requested by a grid cell. Empty input clears a
-/// non-empty cell to null; an already-empty string remains an empty
-/// string, preserving the grid's null/empty distinction on no-op edits.
+/// Explicit target type for the inline typed cell editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellEditType {
+    String,
+    Number,
+    Boolean,
+    Date,
+    Null,
+}
+
+impl CellEditType {
+    pub const ALL: [CellEditType; 5] = [
+        CellEditType::String,
+        CellEditType::Number,
+        CellEditType::Boolean,
+        CellEditType::Date,
+        CellEditType::Null,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CellEditType::String => "string",
+            CellEditType::Number => "number",
+            CellEditType::Boolean => "boolean",
+            CellEditType::Date => "date",
+            CellEditType::Null => "null",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<CellEditType> {
+        Self::ALL.iter().copied().find(|t| t.label() == label)
+    }
+
+    pub fn of_value(value: &CellValue) -> Self {
+        match value {
+            CellValue::String(_) | CellValue::Error(_) => CellEditType::String,
+            CellValue::Number(_) => CellEditType::Number,
+            CellValue::Boolean(_) => CellEditType::Boolean,
+            CellValue::Date(_) => CellEditType::Date,
+            CellValue::Null => CellEditType::Null,
+        }
+    }
+}
+
+/// Validates and parses an inline cell editor string into the exact
+/// [`CellValue`] variant requested by `value_type`.
+pub fn parse_typed_cell_value(text: &str, value_type: CellEditType) -> Result<CellValue, String> {
+    match value_type {
+        CellEditType::Null => Ok(CellValue::Null),
+        CellEditType::String => Ok(CellValue::string(text)),
+        CellEditType::Number => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err("enter a valid finite number (or choose type 'null')".to_string());
+            }
+            let n = trimmed
+                .parse::<f64>()
+                .map_err(|_| format!("'{trimmed}' is not a valid number"))?;
+            if !n.is_finite() {
+                return Err(format!("'{trimmed}' must be a finite number"));
+            }
+            Ok(CellValue::number(n))
+        }
+        CellEditType::Boolean => {
+            let lower = text.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "true" => Ok(CellValue::Boolean(true)),
+                "false" => Ok(CellValue::Boolean(false)),
+                _ => Err(format!(
+                    "'{}' is not a valid boolean (use true or false)",
+                    text.trim()
+                )),
+            }
+        }
+        CellEditType::Date => {
+            let trimmed = text.trim();
+            let normalized = if is_iso_date_only(trimmed) {
+                format!("{trimmed}T00:00:00Z")
+            } else if is_iso8601_utc_valid(trimmed) {
+                trimmed.to_string()
+            } else {
+                return Err(format!(
+                    "'{trimmed}' is not a valid ISO date (use YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ)"
+                ));
+            };
+            if !is_iso8601_utc_valid(&normalized) {
+                return Err(format!("'{trimmed}' is not a valid ISO-8601 UTC date"));
+            }
+            Ok(CellValue::Date(normalized))
+        }
+    }
+}
+
+fn is_iso_date_only(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+        && matches!(s[5..7].parse::<u8>(), Ok(1..=12))
+        && matches!(s[8..10].parse::<u8>(), Ok(1..=31))
+}
+
+fn is_iso8601_utc_valid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 20
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'Z'
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+        && b[11..13].iter().all(|c| c.is_ascii_digit())
+        && b[14..16].iter().all(|c| c.is_ascii_digit())
+        && b[17..19].iter().all(|c| c.is_ascii_digit())
+        && matches!(s[5..7].parse::<u8>(), Ok(1..=12))
+        && matches!(s[8..10].parse::<u8>(), Ok(1..=31))
+        && matches!(s[11..13].parse::<u8>(), Ok(0..=23))
+        && matches!(s[14..16].parse::<u8>(), Ok(0..=59))
+        && matches!(s[17..19].parse::<u8>(), Ok(0..=59))
+}
+
+/// A direct typed edit requested by a grid cell.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CellEditRequest {
     pub row: usize,
     pub col: usize,
     pub value: String,
+    pub value_type: CellEditType,
+}
+
+/// Facet engine kinds exposed in the facet sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FacetKind {
+    Text,
+    Numeric,
+    Boolean,
+    Blank,
+    Duplicates,
+    Word,
+    TextLength,
+    CellType,
+    HiddenChar,
+    Star,
+    Flag,
+}
+
+impl FacetKind {
+    pub const ALL: [FacetKind; 11] = [
+        FacetKind::Text,
+        FacetKind::Numeric,
+        FacetKind::Boolean,
+        FacetKind::Blank,
+        FacetKind::Duplicates,
+        FacetKind::Word,
+        FacetKind::TextLength,
+        FacetKind::CellType,
+        FacetKind::HiddenChar,
+        FacetKind::Star,
+        FacetKind::Flag,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FacetKind::Text => "Text",
+            FacetKind::Numeric => "Numeric",
+            FacetKind::Boolean => "Boolean",
+            FacetKind::Blank => "Blank",
+            FacetKind::Duplicates => "Duplicates",
+            FacetKind::Word => "Word",
+            FacetKind::TextLength => "Text length",
+            FacetKind::CellType => "Cell type",
+            FacetKind::HiddenChar => "Hidden characters",
+            FacetKind::Star => "Star (rows)",
+            FacetKind::Flag => "Flag (rows)",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<FacetKind> {
+        Self::ALL.iter().copied().find(|k| k.label() == label)
+    }
+
+    pub fn is_row_level(self) -> bool {
+        matches!(self, FacetKind::Star | FacetKind::Flag)
+    }
+}
+
+/// One stacked facet card configuration in the multi-facet sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FacetConfig {
+    pub id: u64,
+    pub col: usize,
+    pub kind: FacetKind,
 }
 
 pub const DEFAULT_GRID_PAGE_SIZE: usize = 200;
@@ -7688,16 +9746,103 @@ pub const MAX_GRID_PAGE_SIZE: usize = 1000;
 #[derive(Clone, Debug, PartialEq)]
 pub struct GridViewState {
     pub filter: Option<FacetFilter>,
+    pub extra_filters: Vec<FacetFilter>,
     pub sort: Option<refiners_core::SortKey>,
+    pub extra_sorts: Vec<refiners_core::SortKey>,
     pub page: usize,
     pub page_size: usize,
+}
+
+impl GridViewState {
+    /// Returns `true` when any primary or stacked facet filter is active.
+    pub fn has_any_filter(&self) -> bool {
+        self.filter.is_some() || !self.extra_filters.is_empty()
+    }
+
+    /// Returns `true` when any primary or secondary sort criterion is active.
+    pub fn has_any_sort(&self) -> bool {
+        self.sort.is_some() || !self.extra_sorts.is_empty()
+    }
+
+    /// Returns the ordered sort key stack (primary followed by secondary keys).
+    pub fn sort_keys(&self) -> Vec<refiners_core::SortKey> {
+        let mut keys =
+            Vec::with_capacity(usize::from(self.sort.is_some()) + self.extra_sorts.len());
+        if let Some(primary) = self.sort {
+            keys.push(primary);
+        }
+        keys.extend_from_slice(&self.extra_sorts);
+        keys
+    }
+
+    /// Clears all primary and secondary sort criteria.
+    pub fn clear_sort(&mut self) {
+        self.sort = None;
+        self.extra_sorts.clear();
+    }
+
+    /// Appends a sort key if its column is not already present in the stack.
+    pub fn push_sort_key(&mut self, key: refiners_core::SortKey) -> bool {
+        if self.sort.is_some_and(|k| k.column == key.column)
+            || self.extra_sorts.iter().any(|k| k.column == key.column)
+        {
+            return false;
+        }
+        if self.sort.is_none() {
+            self.sort = Some(key);
+        } else {
+            self.extra_sorts.push(key);
+        }
+        true
+    }
+
+    /// Reverses the direction of the sort key at `stack_idx` (0 = primary).
+    pub fn toggle_sort_direction(&mut self, stack_idx: usize) -> bool {
+        if stack_idx == 0 {
+            if let Some(ref mut k) = self.sort {
+                k.direction = k.direction.reversed();
+                return true;
+            }
+            false
+        } else if let Some(k) = self.extra_sorts.get_mut(stack_idx - 1) {
+            k.direction = k.direction.reversed();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes the sort key at `stack_idx` (0 = primary, promoting the next key if any).
+    pub fn remove_sort_key(&mut self, stack_idx: usize) -> bool {
+        if stack_idx == 0 {
+            if self.sort.is_some() {
+                self.sort = if self.extra_sorts.is_empty() {
+                    None
+                } else {
+                    Some(self.extra_sorts.remove(0))
+                };
+                return true;
+            }
+            false
+        } else {
+            let extra_idx = stack_idx - 1;
+            if extra_idx < self.extra_sorts.len() {
+                self.extra_sorts.remove(extra_idx);
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 impl Default for GridViewState {
     fn default() -> Self {
         Self {
             filter: None,
+            extra_filters: Vec::new(),
             sort: None,
+            extra_sorts: Vec::new(),
             page: 0,
             page_size: DEFAULT_GRID_PAGE_SIZE,
         }
@@ -7763,28 +9908,52 @@ pub fn matching_view_rows(
         .collect())
 }
 
-/// Returns original grid-row indices for the current filter and optional
+/// Returns original grid-row indices for the current filter(s) and optional
 /// stable view-only sort. Filtering never clones or reorders the project
 /// grid, so history and GREL row indices retain their original meaning.
+/// Primary and stacked `extra_filters` compose with AND semantics.
 /// Records mode filters and sorts complete records without interleaving.
 pub fn grid_view_row_indices(grid: &Grid, view: &GridViewState) -> Result<Vec<usize>, String> {
-    let filtered = match &view.filter {
-        Some(filter) => matching_view_rows(grid, &facet_filter_selection(filter))?,
-        None => (0..grid.len()).collect(),
-    };
-    let Some(sort) = view.sort else {
-        return Ok(filtered);
-    };
-    let sorted = refiners_core::sorted_grid_row_indices(grid, &[sort]).map_err(|e| e.to_string())?;
-    if view.filter.is_some() {
-        let allowed: BTreeSet<usize> = filtered.into_iter().collect();
-        Ok(sorted
-            .into_iter()
-            .filter(|index| allowed.contains(index))
-            .collect())
-    } else {
-        Ok(sorted)
+    let has_filter = view.has_any_filter();
+    let sort_keys = view.sort_keys();
+    if !has_filter {
+        return if sort_keys.is_empty() {
+            Ok((0..grid.len()).collect())
+        } else {
+            refiners_core::sorted_grid_row_indices(grid, &sort_keys).map_err(|e| e.to_string())
+        };
     }
+    let mut iter = view.filter.iter().chain(view.extra_filters.iter());
+    let first = iter.next().expect("has_any_filter is true");
+    let mut filtered = matching_view_rows(grid, &facet_filter_selection(first))?;
+    for extra in iter {
+        if filtered.is_empty() {
+            break;
+        }
+        let next = matching_view_rows(grid, &facet_filter_selection(extra))?;
+        let mut mask = vec![false; grid.len()];
+        for idx in next {
+            if let Some(slot) = mask.get_mut(idx) {
+                *slot = true;
+            }
+        }
+        filtered.retain(|&idx| mask.get(idx).copied().unwrap_or(false));
+    }
+    if sort_keys.is_empty() || filtered.is_empty() {
+        return Ok(filtered);
+    }
+    let sorted =
+        refiners_core::sorted_grid_row_indices(grid, &sort_keys).map_err(|e| e.to_string())?;
+    let mut allowed = vec![false; grid.len()];
+    for idx in filtered {
+        if let Some(slot) = allowed.get_mut(idx) {
+            *slot = true;
+        }
+    }
+    Ok(sorted
+        .into_iter()
+        .filter(|&index| allowed.get(index).copied().unwrap_or(false))
+        .collect())
 }
 
 /// Returns one bounded page while preserving the full filtered/sorted
@@ -7861,6 +10030,259 @@ pub fn apply_cell_edit_text(
     let operation = Operation::set_cell(grid, row, col, new).map_err(|e| e.to_string())?;
     history.execute(operation, grid).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// Applies a typed inline cell edit through `Operation::set_cell`,
+/// preserving exact undo/redo of the prior value, reconciliation, and
+/// extension data. Returns `false` without recording history when unchanged.
+pub fn apply_cell_edit_typed(
+    grid: &mut Grid,
+    history: &mut History,
+    row: usize,
+    col: usize,
+    text: &str,
+    value_type: CellEditType,
+) -> Result<bool, String> {
+    let old = grid
+        .row(row)
+        .map_err(|e| e.to_string())?
+        .get(col)
+        .ok_or_else(|| format!("column {col} out of range"))?
+        .value()
+        .clone();
+    let new = parse_typed_cell_value(text, value_type)?;
+    if old == new {
+        return Ok(false);
+    }
+    let operation = Operation::set_cell(grid, row, col, new).map_err(|e| e.to_string())?;
+    history.execute(operation, grid).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Replaces every cell in `col` whose value equals `old_val` with `new_val`
+/// in a single undoable `Operation::MassEdit` (preserving prior reconciliation
+/// and extension data for undo). Returns `Ok(0)` without recording history
+/// when `old_val == new_val` or no cells match.
+pub fn apply_identical_cell_edit(
+    grid: &mut Grid,
+    history: &mut History,
+    col: usize,
+    old_val: &CellValue,
+    new_val: CellValue,
+) -> Result<usize, String> {
+    let col_cnt = grid.column_model().len();
+    if col >= col_cnt {
+        return Err(err_col_oob(col, col_cnt));
+    }
+    if *old_val == new_val {
+        return Ok(0);
+    }
+    let new_vals: Vec<(usize, CellValue)> = grid
+        .rows()
+        .iter()
+        .enumerate()
+        .filter_map(|(row_idx, row)| {
+            let cell_val = row.get(col).map(|c| c.value()).unwrap_or(&CellValue::Null);
+            if cell_val == old_val {
+                Some((row_idx, new_val.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if new_vals.is_empty() {
+        return Ok(0);
+    }
+    history
+        .exec_mass_edit(grid, col, new_vals)
+        .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// DuckDB pushdown cache & result parsers (target-agnostic, host-tested)
+// ---------------------------------------------------------------------------
+
+/// Returns the first cached DuckDB table name that is fresh for `(rev, row_count, col_names)`.
+pub fn cached_duckdb_table(
+    rev: u64,
+    row_count: usize,
+    col_names: &[String],
+) -> Option<&'static str> {
+    const CANDIDATES: [&str; 3] = [
+        crate::duckdb::DEFAULT_TABLE,
+        "refine_search",
+        "refine_csv_export",
+    ];
+    CANDIDATES
+        .into_iter()
+        .find(|table| crate::duckdb::is_table_fresh(table, rev, row_count, col_names))
+}
+
+/// Returns `true` when DuckDB's positional VARCHAR `ORDER BY ... ASC NULLS LAST, rowid ASC`
+/// matches `refiners_core::sorted_grid_row_indices` byte-for-byte.
+pub fn column_supports_duckdb_text_sort(
+    grid: &Grid,
+    col: usize,
+    direction: refiners_core::SortDirection,
+) -> bool {
+    if grid.mode() != GridMode::Rows || direction != refiners_core::SortDirection::Ascending {
+        return false;
+    }
+    if col >= grid.column_model().len() {
+        return false;
+    }
+    grid.rows().iter().all(|row| {
+        matches!(
+            row.get(col).map(|c| c.value()),
+            Some(CellValue::String(_) | CellValue::Null)
+        )
+    })
+}
+
+fn json_usize(v: &serde_json::Value) -> Option<usize> {
+    v.as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .or_else(|| v.as_str().and_then(|s| s.parse::<usize>().ok()))
+}
+
+fn json_opt_f64(v: &serde_json::Value) -> Result<f64, String> {
+    match v {
+        serde_json::Value::Null => Ok(f64::NAN),
+        other => other
+            .as_f64()
+            .ok_or_else(|| format!("expected number or null, got {other}")),
+    }
+}
+
+/// Parses `duckdb::text_facet_column_json` output (`[{"val": ..., "cnt": ...}]`).
+pub fn parse_duckdb_text_facet_json(json: &str) -> Result<Vec<(String, usize)>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid DuckDB text facet JSON: {e}"))?;
+    let rows = value
+        .as_array()
+        .ok_or_else(|| "DuckDB text facet JSON must be an array".to_string())?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        let obj = row
+            .as_object()
+            .ok_or_else(|| format!("DuckDB text facet row {idx} is not an object"))?;
+        let val = obj
+            .get("val")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("DuckDB text facet row {idx} missing string 'val'"))?;
+        let cnt = obj
+            .get("cnt")
+            .and_then(json_usize)
+            .ok_or_else(|| format!("DuckDB text facet row {idx} missing integer 'cnt'"))?;
+        out.push((val.to_string(), cnt));
+    }
+    Ok(out)
+}
+
+/// Parses `duckdb::numeric_facet_column_json` output into `NumericFacetStats`.
+pub fn parse_duckdb_numeric_facet_json(json: &str) -> Result<NumericFacetStats, String> {
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| format!("invalid DuckDB numeric facet JSON: {e}"))?;
+    let rows = value
+        .as_array()
+        .ok_or_else(|| "DuckDB numeric facet JSON must be an array".to_string())?;
+    let Some(first) = rows.first() else {
+        return Ok(NumericFacetStats {
+            count: 0,
+            null_count: 0,
+            non_numeric_count: 0,
+            min: f64::NAN,
+            max: f64::NAN,
+            mean: f64::NAN,
+            buckets: Vec::new(),
+        });
+    };
+    let obj = first
+        .as_object()
+        .ok_or_else(|| "DuckDB numeric facet row 0 is not an object".to_string())?;
+    let count = obj
+        .get("count")
+        .and_then(json_usize)
+        .ok_or_else(|| "DuckDB numeric facet missing 'count'".to_string())?;
+    let null_count = obj
+        .get("null_count")
+        .and_then(json_usize)
+        .ok_or_else(|| "DuckDB numeric facet missing 'null_count'".to_string())?;
+    let non_numeric_count = obj
+        .get("non_numeric_count")
+        .and_then(json_usize)
+        .ok_or_else(|| "DuckDB numeric facet missing 'non_numeric_count'".to_string())?;
+    let min = obj
+        .get("min")
+        .map(json_opt_f64)
+        .transpose()?
+        .unwrap_or(f64::NAN);
+    let max = obj
+        .get("max")
+        .map(json_opt_f64)
+        .transpose()?
+        .unwrap_or(f64::NAN);
+    let mean = obj
+        .get("avg")
+        .map(json_opt_f64)
+        .transpose()?
+        .unwrap_or(f64::NAN);
+    let mut buckets = Vec::new();
+    if count > 0 {
+        for (idx, row) in rows.iter().enumerate() {
+            let bobj = row
+                .as_object()
+                .ok_or_else(|| format!("DuckDB numeric facet row {idx} is not an object"))?;
+            if matches!(bobj.get("bucket_idx"), None | Some(serde_json::Value::Null)) {
+                continue;
+            }
+            let lo = bobj
+                .get("lo")
+                .and_then(|v| v.as_f64())
+                .ok_or_else(|| format!("DuckDB numeric facet bucket {idx} missing 'lo'"))?;
+            let hi = bobj
+                .get("hi")
+                .and_then(|v| v.as_f64())
+                .ok_or_else(|| format!("DuckDB numeric facet bucket {idx} missing 'hi'"))?;
+            let bc = bobj
+                .get("bucket_count")
+                .and_then(json_usize)
+                .ok_or_else(|| {
+                    format!("DuckDB numeric facet bucket {idx} missing 'bucket_count'")
+                })?;
+            buckets.push((lo, hi, bc));
+        }
+    }
+    Ok(NumericFacetStats {
+        count,
+        null_count,
+        non_numeric_count,
+        min,
+        max,
+        mean,
+        buckets,
+    })
+}
+
+/// Parses `duckdb::sort_page_json` output (`[{"__row": ..., ...}]`) into original 0-based row indices.
+pub fn parse_duckdb_sort_page_rows(json: &str) -> Result<Vec<usize>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid DuckDB sort page JSON: {e}"))?;
+    let rows = value
+        .as_array()
+        .ok_or_else(|| "DuckDB sort page JSON must be an array".to_string())?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        let obj = row
+            .as_object()
+            .ok_or_else(|| format!("DuckDB sort page row {idx} is not an object"))?;
+        let r = obj
+            .get("__row")
+            .and_then(json_usize)
+            .ok_or_else(|| format!("DuckDB sort page row {idx} missing integer '__row'"))?;
+        out.push(r);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -7982,28 +10404,21 @@ pub fn apply_facet_filter_transform(
     .map_err(|e| e.to_string())
 }
 
-/// Previews a transform over only the active facet-filter rows. The
-/// returned row numbers are original grid indices, not positions in a
-/// filtered clone, and no history is recorded.
-pub fn preview_facet_filter_transform(
+/// Previews a transform over a precomputed slice of original row indices.
+pub fn preview_rows_slice(
     grid: &Grid,
-    filter: &FacetFilter,
+    rows: &[usize],
     col: usize,
     expr: &str,
     on_error: OnError,
     limit: usize,
 ) -> Result<Vec<TransformPreviewRow>, String> {
-    let rows = matching_view_rows(grid, &facet_filter_selection(filter))?;
-    let values = refiners_core::grel::transform_rows_with_options(
-        grid,
-        &rows,
-        col,
-        expr,
-        &TransformOptions { on_error },
-    )
-    .map_err(|e| e.to_string())?;
-    let mut preview = Vec::new();
-    for (row, value) in values.into_iter().take(limit) {
+    let sample_rows: Vec<usize> = rows.iter().copied().take(limit).collect();
+    let sample = slice_grid_rows(grid, &sample_rows)?;
+    let values = transform_column_with_options(&sample, col, expr, &TransformOptions { on_error })
+        .map_err(|e| e.to_string())?;
+    let mut preview = Vec::with_capacity(sample_rows.len());
+    for (row, value) in sample_rows.into_iter().zip(values) {
         let before = grid
             .row(row)
             .ok()
@@ -8017,6 +10432,21 @@ pub fn preview_facet_filter_transform(
         });
     }
     Ok(preview)
+}
+
+/// Previews a transform over only the active facet-filter rows. The
+/// returned row numbers are original grid indices, not positions in a
+/// filtered clone, and no history is recorded.
+pub fn preview_facet_filter_transform(
+    grid: &Grid,
+    filter: &FacetFilter,
+    col: usize,
+    expr: &str,
+    on_error: OnError,
+    limit: usize,
+) -> Result<Vec<TransformPreviewRow>, String> {
+    let rows = matching_view_rows(grid, &facet_filter_selection(filter))?;
+    preview_rows_slice(grid, &rows, col, expr, on_error, limit)
 }
 
 // ---------------------------------------------------------------------------
@@ -8050,6 +10480,50 @@ pub fn profile_summary(profiles: &[ColumnProfile]) -> String {
         profiles.len(),
         if profiles.len() == 1 { "" } else { "s" }
     )
+}
+
+/// Formats a non-negative count with thousands separators (`10000` -> `"10,000"`).
+pub fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    if len <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Condenses an encoding suffix such as `" — detected: UTF-8 (heuristic)"`
+/// into a compact tag (`" · UTF-8"`). Returns empty for an empty note.
+pub fn short_encoding_tag(note: &str) -> String {
+    let trimmed = note
+        .trim()
+        .trim_start_matches('—')
+        .trim_start_matches('-')
+        .trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = trimmed
+        .strip_prefix("detected:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let label = stripped
+        .split(" (")
+        .next()
+        .map(str::trim)
+        .unwrap_or(stripped);
+    if label.is_empty() {
+        String::new()
+    } else {
+        format!(" · {label}")
+    }
 }
 
 /// Formats a percentage for the profiling table: whole numbers
@@ -9229,7 +11703,9 @@ mod tests {
         let filter = facet_filter_from_rendered(&grid, 1, "Sales").unwrap();
         let view = GridViewState {
             filter: Some(filter),
+            extra_filters: Vec::new(),
             sort: Some(refiners_core::SortKey::desc(0)),
+            extra_sorts: Vec::new(),
             page: 1,
             page_size: 1,
         };
@@ -9800,6 +12276,33 @@ mod tests {
         assert!(placeholder.contains("2 bytes"));
     }
 
+    // Verifies preview_export slices multi-MB UTF-8 buffers cleanly without splitting chars.
+    #[test]
+    fn preview_expt_bounds_utf8() {
+        let txt = format!("a{}", "😀".repeat(PREVIEW_MAX_CHARS + 500));
+        let prv = preview_export(ExporterKind::Csv, txt.as_bytes());
+        assert!(prv.starts_with("a😀"));
+        assert!(!prv.contains('\u{FFFD}'));
+        assert!(prv.contains("truncated at 2000 chars"));
+    }
+
+    // Verifies zero-alloc cell_byte_len matches Display byte lengths across all variants.
+    #[test]
+    fn cell_byte_len_exact() {
+        let vals = [
+            CellValue::Null,
+            CellValue::string("hello"),
+            CellValue::number(42.5),
+            CellValue::Boolean(true),
+            CellValue::Boolean(false),
+            CellValue::Date("2026-12-29T10:00:00Z".to_string()),
+            CellValue::Error("boom".to_string()),
+        ];
+        for val in &vals {
+            assert_eq!(cell_byte_len(val), val.to_string().len(), "mismatch for {val:?}");
+        }
+    }
+
     // ---- on-error policies ----
 
     /// A grid whose single column mixes a date-parseable and an
@@ -10045,10 +12548,72 @@ mod tests {
         ]);
         let mut history = History::new();
         for transform in CommonTransform::ALL {
+            if matches!(
+                transform,
+                CommonTransform::ToNumber
+                    | CommonTransform::ToDate
+                    | CommonTransform::ToText
+                    | CommonTransform::ToNull
+                    | CommonTransform::ToEmptyString
+            ) {
+                continue;
+            }
             let applied = apply_common_transform(&mut grid, &mut history, 0, transform).unwrap();
             assert_eq!(applied, 0, "unexpected change for {transform:?}");
         }
         assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn apply_common_transform_type_and_blank_variants() {
+        let mut grid = text_grid(vec![
+            CellValue::string(" 42.5 "),
+            CellValue::string("2024-03-05"),
+            CellValue::boolean(true),
+            CellValue::string("keep"),
+        ]);
+        let mut history = History::new();
+        assert_eq!(
+            apply_common_transform(&mut grid, &mut history, 0, CommonTransform::ToNumber).unwrap(),
+            2
+        );
+        assert_eq!(grid.rows()[0].cells()[0].value(), &CellValue::number(42.5));
+        assert_eq!(grid.rows()[2].cells()[0].value(), &CellValue::number(1.0));
+        assert_eq!(grid.rows()[3].cells()[0].value(), &CellValue::string("keep"));
+
+        assert_eq!(
+            apply_common_transform(&mut grid, &mut history, 0, CommonTransform::ToDate).unwrap(),
+            1
+        );
+        assert_eq!(
+            grid.rows()[1].cells()[0].value(),
+            &CellValue::date("2024-03-05T00:00:00Z").unwrap()
+        );
+
+        assert_eq!(
+            apply_common_transform(&mut grid, &mut history, 0, CommonTransform::ToText).unwrap(),
+            3
+        );
+        assert_eq!(grid.rows()[0].cells()[0].value(), &CellValue::string("42.5"));
+        assert_eq!(
+            grid.rows()[1].cells()[0].value(),
+            &CellValue::string("2024-03-05T00:00:00Z")
+        );
+
+        assert_eq!(
+            apply_common_transform(&mut grid, &mut history, 0, CommonTransform::ToEmptyString)
+                .unwrap(),
+            4
+        );
+        assert_eq!(grid.rows()[0].cells()[0].value(), &CellValue::string(""));
+
+        assert_eq!(
+            apply_common_transform(&mut grid, &mut history, 0, CommonTransform::ToNull).unwrap(),
+            4
+        );
+        assert_eq!(grid.rows()[0].cells()[0].value(), &CellValue::Null);
+        assert!(history.undo(&mut grid));
+        assert_eq!(grid.rows()[0].cells()[0].value(), &CellValue::string(""));
     }
 
     #[test]
@@ -10634,6 +13199,30 @@ mod tests {
         let grid = cluster_grid();
         assert!(run_clustering(&grid, 5, ClusterMethod::Keyer(Keyer::Fingerprint)).is_err());
         assert!(run_clustering(&grid, 5, ClusterMethod::Knn(Distance::Levenshtein)).is_err());
+        assert!(run_clustering(&grid, 5, ClusterMethod::Knn(Distance::Ppm)).is_err());
+    }
+
+    // kNN PPM method round-trips label and groups near-duplicate strings.
+    #[test]
+    fn cluster_ppm_groups_near_dups() {
+        assert_eq!(ClusterMethod::ALL.len(), 10);
+        assert_eq!(
+            ClusterMethod::from_label("kNN - PPM"),
+            Some(ClusterMethod::Knn(Distance::Ppm))
+        );
+        let grid = cluster_grid();
+        let clusters = run_clustering_from_inputs(
+            &grid,
+            0,
+            ClusterMethod::Knn(Distance::Ppm),
+            "",
+            "0.45",
+            "6",
+        )
+        .unwrap();
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].members.len(), 3);
+        assert_eq!(clusters[1].members.len(), 2);
     }
 
     #[test]
@@ -12164,10 +14753,20 @@ mod tests {
         .unwrap();
         assert!(source_history.undo(&mut source));
         let json = extract_history_json(&source_history);
-        assert!(json.contains("\n  \"past\""));
+        assert!(!json.contains("\n  \"past\""), "extract should emit compact JSON");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["past"].as_array().unwrap().len(), 1);
         assert_eq!(value["future"].as_array().unwrap().len(), 1);
+        assert_eq!(value["past"][0]["op"], "text_transform");
+        assert_eq!(value["future"][0]["op"], "text_transform");
+        assert!(
+            !json.contains("\"changes\""),
+            "recipe extract must not serialize per-row CellChange arrays"
+        );
+        // Full archive/OPFS persistence format remains untouched.
+        let archive_json = history_json(&source_history);
+        let archive_val: serde_json::Value = serde_json::from_str(&archive_json).unwrap();
+        assert_eq!(archive_val["past"][0]["op"], "mass_edit");
 
         let mut target = demo_grid();
         let mut target_history = History::new();
@@ -12276,6 +14875,174 @@ mod tests {
         assert_eq!(target, before_grid);
         assert_eq!(target_history.past(), before_history.past());
         assert_eq!(target_history.future(), before_history.future());
+    }
+
+    #[test]
+    fn apply_history_operations_keeps_full_archive_json_backwards_compatible() {
+        let mut source = demo_grid();
+        let mut source_history = History::new();
+        apply_transform(
+            &mut source,
+            &mut source_history,
+            0,
+            "value.toUppercase()",
+            OnError::FailFast,
+        )
+        .unwrap();
+        let archive_json = history_json(&source_history);
+        assert!(archive_json.contains("\"mass_edit\""));
+
+        let mut target = demo_grid();
+        let mut target_history = History::new();
+        assert_eq!(
+            apply_history_operations(&archive_json, &mut target, &mut target_history).unwrap(),
+            1
+        );
+        assert_eq!(target, source);
+        assert!(target_history.undo(&mut target));
+        assert_eq!(target, demo_grid());
+    }
+
+    #[test]
+    fn apply_history_operations_replays_add_column_recipe_and_mixed_archive_ops() {
+        let mut source = demo_grid();
+        let mut source_history = History::new();
+        add_column_based_on(
+            &mut source,
+            &mut source_history,
+            0,
+            "name_upper",
+            "value.toUppercase()",
+            OnError::FailFast,
+        )
+        .unwrap();
+        source_history
+            .execute(
+                Operation::RenameColumn {
+                    index: 0,
+                    old: "name".to_string(),
+                    new: "full_name".to_string(),
+                },
+                &mut source,
+            )
+            .unwrap();
+        apply_transform(
+            &mut source,
+            &mut source_history,
+            0,
+            "value.toLowercase()",
+            OnError::FailFast,
+        )
+        .unwrap();
+
+        let extracted = extract_history_json(&source_history);
+        let parsed: serde_json::Value = serde_json::from_str(&extracted).unwrap();
+        assert_eq!(parsed["past"][0]["op"], "add_column_transform");
+        assert_eq!(parsed["past"][1]["op"], "rename_column");
+        assert_eq!(parsed["past"][2]["op"], "text_transform");
+
+        let mut target = demo_grid();
+        let mut target_history = History::new();
+        assert_eq!(
+            apply_history_operations(&extracted, &mut target, &mut target_history).unwrap(),
+            3
+        );
+        assert_eq!(target, source);
+        assert_eq!(target_history.len(), 3);
+        // Undo all 3 back to demo_grid.
+        assert!(target_history.undo(&mut target));
+        assert!(target_history.undo(&mut target));
+        assert!(target_history.undo(&mut target));
+        assert_eq!(target, demo_grid());
+    }
+
+    #[test]
+    fn apply_history_operations_rolls_back_recipe_batch_and_preserves_future() {
+        let mut target = demo_grid();
+        let mut target_history = History::new();
+        apply_transform(
+            &mut target,
+            &mut target_history,
+            0,
+            "value.toUppercase()",
+            OnError::FailFast,
+        )
+        .unwrap();
+        assert!(target_history.undo(&mut target));
+        let before_grid = target.clone();
+        let before_history = target_history.clone();
+        assert!(before_history.can_redo());
+
+        let bad_recipe = serde_json::json!({
+            "past": [
+                {"op": "text_transform", "col_name": "name", "expr": "value.toLowercase()", "on_error": "fail_fast"},
+                {"op": "text_transform", "col_name": "no_such_col", "expr": "value", "on_error": "fail_fast"}
+            ],
+            "future": []
+        })
+        .to_string();
+
+        let err = apply_history_operations(&bad_recipe, &mut target, &mut target_history)
+            .unwrap_err();
+        assert!(err.contains("no changes kept"), "unexpected: {err}");
+        assert_eq!(target, before_grid);
+        assert_eq!(target_history.past(), before_history.past());
+        assert_eq!(target_history.future(), before_history.future());
+        // Redo recipe must also remain intact.
+        assert!(target_history.future_recipe(0).is_some());
+    }
+
+    #[test]
+    fn extract_history_json_is_tiny_and_round_trips_100k_rows() {
+        let cm = ColumnModel::new(vec!["name".to_string()]).unwrap();
+        let rows: Vec<Row> = (0..100_000)
+            .map(|i| {
+                let s = if i % 10 == 0 {
+                    String::new()
+                } else {
+                    format!("  Alice {i} ")
+                };
+                Row::from_values(vec![CellValue::string(s)])
+            })
+            .collect();
+        let mut grid = Grid::with_rows(cm, rows).unwrap();
+        let baseline = grid.clone();
+        let mut history = History::new();
+
+        apply_transform(
+            &mut grid,
+            &mut history,
+            0,
+            "value.trim().toLowercase()",
+            OnError::FailFast,
+        )
+        .unwrap();
+        apply_transform(
+            &mut grid,
+            &mut history,
+            0,
+            "if(isBlank(value), \"x\", value)",
+            OnError::FailFast,
+        )
+        .unwrap();
+        let expected = grid.clone();
+
+        let extracted = extract_history_json(&history);
+        assert!(
+            extracted.len() < 512,
+            "expected lightweight recipe JSON, got {} bytes",
+            extracted.len()
+        );
+
+        assert!(history.undo(&mut grid));
+        assert!(history.undo(&mut grid));
+        assert_eq!(grid, baseline);
+
+        assert_eq!(
+            apply_history_operations(&extracted, &mut grid, &mut history).unwrap(),
+            2
+        );
+        assert_eq!(grid, expected);
     }
 
     // ---- export format help texts ----
@@ -13770,10 +16537,18 @@ mod tests {
             .iter()
             .map(|t| t.grel_equivalent())
             .collect();
-        assert_eq!(equivalents.len(), 8);
-        for (i, a) in equivalents.iter().enumerate() {
+        assert_eq!(equivalents.len(), 13);
+        for (i, (&t, a)) in CommonTransform::ALL
+            .iter()
+            .zip(equivalents.iter())
+            .enumerate()
+        {
             assert!(!a.is_empty());
-            assert!(a.starts_with("value."));
+            match t {
+                CommonTransform::ToNull => assert_eq!(*a, "null"),
+                CommonTransform::ToEmptyString => assert_eq!(*a, r#""""#),
+                _ => assert!(a.starts_with("value.")),
+            }
             for b in &equivalents[i + 1..] {
                 assert_ne!(a, b);
             }
@@ -13904,6 +16679,8 @@ mod tests {
             vec![
                 Row::from_values(vec![CellValue::string("Alice"), CellValue::string("A-101")]),
                 Row::from_values(vec![CellValue::string("Bob"), CellValue::string("B-202")]),
+                Row::from_values(vec![CellValue::string("Müller"), CellValue::number(202.0)]),
+                Row::from_values(vec![CellValue::Null, CellValue::boolean(true)]),
             ],
         )
         .unwrap();
@@ -13911,11 +16688,39 @@ mod tests {
         assert_eq!(col_hits.len(), 1);
         assert_eq!((col_hits[0].row, col_hits[0].col), (0, 0));
 
+        // Unicode case-folding, numeric/boolean stringification, null exclusion, and row-major order.
+        let uni_hits = core_search_hits_filtered(&grid, "müller", Some(0), false).unwrap();
+        assert_eq!(uni_hits.len(), 1);
+        assert_eq!((uni_hits[0].row, uni_hits[0].col), (2, 0));
+
+        let multi_hits = core_search_hits_filtered(&grid, "202", None, false).unwrap();
+        assert_eq!(multi_hits.len(), 2);
+        assert_eq!((multi_hits[0].row, multi_hits[0].col), (1, 1));
+        assert_eq!((multi_hits[1].row, multi_hits[1].col), (2, 1));
+
+        let bool_hits = core_search_hits_filtered(&grid, "TRUE", Some(1), false).unwrap();
+        assert_eq!(bool_hits.len(), 1);
+        assert_eq!((bool_hits[0].row, bool_hits[0].col), (3, 1));
+
         let re_hits = core_search_hits_filtered(&grid, r"^[A-Z]-2\d+$", None, true).unwrap();
         assert_eq!(re_hits.len(), 1);
         assert_eq!((re_hits[0].row, re_hits[0].col), (1, 1));
 
         assert!(core_search_hits_filtered(&grid, "[invalid", None, true).is_err());
+
+        // preview_rows_slice matches preview on precomputed subset indices.
+        let preview = preview_rows_slice(
+            &grid,
+            &[1, 2],
+            0,
+            "value.toLowercase()",
+            OnError::KeepOriginal,
+            8,
+        )
+        .unwrap();
+        assert_eq!(preview.len(), 2);
+        assert_eq!((preview[0].row, preview[0].after.as_str()), (1, "bob"));
+        assert_eq!((preview[1].row, preview[1].after.as_str()), (2, "müller"));
     }
 
     #[test]
@@ -13941,6 +16746,8 @@ mod tests {
             THEME_STYLE
                 .contains(".refiners-root[data-theme=\"system\"] [style*=\"color: #8a5a00\"]")
         );
+        assert!(THEME_STYLE.contains(".refiners-root .refiners-grid td"));
+        assert!(THEME_STYLE.contains(".refiners-root .refiners-grid tr.refiners-rec-start > td"));
     }
 
     /// Builds a UTF-16LE fixture with its BOM programmatically —
@@ -14645,6 +17452,58 @@ mod tests {
     }
 
     #[test]
+    fn domain_personas_resolve_expected_modules() {
+        let mut state = PersonaState::default();
+        for persona in [
+            "Geospatial",
+            "Astronomer",
+            "Bioinformatics",
+            "Ecologist",
+            "Social Scientist",
+            "Archivist",
+            "Historian",
+            "Linguist",
+            "Healthcare",
+            "Logs & Telemetry",
+        ] {
+            set_active_persona(&mut state, persona).unwrap();
+            let visible = resolved_module_ids(&state);
+            assert!(visible.contains("import"), "{persona} missing import");
+            assert!(visible.contains("facets"), "{persona} missing facets");
+            assert!(visible.contains("profiling"), "{persona} missing profiling");
+            assert!(visible.contains("data-protection"), "{persona} missing data-protection");
+            assert!(visible.contains("export"), "{persona} missing export");
+            assert!(!visible.contains("demo"), "{persona} should not enable demo");
+        }
+        set_active_persona(&mut state, "Historian").unwrap();
+        let hist = resolved_module_ids(&state);
+        assert!(hist.contains("sql-input"));
+        assert!(hist.contains("recon"));
+        assert!(hist.contains("data-extension"));
+        assert!(hist.contains("sampling"));
+        assert!(hist.contains("show-code"));
+        assert!(hist.contains("duckdb-proof"));
+        set_active_persona(&mut state, "Bioinformatics").unwrap();
+        let bio = resolved_module_ids(&state);
+        assert!(bio.contains("duckdb-proof"));
+        assert!(bio.contains("fetch-urls"));
+        assert!(bio.contains("data-extension"));
+        assert!(bio.contains("recon"));
+
+        set_active_persona(&mut state, "Geospatial").unwrap();
+        let geo = resolved_module_ids(&state);
+        assert!(geo.contains("sql-input"));
+        assert!(geo.contains("duckdb-proof"));
+        assert!(geo.contains("data-extension"));
+
+        set_active_persona(&mut state, "Logs & Telemetry").unwrap();
+        let logs = resolved_module_ids(&state);
+        assert!(logs.contains("sql-input"));
+        assert!(logs.contains("duckdb-proof"));
+        assert!(!logs.contains("recon"));
+    }
+
+    #[test]
     fn dependency_resolution_handles_cycles_and_unknown_requirements() {
         let modules = [
             ModuleDescriptor {
@@ -14705,6 +17564,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn all_personas_have_distinct_default_module_sets() {
+        let mut seen: BTreeMap<Vec<&'static str>, &'static str> = BTreeMap::new();
+        for persona in PERSONAS {
+            let mut state = PersonaState::default();
+            set_active_persona(&mut state, persona).unwrap();
+            let set: Vec<&'static str> = resolved_module_ids(&state).into_iter().collect();
+            if let Some(prev) = seen.insert(set, persona) {
+                panic!("persona '{persona}' duplicates default module set of '{prev}'");
+            }
+        }
+        assert_eq!(seen.len(), PERSONAS.len());
+    }
+
+    #[test]
+    fn filter_persona_choices_ranks_prefix_then_substring() {
+        assert_eq!(filter_persona_choices("").len(), PERSONA_CHOICES.len());
+        assert_eq!(filter_persona_choices("   ").len(), PERSONA_CHOICES.len());
+
+        let lib = filter_persona_choices("lib");
+        assert_eq!(lib, vec!["Librarian"]);
+
+        let hist = filter_persona_choices("his");
+        assert_eq!(hist, vec!["Historian"]);
+
+        // Substring on description matches too, after any label prefix matches.
+        let sql_matches = filter_persona_choices("sql");
+        assert!(sql_matches.contains(&"Data Engineer"));
+        assert!(sql_matches.contains(&"Logs & Telemetry"));
+
+        // Prefix match comes before description substring match.
+        let eco = filter_persona_choices("eco");
+        assert_eq!(eco[0], "Ecologist");
+
+        // No match yields empty slice.
+        assert!(filter_persona_choices("zzz-nonexistent").is_empty());
+
+        let mut p = PersonaState::default();
+        set_active_persona(&mut p, "Healthcare").unwrap();
+        let (enabled, total) = persona_enabled_count(&p);
+        assert_eq!(total, MODULES.len());
+        assert!(enabled < total);
+        assert!(!resolved_module_ids(&p).contains("ai-chat"));
+    }
+
+    #[test]
+    fn format_count_and_short_encoding_tag() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(12), "12");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_000), "1,000");
+        assert_eq!(format_count(10_000), "10,000");
+        assert_eq!(format_count(1_000_000), "1,000,000");
+
+        assert_eq!(short_encoding_tag(""), "");
+        assert_eq!(short_encoding_tag(" — detected: UTF-8 (heuristic)"), " · UTF-8");
+        assert_eq!(short_encoding_tag(" — detected: UTF-16LE (BOM)"), " · UTF-16LE");
+        assert_eq!(short_encoding_tag("windows-1252"), " · windows-1252");
     }
 
     #[test]
@@ -14775,10 +17694,25 @@ mod tests {
     fn sql_panel_descriptor_matches_approved_mapping() {
         // The additive placeholder consts are folded into the table:
         // the id constant aligns with the persona mapping and
-        // the descriptor carries the approved persona trio.
+        // the descriptor carries the approved persona list.
         let module = module_by_id(SQL_PANEL_MODULE_ID).expect("sql panel module exists");
         assert_eq!(module.id, "sql-input");
-        assert_eq!(module.personas, &["Librarian", "Data Engineer", "General"]);
+        assert_eq!(
+            module.personas,
+            &[
+                "Librarian",
+                "Data Engineer",
+                "General",
+                "Geospatial",
+                "Astronomer",
+                "Bioinformatics",
+                "Ecologist",
+                "Social Scientist",
+                "Historian",
+                "Healthcare",
+                "Logs & Telemetry",
+            ]
+        );
         assert_eq!(module.panel, PanelId::Sql);
     }
 
@@ -15021,8 +17955,8 @@ mod tests {
         assert_eq!(module.panel, PanelId::Profiling);
         assert_eq!(
             module.personas.len(),
-            6,
-            "all six personas preset profiling"
+            PERSONAS.len(),
+            "all named personas preset profiling"
         );
 
         // Default (Custom): both panels visible.
@@ -15911,5 +18845,383 @@ mod tests {
         assert!(grel_reference_text().contains("GREL"));
         assert!(!ImportFormatKind::Spreadsheet.label().contains("not supported"));
         assert!(!ImportFormatKind::Archive.label().contains("not supported"));
+    }
+
+    #[test]
+    fn revert_history_to_walks_undo_and_redo_and_clamps() {
+        let mut grid = demo_grid();
+        let mut history = History::new();
+        remove_column_at(&mut grid, &mut history, 2).unwrap();
+        let after_one = grid.clone();
+        remove_column_at(&mut grid, &mut history, 1).unwrap();
+        assert_eq!(history.past().len(), 2);
+
+        let (changed, msg) = revert_history_to(&mut grid, &mut history, 2);
+        assert!(!changed);
+        assert!(msg.contains("already"));
+
+        let (changed, _) = revert_history_to(&mut grid, &mut history, 0);
+        assert!(changed);
+        assert_eq!(history.past().len(), 0);
+        assert_eq!(history.future().len(), 2);
+        assert_eq!(col_names(&grid), vec!["name", "dept", "salary"]);
+
+        let (changed, _) = revert_history_to(&mut grid, &mut history, 1);
+        assert!(changed);
+        assert_eq!(history.past().len(), 1);
+        assert_eq!(history.future().len(), 1);
+        assert_eq!(grid, after_one);
+
+        let (changed, _) = revert_history_to(&mut grid, &mut history, 99);
+        assert!(changed);
+        assert_eq!(history.past().len(), 2);
+        assert_eq!(history.future().len(), 0);
+        assert_eq!(col_names(&grid), vec!["name"]);
+    }
+
+    #[test]
+    fn grid_view_multi_key_sort_stack_breaks_ties() {
+        let columns = ColumnModel::new(vec!["dept".to_string(), "score".to_string()]).unwrap();
+        let rows = vec![
+            Row::from_values(vec![CellValue::string("B"), CellValue::number(10.0)]),
+            Row::from_values(vec![CellValue::string("A"), CellValue::number(20.0)]),
+            Row::from_values(vec![CellValue::string("A"), CellValue::number(5.0)]),
+            Row::from_values(vec![CellValue::string("B"), CellValue::number(30.0)]),
+        ];
+        let grid = Grid::with_rows(columns, rows).unwrap();
+
+        let mut view = GridViewState::default();
+        assert!(!view.has_any_sort());
+        assert!(view.push_sort_key(refiners_core::SortKey::asc(0)));
+        assert!(!view.push_sort_key(refiners_core::SortKey::desc(0)));
+        assert!(view.push_sort_key(refiners_core::SortKey::desc(1)));
+        assert!(view.has_any_sort());
+        assert_eq!(
+            grid_view_row_indices(&grid, &view).unwrap(),
+            vec![1, 2, 3, 0]
+        );
+
+        assert!(view.toggle_sort_direction(1));
+        assert_eq!(
+            grid_view_row_indices(&grid, &view).unwrap(),
+            vec![2, 1, 0, 3]
+        );
+
+        assert!(view.remove_sort_key(0));
+        assert_eq!(view.sort, Some(refiners_core::SortKey::asc(1)));
+        assert!(view.extra_sorts.is_empty());
+
+        view.clear_sort();
+        assert!(!view.has_any_sort());
+    }
+
+    #[test]
+    fn remove_columns_at_removes_batch_and_undoes_as_one() {
+        let mut grid = demo_grid();
+        let mut history = History::new();
+        assert!(remove_columns_at(&mut grid, &mut history, &[]).is_err());
+        assert!(remove_columns_at(&mut grid, &mut history, &[0, 1, 2]).is_err());
+        assert_eq!(remove_columns_at(&mut grid, &mut history, &[0, 2]).unwrap(), 2);
+        assert_eq!(col_names(&grid), vec!["dept"]);
+        assert_eq!(history.len(), 1);
+        assert_eq!(undo(&mut grid, &mut history), "undid last operation");
+        assert_eq!(col_names(&grid), vec!["name", "dept", "salary"]);
+    }
+
+    #[test]
+    fn parquet_import_format_detects_and_routes_cleanly() {
+        assert_eq!(detect_format("events.parquet", ""), ImportFormatKind::Parquet);
+        assert_eq!(
+            import_textarea_text(ImportFormatKind::Parquet, b"PAR1"),
+            None
+        );
+        assert!(import_text("PAR1", ImportFormatKind::Parquet).is_err());
+        let cfg = ImportConfig {
+            format: ImportFormatKind::Parquet,
+            ..Default::default()
+        };
+        assert!(parse_configured_import(&cfg, "", b"PAR1", "events.parquet", None).is_err());
+        assert!(import_config_route_hint(&cfg, 16, true, false).contains("read_parquet"));
+        assert!(import_config_route_hint(&cfg, 16, false, false).contains("unavailable"));
+    }
+
+    // Detects PC-Axis, Wikitext, and Zstd extensions plus wikitext table prefix.
+    #[test]
+    fn detect_fmt_pc_axis_wiki_zst() {
+        assert_eq!(detect_format("stats.px", ""), ImportFormatKind::PcAxis);
+        assert_eq!(detect_format("tbl.wiki", ""), ImportFormatKind::Wikitext);
+        assert_eq!(detect_format("tbl.wikitext", ""), ImportFormatKind::Wikitext);
+        assert_eq!(detect_format("notes.txt", "{| class=\"wikitable\"\n|}"), ImportFormatKind::Wikitext);
+        assert_eq!(detect_format("a.csv.zst", ""), ImportFormatKind::Zstd);
+        assert_eq!(detect_format("a.tar.zst", ""), ImportFormatKind::Zstd);
+        assert_eq!(detect_format("a.tzst", ""), ImportFormatKind::Zstd);
+        assert_eq!(zst_inner_name("events.tsv.zst"), "events.tsv");
+        assert_eq!(zst_inner_name("blob.zst"), "data.csv");
+        assert_eq!(import_textarea_text(ImportFormatKind::Zstd, b"\x28\xb5\x2f\xfd"), None);
+    }
+
+    // Parses PC-Axis cube text and MediaWiki wikitext table through import_text.
+    #[test]
+    fn imp_pc_axis_and_wikitext_ok() {
+        let px = concat!(
+            "STUB=\"region\";\n",
+            "HEADING=\"year\";\n",
+            "VALUES(\"region\")=\"North\",\"South\";\n",
+            "VALUES(\"year\")=\"2024\",\"2025\";\n",
+            "DATA=10 20 30 40;\n",
+        );
+        let px_grid = import_text(px, ImportFormatKind::PcAxis).unwrap();
+        assert_eq!(px_grid.len(), 2);
+        assert_eq!(col_names(&px_grid), vec!["region", "2024", "2025"]);
+
+        let wt = "{| class=\"wikitable\"\n! Name !! Role\n|-\n| Alice || Eng\n|-\n| Bob || Ops\n|}\n";
+        let wt_grid = import_text(wt, ImportFormatKind::Wikitext).unwrap();
+        assert_eq!(wt_grid.len(), 2);
+        assert_eq!(col_names(&wt_grid), vec!["Name", "Role"]);
+    }
+
+    // Parses raw-block zstd CSV via parse_configured_import using inner name.
+    #[test]
+    fn imp_zst_csv_round_trip() {
+        let csv = b"name,city\nAlice,Austin\nBob,Denver\n";
+        let mut frame = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0x50];
+        let hdr = ((csv.len() as u32) << 3) | 1;
+        frame.extend_from_slice(&hdr.to_le_bytes()[..3]);
+        frame.extend_from_slice(csv);
+        let cfg = ImportConfig {
+            format: ImportFormatKind::Zstd,
+            ..Default::default()
+        };
+        let imp = parse_configured_import(&cfg, "", &frame, "people.csv.zst", None).unwrap();
+        assert_eq!(imp.grid.len(), 2);
+        assert_eq!(col_names(&imp.grid), vec!["name", "city"]);
+        assert!(import_text("raw", ImportFormatKind::Zstd).is_err());
+    }
+
+    // Verifies all 17 persona choices have concise single-line descriptions.
+    #[test]
+    fn persona_short_desc_all_17() {
+        assert_eq!(PERSONA_CHOICES.len(), 17);
+        for name in PERSONA_CHOICES {
+            let txt = persona_short_desc(name);
+            assert!(!txt.is_empty(), "empty desc for {name}");
+            assert!(!txt.contains('\n'), "multiline desc for {name}");
+            assert!(txt.len() <= 48, "desc too long for {name}: {txt}");
+        }
+    }
+
+    // Validates creating, replacing, and applying a session custom persona.
+    #[test]
+    fn custom_persona_add_and_apply() {
+        let mut list = Vec::new();
+        assert!(add_custom_persona(&mut list, "  ", BTreeMap::new()).is_err());
+        assert!(add_custom_persona(&mut list, "Librarian", BTreeMap::new()).is_err());
+        let mut toggles = BTreeMap::new();
+        toggles.insert("ai-chat".to_string(), false);
+        let lbl = add_custom_persona(&mut list, "  Audit  ", toggles.clone()).unwrap();
+        assert_eq!(lbl, "Audit");
+        assert_eq!(list.len(), 1);
+        let mut p_state = PersonaState::default();
+        apply_custom_persona(&mut p_state, &list[0]);
+        assert_eq!(p_state.active, CUSTOM_PERSONA);
+        assert_eq!(p_state.toggles.get("ai-chat"), Some(&false));
+    }
+
+    // Validates cross registry checks and cross() column transform lookups.
+    #[test]
+    fn cross_reg_validates_and_looks_up() {
+        let books_cm = ColumnModel::new(vec!["author_id".into(), "title".into()]).unwrap();
+        let books = Grid::with_rows(
+            books_cm,
+            vec![
+                Row::from_values(vec![CellValue::number(1.0), CellValue::string("B1")]),
+                Row::from_values(vec![CellValue::number(2.0), CellValue::string("B2")]),
+                Row::from_values(vec![CellValue::number(99.0), CellValue::string("B3")]),
+            ],
+        )
+        .unwrap();
+        let authors_cm = ColumnModel::new(vec!["id".into(), "name".into()]).unwrap();
+        let authors = Grid::with_rows(
+            authors_cm,
+            vec![
+                Row::from_values(vec![CellValue::number(1.0), CellValue::string("Ada")]),
+                Row::from_values(vec![CellValue::number(2.0), CellValue::string("Grace")]),
+            ],
+        )
+        .unwrap();
+        assert!(build_cross_registry(&[("  ", &authors)]).is_err());
+        assert!(build_cross_registry(&[("Authors", &authors), (" Authors ", &books)]).is_err());
+
+        let reg = build_cross_registry(&[("Authors", &authors)]).unwrap();
+        let opts = TransformOptions::default();
+        let out = transform_col_with_cross(
+            &books,
+            0,
+            "forEach(cross(value, \"Authors\", \"id\"), r, r.cells[\"name\"]).join(\",\")",
+            &opts,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                CellValue::string("Ada"),
+                CellValue::string("Grace"),
+                CellValue::string(""),
+            ]
+        );
+        assert!(transform_col_with_cross(&books, 5, "value", &opts, &reg).is_err());
+    }
+
+    // Verifies cross preview preserves full record context and on-error modes.
+    #[test]
+    fn cross_prv_rec_and_err_policies() {
+        let cm = ColumnModel::new(vec!["key".into(), "tag".into()]).unwrap();
+        let grid = Grid::with_rows(
+            cm,
+            vec![
+                Row::from_values(vec![CellValue::string("k1"), CellValue::string("a")]),
+                Row::from_values(vec![CellValue::Null, CellValue::string("b")]),
+                Row::from_values(vec![CellValue::Null, CellValue::string("c")]),
+                Row::from_values(vec![CellValue::string("k2"), CellValue::string("d")]),
+            ],
+        )
+        .unwrap();
+        let ref_cm = ColumnModel::new(vec!["k".into(), "lbl".into()]).unwrap();
+        let ref_grid = Grid::with_rows(
+            ref_cm,
+            vec![Row::from_values(vec![
+                CellValue::string("k1"),
+                CellValue::string("one"),
+            ])],
+        )
+        .unwrap();
+        let reg = build_cross_registry(&[("Ref", &ref_grid)]).unwrap();
+
+        // Limit = 2 stops inside record 0 (rows 0..=2); full record cells stay visible.
+        let rec_prv = preview_col_with_cross(
+            &grid,
+            1,
+            "row.record.cells[\"tag\"].join(\"|\")",
+            OnError::FailFast,
+            2,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(rec_prv.len(), 2);
+        assert_eq!(rec_prv[0].after, "a|b|c");
+        assert_eq!(rec_prv[1].after, "a|b|c");
+
+        let idx_prv =
+            preview_col_with_cross(&grid, 0, "row.recordIndex", OnError::FailFast, 4, &reg)
+                .unwrap();
+        assert_eq!(idx_prv[0].after, "0");
+        assert_eq!(idx_prv[2].after, "0");
+        assert_eq!(idx_prv[3].after, "1");
+
+        // Cross lookup preview with non-matching key and error policies.
+        let x_prv = preview_col_with_cross(
+            &grid,
+            0,
+            "cross(value, \"Ref\", \"k\")[0].cells[\"lbl\"]",
+            OnError::KeepOriginal,
+            1,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(x_prv[0].before, "k1");
+        assert_eq!(x_prv[0].after, "one");
+
+        assert!(preview_col_with_cross(&grid, 0, "nosuchfn()", OnError::FailFast, 2, &reg).is_err());
+        let keep = preview_col_with_cross(&grid, 0, "nosuchfn()", OnError::KeepOriginal, 2, &reg)
+            .unwrap();
+        assert_eq!(keep[0].after, "k1");
+        let err_store =
+            preview_col_with_cross(&grid, 0, "nosuchfn()", OnError::StoreError, 2, &reg).unwrap();
+        assert!(err_store[0].after.starts_with("error: "));
+        let blank = preview_col_with_cross(&grid, 0, "nosuchfn()", OnError::StoreBlank, 2, &reg)
+            .unwrap();
+        assert_eq!(blank[0].after, "null");
+        assert!(preview_col_with_cross(&grid, 9, "value", OnError::FailFast, 2, &reg).is_err());
+        assert!(preview_col_with_cross(&grid, 0, "value", OnError::FailFast, 0, &reg)
+            .unwrap()
+            .is_empty());
+    }
+
+    // Replaces all identical cells in one undoable MassEdit keeping recon data.
+    #[test]
+    fn apply_ident_edit_undo_redo() {
+        let mut grid = demo_grid();
+        let mut hist = History::new();
+        let recon = Recon::new("svc");
+        grid.row_mut(1)
+            .unwrap()
+            .get_mut(1)
+            .unwrap()
+            .set_recon(Some(recon.clone()));
+
+        assert_eq!(
+            apply_identical_cell_edit(
+                &mut grid,
+                &mut hist,
+                1,
+                &CellValue::string("Engineering"),
+                CellValue::string("Engineering"),
+            )
+            .unwrap(),
+            0
+        );
+        assert!(hist.past().is_empty());
+        assert_eq!(
+            apply_identical_cell_edit(
+                &mut grid,
+                &mut hist,
+                1,
+                &CellValue::string("NoMatch"),
+                CellValue::string("Other"),
+            )
+            .unwrap(),
+            0
+        );
+        assert!(hist.past().is_empty());
+        assert!(apply_identical_cell_edit(
+            &mut grid,
+            &mut hist,
+            9,
+            &CellValue::Null,
+            CellValue::string("x"),
+        )
+        .is_err());
+
+        let changed = apply_identical_cell_edit(
+            &mut grid,
+            &mut hist,
+            1,
+            &CellValue::string("Engineering"),
+            CellValue::string("R&D"),
+        )
+        .unwrap();
+        assert_eq!(changed, 2);
+        assert_eq!(hist.past().len(), 1);
+        assert!(matches!(hist.past()[0], Operation::MassEdit { col: 1, .. }));
+        assert_eq!(grid.row(0).unwrap().get(1).unwrap().value(), &CellValue::string("R&D"));
+        assert_eq!(grid.row(1).unwrap().get(1).unwrap().value(), &CellValue::string("R&D"));
+        assert_eq!(grid.row(2).unwrap().get(1).unwrap().value(), &CellValue::string("Sales"));
+        assert!(grid.row(1).unwrap().get(1).unwrap().recon().is_none());
+
+        assert!(hist.undo(&mut grid));
+        assert_eq!(
+            grid.row(0).unwrap().get(1).unwrap().value(),
+            &CellValue::string("Engineering")
+        );
+        assert_eq!(
+            grid.row(1).unwrap().get(1).unwrap().value(),
+            &CellValue::string("Engineering")
+        );
+        assert_eq!(grid.row(1).unwrap().get(1).unwrap().recon(), Some(&recon));
+
+        assert!(hist.redo(&mut grid));
+        assert_eq!(grid.row(0).unwrap().get(1).unwrap().value(), &CellValue::string("R&D"));
+        assert_eq!(grid.row(1).unwrap().get(1).unwrap().value(), &CellValue::string("R&D"));
     }
 }

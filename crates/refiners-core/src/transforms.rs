@@ -73,6 +73,8 @@
 //! master), so the cleaning rule itself remains our documented
 //! scheme.
 
+use std::fmt::Write as _;
+
 use crate::cell::Cell;
 use crate::error::RefineError;
 use crate::grel;
@@ -92,6 +94,55 @@ use crate::value::CellValue;
 /// for the run detection; it additionally counts U+0085 (NEL), which
 /// Java's `\s` does not — a documented minor deviation.
 pub fn collapse_whitespace(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut in_ws = false;
+    let mut needs_change = false;
+    let mut or_all = 0u8;
+    for &b in bytes {
+        or_all |= b;
+        if b == b' ' {
+            if in_ws {
+                needs_change = true;
+            }
+            in_ws = true;
+        } else if (0x09..=0x0D).contains(&b) {
+            needs_change = true;
+            in_ws = true;
+        } else {
+            in_ws = false;
+        }
+    }
+    if or_all < 0x80 {
+        if !needs_change {
+            return s.to_owned();
+        }
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut in_ws = false;
+        let mut run_start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            let is_ws = b == b' ' || (0x09..=0x0D).contains(&b);
+            if is_ws {
+                if !in_ws {
+                    if run_start < i {
+                        out.extend_from_slice(&bytes[run_start..i]);
+                    }
+                    out.push(b' ');
+                    in_ws = true;
+                }
+                run_start = i + 1;
+            } else {
+                in_ws = false;
+            }
+        }
+        if run_start < bytes.len() {
+            out.extend_from_slice(&bytes[run_start..]);
+        }
+        return String::from_utf8(out).expect("ascii input");
+    }
+    collapse_ws_unicode(s)
+}
+
+fn collapse_ws_unicode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_whitespace = false;
     for c in s.chars() {
@@ -143,13 +194,18 @@ pub fn unescape_html_entities_cell(value: &CellValue) -> CellValue {
 /// `'`, and double quotes U+201C U+201D U+00AB U+00BB U+201E become
 /// `"`.
 pub fn smart_quotes_to_ascii(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
+    if s.is_ascii() {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        out.push(match c {
             '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2039}' | '\u{203A}' => '\'',
             '\u{201C}' | '\u{201D}' | '\u{00AB}' | '\u{00BB}' | '\u{201E}' => '"',
             other => other,
-        })
-        .collect()
+        });
+    }
+    out
 }
 
 /// Cell variant of [`smart_quotes_to_ascii`]: transforms string
@@ -169,13 +225,18 @@ pub fn smart_quotes_to_ascii_cell(value: &CellValue) -> CellValue {
 /// dash), U+2013 (en dash), U+2014 (em dash), U+2015 (horizontal
 /// bar) and U+2212 (minus sign) all become `-`.
 pub fn dashes_to_ascii(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
+    if s.is_ascii() {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        out.push(match c {
             '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
             | '\u{2212}' => '-',
             other => other,
-        })
-        .collect()
+        });
+    }
+    out
 }
 
 /// Cell variant of [`dashes_to_ascii`]: transforms string cells,
@@ -323,10 +384,10 @@ pub fn clean_column_names_with_history(
 ) -> Result<usize, RefineError> {
     let names = grid.column_model().names();
     let cleaned = clean_column_names(names);
-    let mut renames: Vec<(usize, String)> = Vec::new();
-    for (index, (old, new)) in names.iter().zip(cleaned.iter()).enumerate() {
-        if old != new {
-            renames.push((index, new.clone()));
+    let mut renames: Vec<(usize, String)> = Vec::with_capacity(names.len());
+    for (index, (old, new)) in names.iter().zip(cleaned).enumerate() {
+        if old != &new {
+            renames.push((index, new));
         }
     }
     if renames.is_empty() {
@@ -403,13 +464,13 @@ pub fn blank_down(grid: &Grid, column: usize) -> Result<Grid, RefineError> {
     let key = grid.column_model().key_column_index();
     let records_mode = grid.mode() == GridMode::Records;
     let mut result = grid.clone();
-    let mut previous: Option<Cell> = None;
+    let mut previous: Option<&CellValue> = None;
     for (i, row) in grid.rows().iter().enumerate() {
         if records_mode && row.get(key).is_some_and(|c| !is_blank_data(c.value())) {
             previous = None;
         }
-        let cell = row.get(column).expect("row width invariant");
-        if is_blank_data(cell.value()) {
+        let value = row.get(column).expect("row width invariant").value();
+        if is_blank_data(value) {
             // Master's else branch: a blank cell resets the run and
             // passes through unchanged.
             previous = None;
@@ -417,8 +478,8 @@ pub fn blank_down(grid: &Grid, column: usize) -> Result<Grid, RefineError> {
             // Master updates previousCell to the current cell even
             // when it just blanked it, so long runs collapse to
             // their first value.
-            let blanked = previous.as_ref().is_some_and(|p| p.value() == cell.value());
-            previous = Some(cell.clone());
+            let blanked = previous.is_some_and(|p| p == value);
+            previous = Some(value);
             if blanked {
                 *result
                     .row_mut(i)
@@ -462,14 +523,14 @@ pub fn fill_down(grid: &Grid, column: usize) -> Result<Grid, RefineError> {
     let key = grid.column_model().key_column_index();
     let records_mode = grid.mode() == GridMode::Records;
     let mut result = grid.clone();
-    let mut previous: Option<Cell> = None;
+    let mut previous: Option<&Cell> = None;
     for (i, row) in grid.rows().iter().enumerate() {
         if records_mode && row.get(key).is_some_and(|c| !is_blank_data(c.value())) {
             previous = None;
         }
         let cell = row.get(column).expect("row width invariant");
         if is_blank_data(cell.value()) {
-            if let Some(p) = &previous {
+            if let Some(p) = previous {
                 *result
                     .row_mut(i)
                     .expect("row index invariant")
@@ -478,7 +539,7 @@ pub fn fill_down(grid: &Grid, column: usize) -> Result<Grid, RefineError> {
                     p.clone();
             }
         } else {
-            previous = Some(cell.clone());
+            previous = Some(cell);
         }
     }
     Ok(result)
@@ -501,7 +562,11 @@ pub fn fill_down(grid: &Grid, column: usize) -> Result<Grid, RefineError> {
 fn is_value_blank(value: &CellValue) -> bool {
     match value {
         CellValue::Null => true,
-        CellValue::String(s) => s.trim().is_empty(),
+        CellValue::String(s) => match s.as_bytes().first() {
+            None => true,
+            Some(&b) if b > b' ' && b < 0x80 => false,
+            Some(_) => s.trim().is_empty(),
+        },
         _ => false,
     }
 }
@@ -593,6 +658,8 @@ pub fn join_multi_valued_cells(
     let key = params.key_column;
     let rows = grid.rows();
     let mut new_rows: Vec<Row> = Vec::with_capacity(rows.len());
+    let mut joined = String::with_capacity(64);
+    let mut num_buf = String::with_capacity(32);
     let mut r = 0usize;
     while r < rows.len() {
         let key_blank = rows[r].get(key).is_none_or(|c| is_value_blank(c.value()));
@@ -614,14 +681,27 @@ pub fn join_multi_valued_cells(
             continue;
         }
         // Collect the group's non-blank values (master's isNonBlankData).
-        let mut joined = String::new();
+        joined.clear();
         for row in &rows[r..r2] {
             let value = row.get(col).expect("row width invariant").value();
             if !is_blank_data(value) {
                 if !joined.is_empty() {
                     joined.push_str(&params.separator);
                 }
-                joined.push_str(&value.to_string());
+                match value {
+                    CellValue::Null => {}
+                    CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => {
+                        joined.push_str(s);
+                    }
+                    CellValue::Boolean(b) => {
+                        joined.push_str(if *b { "true" } else { "false" });
+                    }
+                    CellValue::Number(n) => {
+                        num_buf.clear();
+                        let _ = write!(num_buf, "{n}");
+                        joined.push_str(&num_buf);
+                    }
+                }
             }
         }
         for (offset, row) in rows[r..r2].iter().enumerate() {
@@ -630,7 +710,7 @@ pub fn join_multi_valued_cells(
             if offset == 0 {
                 // Master installs new Cell(joined, null): a fresh cell,
                 // so recon and extension data are dropped.
-                *cell = Cell::new(CellValue::string(joined.clone()));
+                *cell = Cell::new(CellValue::string(joined.as_str()));
             } else {
                 *cell = Cell::null();
             }
@@ -721,28 +801,15 @@ pub enum FacetSelection {
     Where { col: usize, predicate: fn(&CellValue) -> bool },
 }
 
-type CellPredicate = Box<dyn Fn(&CellValue) -> bool>;
-
 /// The row indices matching `selection`, in grid order.
 ///
 /// The facet column is bounds-checked up front; cells are read
 /// through the row width invariant.
 pub fn matching_rows(grid: &Grid, selection: &FacetSelection) -> Result<Vec<usize>, RefineError> {
-    let (col, predicate): (usize, CellPredicate) = match selection {
-        FacetSelection::Value { col, value } => {
-            let expected = value.clone();
-            (*col, Box::new(move |cell: &CellValue| cell == &expected))
-        }
-        FacetSelection::Rendered { col, rendered } => {
-            let expected = rendered.clone();
-            (
-                *col,
-                Box::new(move |cell: &CellValue| {
-                    cell != &CellValue::Null && cell.to_string() == expected
-                }),
-            )
-        }
-        FacetSelection::Where { col, predicate } => (*col, Box::new(*predicate)),
+    let col = match selection {
+        FacetSelection::Value { col, .. }
+        | FacetSelection::Rendered { col, .. }
+        | FacetSelection::Where { col, .. } => *col,
     };
     let width = grid.column_model().len();
     if col >= width {
@@ -752,10 +819,44 @@ pub fn matching_rows(grid: &Grid, selection: &FacetSelection) -> Result<Vec<usiz
         });
     }
     let mut rows = Vec::new();
-    for (index, row) in grid.rows().iter().enumerate() {
-        let value = row.get(col).expect("row width invariant").value();
-        if predicate(value) {
-            rows.push(index);
+    match selection {
+        FacetSelection::Value { value: expected, .. } => {
+            for (index, row) in grid.rows().iter().enumerate() {
+                if row.get(col).expect("row width invariant").value() == expected {
+                    rows.push(index);
+                }
+            }
+        }
+        FacetSelection::Rendered { rendered: expected, .. } => {
+            let mut num_buf = String::with_capacity(32);
+            for (index, row) in grid.rows().iter().enumerate() {
+                let value = row.get(col).expect("row width invariant").value();
+                let matches = match value {
+                    CellValue::Null => false,
+                    CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => {
+                        s.as_str() == expected.as_str()
+                    }
+                    CellValue::Boolean(b) => {
+                        (if *b { "true" } else { "false" }) == expected.as_str()
+                    }
+                    CellValue::Number(n) => {
+                        num_buf.clear();
+                        let _ = write!(num_buf, "{n}");
+                        num_buf.as_str() == expected.as_str()
+                    }
+                };
+                if matches {
+                    rows.push(index);
+                }
+            }
+        }
+        FacetSelection::Where { predicate, .. } => {
+            for (index, row) in grid.rows().iter().enumerate() {
+                let value = row.get(col).expect("row width invariant").value();
+                if predicate(value) {
+                    rows.push(index);
+                }
+            }
         }
     }
     Ok(rows)
@@ -816,7 +917,7 @@ pub fn transform_rows(
     // Skip no-op results so the returned count is honest and no empty
     // operation is built (mass_edit skips them too, but counting here
     // keeps the entry meaningful).
-    let mut new_values = Vec::with_capacity(values.len());
+    let mut new_values = Vec::new();
     for (row, new_value) in values {
         let old = grid
             .row(row)?
@@ -840,8 +941,9 @@ pub fn transform_rows(
 mod tests {
     use super::*;
 
+    // collapse whitespace collapses runs to single spaces
     #[test]
-    fn collapse_whitespace_collapses_runs_to_single_spaces() {
+    fn collapse_ws_collapses_runs_single_spaces() {
         assert_eq!(collapse_whitespace("a  b\t\tc"), "a b c");
         assert_eq!(collapse_whitespace("  lead and trail  "), " lead and trail ");
         // No whitespace: unchanged.
@@ -852,8 +954,9 @@ mod tests {
         assert_eq!(collapse_whitespace("a\u{a0}\u{2003}b"), "a b");
     }
 
+    // collapse whitespace cell only transforms strings
     #[test]
-    fn collapse_whitespace_cell_only_transforms_strings() {
+    fn collapse_ws_cell_only_xforms_txts() {
         assert_eq!(
             collapse_whitespace_cell(&CellValue::string("a  b")),
             CellValue::string("a b")
@@ -869,8 +972,9 @@ mod tests {
         );
     }
 
+    // unescape html entities decodes named and numeric
     #[test]
-    fn unescape_html_entities_decodes_named_and_numeric() {
+    fn unescape_html_entities_decodes_named_num() {
         // OpenRefine's documented examples (&nbsp; for a space).
         assert_eq!(unescape_html_entities("a&nbsp;b"), "a\u{a0}b");
         assert_eq!(
@@ -885,8 +989,9 @@ mod tests {
         assert_eq!(unescape_html_entities("plain"), "plain");
     }
 
+    // unescape html entities cell only transforms strings
     #[test]
-    fn unescape_html_entities_cell_only_transforms_strings() {
+    fn unescape_html_entities_cell_xforms_txts() {
         assert_eq!(
             unescape_html_entities_cell(&CellValue::string("&amp;")),
             CellValue::string("&")
@@ -901,8 +1006,9 @@ mod tests {
         );
     }
 
+    // smart quotes to ascii replaces curly quotes
     #[test]
-    fn smart_quotes_to_ascii_replaces_curly_quotes() {
+    fn smart_quotes_to_ascii_repl_curly_quotes() {
         // The cypress fixture of OpenRefine's own test:
         // “0a” -> "0a" and ‘1a’ -> '1a'.
         assert_eq!(smart_quotes_to_ascii("\u{201C}0a\u{201D}"), "\"0a\"");
@@ -921,8 +1027,9 @@ mod tests {
         assert_eq!(smart_quotes_to_ascii(""), "");
     }
 
+    // smart quotes to ascii cell only transforms strings
     #[test]
-    fn smart_quotes_to_ascii_cell_only_transforms_strings() {
+    fn smart_quotes_ascii_cell_xforms_txts() {
         assert_eq!(
             smart_quotes_to_ascii_cell(&CellValue::string("\u{201C}x\u{201D}")),
             CellValue::string("\"x\"")
@@ -937,8 +1044,9 @@ mod tests {
         );
     }
 
+    // dashes to ascii replaces typographic dashes
     #[test]
-    fn dashes_to_ascii_replaces_typographic_dashes() {
+    fn dashes_to_ascii_repl_typographic_dashes() {
         assert_eq!(dashes_to_ascii("a\u{2014}b"), "a-b"); // em dash
         assert_eq!(dashes_to_ascii("a\u{2013}b"), "a-b"); // en dash
         assert_eq!(
@@ -950,8 +1058,9 @@ mod tests {
         assert_eq!(dashes_to_ascii(""), "");
     }
 
+    // dashes to ascii cell only transforms strings
     #[test]
-    fn dashes_to_ascii_cell_only_transforms_strings() {
+    fn dashes_to_ascii_cell_only_xforms_txts() {
         assert_eq!(
             dashes_to_ascii_cell(&CellValue::string("a\u{2014}b")),
             CellValue::string("a-b")
@@ -976,8 +1085,9 @@ mod tests {
         assert_eq!(step3, "\"hello world\"");
     }
 
+    // clean column name strips specials and normalizes whitespace
     #[test]
-    fn clean_column_name_strips_specials_and_normalizes_whitespace() {
+    fn clean_col_name_strips_specials_norm_ws() {
         assert_eq!(clean_column_name("  First   Name  "), "First Name");
         assert_eq!(clean_column_name("first(name)"), "first name");
         assert_eq!(clean_column_name("a\tb\nc"), "a b c");
@@ -991,8 +1101,9 @@ mod tests {
         assert_eq!(clean_column_name(""), "");
     }
 
+    // unique column name appends numeric suffixes
     #[test]
-    fn unique_column_name_appends_numeric_suffixes() {
+    fn unique_col_name_appends_num_suffixes() {
         let taken = vec!["name".to_string(), "name 2".to_string()];
         assert_eq!(unique_column_name("name", &taken), "name 3");
         assert_eq!(unique_column_name("other", &taken), "other");
@@ -1004,8 +1115,9 @@ mod tests {
         );
     }
 
+    // clean column names cleans then deduplicates in order
     #[test]
-    fn clean_column_names_cleans_then_deduplicates_in_order() {
+    fn clean_col_names_cleans_then_deduplicates() {
         let names = vec![
             "a".to_string(),
             "a".to_string(),
@@ -1030,8 +1142,9 @@ mod tests {
         assert_eq!(clean_column_names(&clean), clean);
     }
 
+    // cleaned column names reads the grid column model
     #[test]
-    fn cleaned_column_names_reads_the_grid_column_model() {
+    fn cleaned_col_names_reads_grid_col_model() {
         // Names distinct under any trimming behavior, so the test
         // does not depend on ColumnModel::new's validation details.
         let grid = crate::grid::Grid::with_rows(
@@ -1072,8 +1185,9 @@ mod tests {
         .unwrap()
     }
 
+    // clean column names with history cleans and deduplicates
     #[test]
-    fn clean_column_names_with_history_cleans_and_deduplicates() {
+    fn clean_col_names_hist_cleans_deduplicates() {
         let mut grid = named_grid(&["  First   Name ", "a!", "a?"]);
         let mut history = History::new();
         let changed = clean_column_names_with_history(&mut grid, &mut history).unwrap();
@@ -1086,8 +1200,9 @@ mod tests {
         assert_eq!(grid.len(), 1);
     }
 
+    // clean column names with history renames only changed columns
     #[test]
-    fn clean_column_names_with_history_renames_only_changed_columns() {
+    fn clean_col_names_hist_renames_changed() {
         let mut grid = named_grid(&["keep", "a!", "also keep"]);
         let mut history = History::new();
         let changed = clean_column_names_with_history(&mut grid, &mut history).unwrap();
@@ -1099,8 +1214,9 @@ mod tests {
         assert_eq!(col_names(&grid), vec!["keep", "a!", "also keep"]);
     }
 
+    // clean column names with history noop on already clean names
     #[test]
-    fn clean_column_names_with_history_noop_on_already_clean_names() {
+    fn clean_col_names_hist_noop_already_clean() {
         let mut grid = named_grid(&["a", "b 2", "Column"]);
         let original = grid.clone();
         let mut history = History::new();
@@ -1110,8 +1226,9 @@ mod tests {
         assert_eq!(grid, original);
     }
 
+    // clean column names with history undo redo round trip
     #[test]
-    fn clean_column_names_with_history_undo_redo_round_trip() {
+    fn clean_col_names_with_hist_undo_redo_rt() {
         let mut grid = named_grid(&["  First   Name ", "a!", "a?"]);
         let original = grid.clone();
         let mut history = History::new();
@@ -1124,8 +1241,9 @@ mod tests {
         assert_eq!(col_names(&grid), vec!["First Name", "a", "a 2"]);
     }
 
+    // clean column names with history blank and empty names
     #[test]
-    fn clean_column_names_with_history_blank_and_empty_names() {
+    fn clean_col_names_hist_blank_emp_names() {
         // Whitespace-only and punctuation-only names clean to
         // nothing and become "Column", "Column 2", ... in order.
         let mut grid = named_grid(&["", "   ", "!!!", "???"]);
@@ -1186,8 +1304,9 @@ mod tests {
         cell
     }
 
+    // blank down collapses runs to their first value
     #[test]
-    fn blank_down_collapses_runs_to_their_first_value() {
+    fn blank_down_collapses_runs_first_val() {
         // Rows mode: no record resets. Master's visitor updates
         // previousCell even after blanking it, so a run of three
         // collapses to its first value.
@@ -1208,8 +1327,9 @@ mod tests {
         assert_eq!(col_values(&grid, 1), strings(&["a", "a", "a", "b", "b", "a"]));
     }
 
+    // blank down blank cells reset the run and pass through
     #[test]
-    fn blank_down_blank_cells_reset_the_run_and_pass_through() {
+    fn blank_down_blank_cells_reset_run_pass() {
         // Null, empty string, and error values are all blank per
         // master's isNonBlankData: each resets the run and is left
         // unchanged, so the value after a blank is never blanked.
@@ -1226,8 +1346,9 @@ mod tests {
         assert_eq!(col_values(&result, 1), vals);
     }
 
+    // blank down whitespace only strings are non blank
     #[test]
-    fn blank_down_whitespace_only_strings_are_non_blank() {
+    fn blank_down_ws_only_txts_are_non_blank() {
         // Master does not trim: " " is non-blank data and
         // participates in runs.
         let grid = down_grid(vec![CellValue::Null; 3], strings(&[" ", " ", "a"]));
@@ -1238,8 +1359,9 @@ mod tests {
         );
     }
 
+    // blank down records mode resets at non blank key cells
     #[test]
-    fn blank_down_records_mode_resets_at_non_blank_key_cells() {
+    fn blank_down_recs_mode_resets_at_non_blank() {
         let keys = strings(&["x", "", "y", ""]);
         let vals = strings(&["a", "a", "a", "a"]);
         let mut grid = down_grid(keys, vals);
@@ -1268,8 +1390,9 @@ mod tests {
         );
     }
 
+    // blank down single column grid in records mode never blanks
     #[test]
-    fn blank_down_single_column_grid_in_records_mode_never_blanks() {
+    fn blank_down_single_col_grid_recs_mode() {
         // The key column IS the target column, so every non-blank
         // row resets the run before its own value is compared.
         let mut grid = one_col_grid(strings(&["a", "a"]));
@@ -1343,8 +1466,9 @@ mod tests {
         ));
     }
 
+    // fill down fills blank cells from the nearest value above
     #[test]
-    fn fill_down_fills_blank_cells_from_the_nearest_value_above() {
+    fn fill_down_fills_blank_cells_nearest_val() {
         // Null, empty string, and error cells are all blank per
         // master's isNonBlankData, so fill-down overwrites error
         // cells too. Leading blanks with no value above stay blank.
@@ -1376,8 +1500,9 @@ mod tests {
         assert_eq!(col_values(&grid, 1)[6], CellValue::error("boom"));
     }
 
+    // fill down records mode resets at non blank key cells
     #[test]
-    fn fill_down_records_mode_resets_at_non_blank_key_cells() {
+    fn fill_down_recs_mode_resets_at_non_blank() {
         let keys = strings(&["x", "", "y", ""]);
         let vals = vec![
             CellValue::string("a"),
@@ -1404,8 +1529,9 @@ mod tests {
         );
     }
 
+    // fill down records mode fills fully blank rows after a key row
     #[test]
-    fn fill_down_records_mode_fills_fully_blank_rows_after_a_key_row() {
+    fn fill_down_recs_mode_fills_fully_blank() {
         // Pins the visitor-level reset rule (reset iff the row's key
         // cell is non-blank) against the RecordModel range grouping,
         // under which fully-blank rows open their own record: the
@@ -1455,8 +1581,9 @@ mod tests {
         ));
     }
 
+    // down transforms preserve row flags and mode
     #[test]
-    fn down_transforms_preserve_row_flags_and_mode() {
+    fn down_xforms_keep_row_flags_and_mode() {
         // Master mutates cells in place on Row objects and leaves
         // row flags alone; our whole-grid clone plus value-only
         // cell installs preserves flagged/starred by construction.
@@ -1517,8 +1644,9 @@ mod tests {
         }
     }
 
+    // join multi valued cells joins groups and drops blanked rows
     #[test]
-    fn join_multi_valued_cells_joins_groups_and_drops_blanked_rows() {
+    fn join_mv_cells_joins_groups_drops_blanked() {
         // Group = the non-blank-key row plus the following blank-key
         // rows; the joined string lands in the first row and the
         // continuation rows — left entirely blank — are removed.
@@ -1534,8 +1662,9 @@ mod tests {
         assert_eq!(grid.len(), 4);
     }
 
+    // join multi valued cells keeps continuation rows with other data
     #[test]
-    fn join_multi_valued_cells_keeps_continuation_rows_with_other_data() {
+    fn join_mv_cells_keeps_continuation_rows() {
         // A continuation row survives when another column still holds
         // non-blank data (master's Row.isEmpty test).
         let rows = vec![
@@ -1570,16 +1699,18 @@ mod tests {
         assert_eq!(col_values(&result, 2), strings(&["p", "q"]));
     }
 
+    // join multi valued cells single row groups pass through unchanged
     #[test]
-    fn join_multi_valued_cells_single_row_groups_pass_through_unchanged() {
+    fn join_mv_cells_single_row_groups_pass() {
         let grid = down_grid(strings(&["a", "b"]), strings(&["x", "y"]));
         let result = join_multi_valued_cells(&grid, &join_params(1, 0, "|")).unwrap();
         assert_eq!(result.len(), 2);
         assert_eq!(col_values(&result, 1), strings(&["x", "y"]));
     }
 
+    // join multi valued cells leading blank key rows pass through
     #[test]
-    fn join_multi_valued_cells_leading_blank_key_rows_pass_through() {
+    fn join_mv_cells_lead_blank_key_rows_pass() {
         // Rows before the first non-blank key row are outside any
         // group: master dups them unchanged, values unjoined.
         let grid = down_grid(strings(&["", "a", ""]), strings(&["x", "y", "z"]));
@@ -1589,8 +1720,9 @@ mod tests {
         assert_eq!(col_values(&result, 1), strings(&["x", "y|z"]));
     }
 
+    // join multi valued cells collection skips null empty and error
     #[test]
-    fn join_multi_valued_cells_collection_skips_null_empty_and_error() {
+    fn join_mv_cells_collection_skips_null_emp() {
         // Value collection uses master's isNonBlankData: null, empty
         // string, and error values are skipped, but a whitespace-only
         // string IS collected (master does not trim here).
@@ -1607,8 +1739,9 @@ mod tests {
         assert_eq!(col_values(&result, 1), strings(&["x| "]));
     }
 
+    // join multi valued cells error key cells start groups
     #[test]
-    fn join_multi_valued_cells_error_key_cells_start_groups() {
+    fn join_mv_cells_err_key_cells_start_groups() {
         // Group detection uses master's Row.isValueBlank, under which
         // an error value is NOT blank — unlike blank_down/fill_down,
         // whose key test (isNonBlankData) treats errors as blank.
@@ -1622,8 +1755,9 @@ mod tests {
         assert_eq!(col_values(&result, 1), strings(&["x|y"]));
     }
 
+    // join multi valued cells whitespace only key cells continue groups
     #[test]
-    fn join_multi_valued_cells_whitespace_only_key_cells_continue_groups() {
+    fn join_mv_cells_ws_key_cells_continue() {
         // Row.isValueBlank trims: a whitespace-only key cell is blank
         // and continues the group (again unlike blank_down/fill_down).
         let grid = down_grid(strings(&["a", " "]), strings(&["x", "y"]));
@@ -1632,8 +1766,9 @@ mod tests {
         assert_eq!(col_values(&result, 1), strings(&["x|y"]));
     }
 
+    // join multi valued cells all blank group installs empty string
     #[test]
-    fn join_multi_valued_cells_all_blank_group_installs_empty_string() {
+    fn join_mv_cells_blank_group_installs_emp() {
         // Master installs new Cell("", null) even when nothing was
         // collected: the first row gets an empty-string cell, not null.
         let grid = down_grid(
@@ -1645,8 +1780,9 @@ mod tests {
         assert_eq!(col_values(&result, 1), vec![CellValue::string("")]);
     }
 
+    // join multi valued cells drops recon on the joined cell
     #[test]
-    fn join_multi_valued_cells_drops_recon_on_the_joined_cell() {
+    fn join_mv_cells_drops_recon_joined_cell() {
         // Master installs a fresh Cell(joined, null): recon (and
         // extension data) on the first row's cell is dropped.
         let rows = vec![
@@ -1671,8 +1807,9 @@ mod tests {
             .is_some());
     }
 
+    // join multi valued cells preserves flags on kept rows
     #[test]
-    fn join_multi_valued_cells_preserves_flags_on_kept_rows() {
+    fn join_mv_cells_keep_flags_on_kept_rows() {
         // Master's Row.dup() copies flagged/starred; dropped rows take
         // their flags with them.
         let mut rows = vec![
@@ -1700,8 +1837,9 @@ mod tests {
         assert!(grid.rows()[1].starred());
     }
 
+    // join multi valued cells renders values with cell value display
     #[test]
-    fn join_multi_valued_cells_renders_values_with_cell_value_display() {
+    fn join_mv_cells_renders_vals_cell_val() {
         // Numbers, booleans, and dates render through CellValue's
         // Display (the mapping our split and transpose use). Documented
         // deviation: Java's Double.toString(5.0) would give "5.0"
@@ -1729,8 +1867,9 @@ mod tests {
         );
     }
 
+    // join multi valued cells rejects out of range columns
     #[test]
-    fn join_multi_valued_cells_rejects_out_of_range_columns() {
+    fn join_mv_cells_rej_out_of_range_cols() {
         let grid = down_grid(strings(&["a"]), strings(&["x"]));
         assert!(matches!(
             join_multi_valued_cells(&grid, &join_params(5, 0, "|")),
@@ -1742,8 +1881,9 @@ mod tests {
         ));
     }
 
+    // join multi valued cells carries mode but ignores it for grouping
     #[test]
-    fn join_multi_valued_cells_carries_mode_but_ignores_it_for_grouping() {
+    fn join_mv_cells_carries_mode_but_ignores() {
         // Master has no rows/records switch for this operation; the
         // view mode is carried to the result unchanged.
         let mut rows_grid = down_grid(strings(&["a", ""]), strings(&["x", "y"]));
@@ -1787,8 +1927,9 @@ mod tests {
             .collect()
     }
 
+    // remove columns removes several columns in one pass
     #[test]
-    fn remove_columns_removes_several_columns_in_one_pass() {
+    fn remove_cols_removes_several_cols_one() {
         let grid = four_col_grid();
         let result = remove_columns(&grid, &[1, 3]).unwrap();
         // The remaining columns keep their original relative order.
@@ -1800,8 +1941,9 @@ mod tests {
         assert_eq!(grid.column_model().len(), 4);
     }
 
+    // remove columns is order insensitive and dedupes
     #[test]
-    fn remove_columns_is_order_insensitive_and_dedupes() {
+    fn remove_cols_is_order_ci_and_dedupes() {
         // Master dedupes via a name set; the request order is
         // irrelevant and repeats are ignored.
         let grid = four_col_grid();
@@ -1819,8 +1961,9 @@ mod tests {
         assert_eq!(result, grid);
     }
 
+    // remove columns rejects out of range indices up front
     #[test]
-    fn remove_columns_rejects_out_of_range_indices_up_front() {
+    fn remove_cols_rej_out_range_idxs_up_front() {
         let grid = four_col_grid();
         assert!(matches!(
             remove_columns(&grid, &[0, 7]),
@@ -1830,8 +1973,9 @@ mod tests {
         assert_eq!(grid.column_model().len(), 4);
     }
 
+    // remove columns rejects removing every column
     #[test]
-    fn remove_columns_rejects_removing_every_column() {
+    fn remove_cols_rej_removing_every_col() {
         let grid = four_col_grid();
         assert!(matches!(
             remove_columns(&grid, &[0, 1, 2, 3]),
@@ -1847,8 +1991,9 @@ mod tests {
         assert_eq!(col_names(&one_left), vec!["a"]);
     }
 
+    // remove columns key column follows the logical column
     #[test]
-    fn remove_columns_key_column_follows_the_logical_column() {
+    fn remove_cols_key_col_follows_logical_col() {
         // Our single removal adjusts the key index to keep pointing at
         // the same logical column; multi-removal inherits that (master
         // leaves keyColumnIndex unadjusted — documented deviation).
@@ -1859,8 +2004,9 @@ mod tests {
         assert_eq!(result.column_model().name(1).unwrap(), "c");
     }
 
+    // remove columns key column removed keeps its index
     #[test]
-    fn remove_columns_key_column_removed_keeps_its_index() {
+    fn remove_cols_key_col_removed_keeps_idx() {
         // When the key column itself is removed, the inherited
         // single-removal rule leaves the index pointing at the column
         // that shifts into its place.
@@ -1969,8 +2115,9 @@ mod tests {
         }
     }
 
+    // rendered selection matches display groups and skips nulls
     #[test]
-    fn rendered_selection_matches_display_groups_and_skips_nulls() {
+    fn rendered_sel_match_display_groups_skips() {
         let columns = crate::column::ColumnModel::new(vec!["value".to_string()]).unwrap();
         let grid = Grid::with_rows(
             columns,
@@ -1994,8 +2141,9 @@ mod tests {
         assert_eq!(matching_rows(&grid, &empty).unwrap(), vec![3]);
     }
 
+    // transform matching rows transforms only matching rows
     #[test]
-    fn transform_matching_rows_transforms_only_matching_rows() {
+    fn xform_match_rows_xforms_only_match_rows() {
         let mut grid = facet_grid();
         let mut history = History::new();
         // Facet on column 1, transform column 2 — the columns may differ.
@@ -2030,8 +2178,9 @@ mod tests {
         assert!(!history.can_redo());
     }
 
+    // transform matching rows undo redo restores exactly
     #[test]
-    fn transform_matching_rows_undo_redo_restores_exactly() {
+    fn xform_match_rows_undo_redo_restores() {
         let mut grid = facet_grid();
         let original = grid.clone();
         let mut history = History::new();
@@ -2061,8 +2210,9 @@ mod tests {
         assert!(!history.can_redo());
     }
 
+    // transform matching rows on error policies
     #[test]
-    fn transform_matching_rows_on_error_policies() {
+    fn xform_match_rows_on_err_policies() {
         // Fail-fast on a selection that includes the failing row:
         // the grid is untouched and nothing is recorded.
         let mut grid = date_facet_grid();
@@ -2154,8 +2304,9 @@ mod tests {
         assert_eq!(grid.row(1).unwrap().get(0).unwrap().value(), &CellValue::Null);
     }
 
+    // transform matching rows empty selection is noop
     #[test]
-    fn transform_matching_rows_empty_selection_is_noop() {
+    fn xform_match_rows_emp_sel_is_noop() {
         let mut grid = facet_grid();
         let original = grid.clone();
         let mut history = History::new();
@@ -2174,8 +2325,9 @@ mod tests {
         assert!(!history.can_undo());
     }
 
+    // transform matching rows noop results record nothing
     #[test]
-    fn transform_matching_rows_noop_results_record_nothing() {
+    fn xform_match_rows_noop_results_rec() {
         let mut grid = facet_grid();
         let original = grid.clone();
         let mut history = History::new();
@@ -2195,8 +2347,9 @@ mod tests {
         assert!(!history.can_undo());
     }
 
+    // transform matching rows where predicate selection
     #[test]
-    fn transform_matching_rows_where_predicate_selection() {
+    fn xform_match_rows_where_predicate_sel() {
         let mut grid = facet_grid();
         let mut history = History::new();
         let selection = FacetSelection::Where {
@@ -2217,8 +2370,9 @@ mod tests {
         assert_eq!(changed, 2);
     }
 
+    // transform matching rows null value selection
     #[test]
-    fn transform_matching_rows_null_value_selection() {
+    fn xform_match_rows_null_val_sel() {
         let mut grid = facet_grid();
         let mut history = History::new();
         // A null facet value matches the null cell (row 3) only.
@@ -2244,8 +2398,9 @@ mod tests {
         );
     }
 
+    // transform matching rows record mode scope
     #[test]
-    fn transform_matching_rows_record_mode_scope() {
+    fn xform_match_rows_rec_mode_scope() {
         let mut grid = facet_grid();
         grid.set_mode(GridMode::Records);
         let mut history = History::new();
@@ -2275,8 +2430,9 @@ mod tests {
         }
     }
 
+    // transform matching rows undo restores recon
     #[test]
-    fn transform_matching_rows_undo_restores_recon() {
+    fn xform_match_rows_undo_restores_recon() {
         // A target cell carrying recon data: the mass edit captures it,
         // so undo restores both the value and the recon judgment.
         let cm = crate::column::ColumnModel::new(vec![

@@ -749,8 +749,9 @@ mod tests {
         assert!(compare_column_agg(&core, json).is_ok());
     }
 
+    // column agg empty and single value map null to nan
     #[test]
-    fn column_agg_empty_and_single_value_map_null_to_nan() {
+    fn col_agg_emp_single_val_map_null_nan() {
         // Empty column: every statistic null (CLI s3b.sql).
         let core = agg(0, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
         let json = r#"[{"count":0,"sum":null,"mean":null,"min":null,"max":null,"stddev":null}]"#;
@@ -767,8 +768,9 @@ mod tests {
         ));
     }
 
+    // column agg detects mismatches and applies tolerance
     #[test]
-    fn column_agg_detects_mismatches_and_applies_tolerance() {
+    fn col_agg_detects_mismatches_applies() {
         let core = agg(4, 10.0, 2.5, 1.0, 4.0, 1.2909944487358056);
         // Wrong count.
         let json = r#"[{"count":5,"sum":10,"mean":2.5,"min":1,"max":4,"stddev":1.2909944487358056}]"#;
@@ -908,8 +910,9 @@ mod tests {
         assert!(compare_scatter(&[], "[]").is_ok());
     }
 
+    // scatter detects mismatches and applies tolerance
     #[test]
-    fn scatter_detects_mismatches_and_applies_tolerance() {
+    fn scatter_detects_mismatches_applies() {
         let core = vec![(1.0, 10.0), (5.0, 50.0)];
         // Ulp-level coordinate noise passes…
         let json = r#"[{"x":1.0000000001,"y":10},{"x":5,"y":50}]"#;
@@ -936,8 +939,9 @@ mod tests {
 
     // ----- compare_distinct_counts -----
 
+    // distinct counts cli captured shape passes
     #[test]
-    fn distinct_counts_cli_captured_shape_passes() {
+    fn distinct_cnts_cli_captured_shape_passes() {
         // CLI-validated (s3a.sql): c0 distinct 4, c1 distinct 3.
         let json = r#"[{"c0":4,"c1":3}]"#;
         assert!(compare_distinct_counts(&[4, 3], json).is_ok());
@@ -1112,8 +1116,9 @@ mod tests {
         }
     }
 
+    // text length stats cli captured shape passes
     #[test]
-    fn text_length_stats_cli_captured_shape_passes() {
+    fn text_len_stats_cli_captured_shape_passes() {
         // CLI-validated (s5e.sql) c0: '1','2','3','4','ab' -> count 5,
         // avg 1.2, min 1, max 2.
         let core = len_stats(5, 1.2, 1.0, 2.0);
@@ -1184,8 +1189,9 @@ mod tests {
     // ----- prove_* host stubs -----
 
     #[cfg(not(target_arch = "wasm32"))]
+    // prove stubs run references then report unavailable
     #[test]
-    fn prove_stubs_run_references_then_report_unavailable() {
+    fn prove_stubs_run_references_then_report() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

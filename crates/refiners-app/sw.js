@@ -48,7 +48,7 @@
 // Registration lives in index.html. Service workers require a secure
 // context (HTTPS or localhost) — devserver on 127.0.0.1 qualifies.
 
-const CACHE_VERSION = 'v3';
+const CACHE_VERSION = 'v4';
 const CACHE_NAME = `refiners-shell-${CACHE_VERSION}`;
 // Vendored DuckDB-WASM files: fixed (unhashed) names, re-pinned by
 // scripts/fetch_duckdb.sh — stale-while-revalidate, see the header.

@@ -1,453 +1,342 @@
 # REFINErs User Guide
 
-REFINErs is a Rust data-cleaning application with two complementary front ends:
+**Version:** `v0.2.0`
 
-- **Browser app (`refiners-app`)**: a Dioxus/WASM UI with OPFS projects, DuckDB-WASM
-  analytics, reconciliation, data protection, and opt-in AI chat.
-- **Native server (`refiners-srv`)**: an optional loopback-only HTTP/MCP server with
-  authenticated project APIs, persistent DuckDB 2.0.1 storage, and opt-in AI.
+REFINErs is a fast, local-first data-cleaning tool built in Rust. Choose the edition that fits your workflow:
 
-The browser app does not require the native server. The native server is not a public
-application server: it refuses non-loopback binds and requires a per-process bearer token.
+| Edition | What it is | Key traits |
+|---|---|---|
+| **REFINErs.io** | Hosted static browser PWA (`sw.js` `v4`) | Zero install, offline-capable, OPFS persistence, single-threaded DuckDB-WASM (`34 MB` EH worker), `128 MiB` export cap, CORS-limited external fetch/recon/AI |
+| **REFINErs.ui** | Local build of the browser app (`crates/refiners-app`) | Same interface and features as REFINErs.io, built and served locally for development or offline use |
+| **REFINErs srv** | Optional native server (`crates/refiners-srv`) | Authenticated loopback-only HTTP + `/mcp` server, persistent DuckDB 2.0.1 files, default-deny egress with DNS pinning, `1 GiB` export cap |
+
+The browser app does not require `REFINErs srv`. When you do run `REFINErs srv`, it binds strictly to `127.0.0.1` and requires a per-process bearer token.
+
+> **Note:** REFINErs is an independent project and is not affiliated with, endorsed by, or sponsored by OpenRefine or ORCID, Inc.
 
 ## Contents
 
-1. [Browser panels](#browser-panels)
-2. [Importing and appending data](#importing-and-appending-data)
-3. [Facets, search, and sorting](#facets-search-and-sorting)
-4. [Transforms, columns, and clustering](#transforms-columns-and-clustering)
-5. [Reconciliation](#reconciliation)
-6. [Personal-data protection](#personal-data-protection)
-7. [DuckDB SQL and the terminal](#duckdb-sql-and-the-terminal)
-8. [Exporting](#exporting)
-9. [Projects and persistence](#projects-and-persistence)
-10. [Opt-in AI chat](#opt-in-ai-chat)
-11. [Native HTTP and MCP](#native-http-and-mcp)
-12. [Progress, limits, and known boundaries](#progress-limits-and-known-boundaries)
+1. [Home screen & personas](#home-screen--personas)
+2. [Accessibility & keyboard navigation](#accessibility--keyboard-navigation)
+3. [Core workflows](#core-workflows)
+4. [Profiling & Unicode normalization](#profiling--unicode-normalization)
+5. [Bottom console / terminal drawer](#bottom-console--terminal-drawer)
+6. [Reconciliation](#reconciliation)
+7. [Personal-data protection & opt-in AI](#personal-data-protection--opt-in-ai)
+8. [Exporting & sharing](#exporting--sharing)
+9. [Projects & persistence](#projects--persistence)
+10. [`REFINErs srv` quick reference](#refiners-srv-quick-reference)
+11. [Intentionally out of scope](#intentionally-out-of-scope)
+12. [See also](#see-also)
 
-## Browser panels
+---
 
-Build and serve the app as described in [../crates/refiners-app/README.md](../crates/refiners-app/README.md).
-The grid and header remain visible while the persona/module controls show or hide these
-19 modules:
+## Home screen & personas
 
-| Module | Purpose |
+Opening REFINErs lands on a streamlined Home screen organized around three pillars:
+
+- **Create / Import** — start from a local file or pasted text, or try the optional 5-row demo dataset.
+- **Open project** — reopen or rename named local projects persisted in OPFS (JSON by default with a separate history document and facet-label sidecar, or optional DuckDB-WASM storage).
+- **Personas** — tailor which of the 19 workspace modules appear.
+
+The **searchable persona type-ahead box** (dynamically sizing its match list as you type, with `ArrowUp`/`ArrowDown`/`Enter`/`Escape` keyboard navigation) includes 16 distinct domain presets plus **Custom** (each preset enables a unique default module set; click **Customize modules** to adjust any module freely):
+
+| Group | Presets |
 |---|---|
-| Import | Preview, replace, or append CSV/TSV/JSON/XML/MARC sources with format-specific options |
-| Facets | Text, boolean, numeric, judgment, and best-score inspection; filtering, labels, and facet-value mass edit |
-| Profiling | Null, blank, error, distinct, top-value, numeric, and inferred-type summaries |
-| Transform (GREL) | Preview and apply expression-driven transforms with on-error policies |
-| Column operations | Add, remove, move, bulk-rename, and clean column names |
-| Data protection | Redact, mask, generalize, randomize, shuffle, pseudonymize, and suppress small groups |
-| AI chat | Off-by-default, suggestions-only local or cautioned remote chat |
-| Clustering | Key-collision and nearest-neighbor groups with undoable merges |
-| Search | Cross-column literal or regular-expression search with capped results |
-| SQL (read-only) | One SELECT/WITH/EXPLAIN/DESCRIBE statement over the analytical copy |
-| Reconciliation | Versioned service manifests, queries, candidates, and judgments |
-| Data extension | Add properties from matched reconciliation entities |
-| Fetch URLs | Evaluate URLs per row and add fetched text as an undoable column |
-| Row sampling | Sample the current grid or a CSV/TSV/Parquet source |
-| Export | Seventeen grid, facet, RDF, MARC, spreadsheet, and archive output choices |
-| Projects | Named JSON/DuckDB checkpoints, OPFS/file loading, quotas, and history clearing |
-| Show the code | Recent operation JSON, latest expression, and history Extract/Apply |
-| DuckDB Acceleration | Host-defined proof orchestration and engine status |
-| Milestone demo | Headless workflow demo and the SQL/GREL terminal |
+| **Core** | Librarian, Government, Finance, Researcher, General, Data Engineer |
+| **Domain** | Geospatial, Astronomer, Bioinformatics, Ecologist, Social Scientist, Archivist, Historian, Linguist, Healthcare, Logs & Telemetry |
+| **Flexible** | Custom (all modules available to toggle individually) |
 
-Six named personas plus Custom provide module presets. Module overrides and view settings
-are stored in app settings. Unknown module IDs fail open so a settings mismatch does not
-hide the whole UI. Required modules are added transitively: for example, Data Extension
-also shows Reconciliation, and turning off the raw Reconciliation toggle does not hide a
-module that still requires it. Required checkboxes are disabled while the requirement is
-active; their tooltips distinguish the stored/direct value from resolved visibility.
-Settings mutations queue through one writer in event order. Mount restoration is per key,
-so a newer choice in one setting neither gets overwritten nor blocks unrelated saved settings
-from loading.
+Click **Create custom persona** to open the inline **`CustomPersona`** builder: name your preset, toggle modules on or off, and save & activate it as a quick-select chip for the current session. Required dependencies are enabled transitively (for example, turning on Data Extension keeps Reconciliation active).
 
-Expressed as roles, the presets are:
+In the **Workspace ▾** menu, the **Presentation** selector is independent of personas:
 
-- **Librarian** — cataloging and metadata curator: MARC imports, authority
-  reconciliation, duplicate clustering, and SQL.
-- **Government** — public-sector data steward: clean and protect public data with a
-  visible operation trail (Show the code).
-- **Finance** — financial records analyst: the focused core of clean, transform,
-  protect, and export.
-- **Researcher** — academic researcher: reconcile, enrich, and sample datasets from
-  web sources.
-- **General** — general data curator: the full familiar toolset plus SQL, Show the
-  code, and the milestone demo.
-- **Data Engineer** — data engineer: the full pipeline with SQL, DuckDB acceleration,
-  URL fetching, and row sampling.
-- **Custom** — your own mix: every module available, toggle individually.
+- **Column-menu** (default for new sessions) — wrapping layout, column header menus, and inline cell editing.
+- **Modular** — original fixed-rail layout, plain headers, and read-only cells.
 
-The **Presentation** selector is independent of personas and module gates. **Column-menu**
-provides the wrapping layout, column menus, and direct cell inputs; **Modular** retains the
-original fixed-rail layout, plain headers, and read-only cells. New sessions default to
-Column-menu; existing settings without a presentation key retain Modular.
+---
 
-## Importing and appending data
+## Accessibility & keyboard navigation
 
-The browser Import panel accepts:
+REFINErs is designed for comfortable keyboard and screen-reader workflows:
 
-- CSV and TSV with first-row, no-header, or selected 1-based header-row modes, skipped
-  data rows, optional number inference, and selectable file encoding;
-- JSON and NDJSON / JSON Lines with a record path written as a JSON array of object-key
-  segments, configurable flattening depth, and optional string trimming. Segments are not
-  split on `/`, so keys containing slashes remain addressable;
-- XML with a record element name or `/`-joined path from the root, optional string
-  trimming, and optional number inference;
-- RDF / Turtle (`.ttl`), whitespace-aligned fixed-width text, and SQL dumps (`CREATE TABLE`
-  / `INSERT ... VALUES ...`);
-- MARC ISO 2709, MARCXML, and MARCJSON from picked file bytes, including encoding,
-  repeated-value separator, and damaged-record options.
+- **Color theme** — switch between **System**, **Light**, and **Dark** in the header (saved in `localStorage` under `refiners.theme`). Light and Dark themes are audited against **WCAG 2.1 A/AA** contrast bars (≥4.5:1 text, ≥3:1 UI controls).
+- **Focus rings** — high-visibility `:focus-visible` outlines (`2px solid #1a5fb4`, ≥3:1 non-text contrast) appear across interactive controls.
+- **Skip link** — press `Tab` on load to reveal **Skip to main content**, jumping straight to `#main-workspace`.
+- **Quiet-control tooltips** — icon-only buttons, star/flag toggles, status indicators, and menu actions carry descriptive tooltips (`title`) and `aria-label` attributes. Status updates and errors announce via `role="status"` and `role="alert"`.
 
-**Preview** parses the complete current source with the same configured parser and normal
-budgets used by Replace and Append, then shows the first eight rows, the total row count,
-and any encoding note or error. It never changes the grid or history. Changing the source,
-format, encoding, or an option clears the snapshot. Editing the textarea also clears the
-picked file's name and raw bytes, so a subsequent action cannot accidentally reuse the old
-file. Picked CSV/TSV files use their raw bytes for encoding-aware decoding; pasted text is
-already decoded and ignores the encoding selector.
+### Keyboard shortcuts
 
-Default large CSV/TSV/JSON inputs can use DuckDB when it is available, with engine type
-inference. A preview attempt—including a failed preview—or options that require core
-semantics force the Rust importer so Preview, Replace, and Append share the configured
-behavior. Binary spreadsheet (`.xlsx`, `.xls`, `.xlsm`, `.xlsb`, `.ods`, with sheet/header
-options), archive (`.zip`, `.tar.gz`), and MARC (`.mrc`, `.marc`, `.marcxml`, `.marcjson`)
-files read the picked file's raw bytes directly via `refiners-core`. The **core library**
-additionally implements plain-text, multi-file, and non-Turtle RDF (N-Triples, RDF/XML,
-JSON-LD) importers; library support does not imply that every importer is wired into this
-browser panel or the native CSV API.
+| Shortcut | Action |
+|---|---|
+| `Enter` or `Space` | Activate a focused grid cell for editing (ignored during IME composition) |
+| `Enter` *(in cell editor)* | Commit the cell edit |
+| `Escape` | Cancel inline cell edit, cancel project rename, close **Find & Replace**, or close open menus |
+| `Ctrl+Z` | Undo last operation *(native behavior inside text inputs)* |
+| `Ctrl+Shift+Z` or `Ctrl+Y` | Redo *(native behavior inside text inputs)* |
+| `Ctrl+S` | Save current session checkpoint to OPFS *(native behavior inside text inputs)* |
+| `ArrowUp` / `ArrowDown` *(in Terminal)* | Recall previous/next console command while preserving unsent drafts |
 
-**Import (replaces grid)** starts a new history. **Append buffer rows** uses the same
-current source and options, matches incoming columns by name, fills missing values with
-null, rejects unknown columns, preserves existing history, and records one undoable append
-operation. The browser import budget is 500,000 rows, in addition to the core byte, column,
-and total-cell budgets.
+---
 
-## Facets, search, and sorting
+## Core workflows
 
-The Facets panel shows the selected column's text values, boolean counts, numeric statistics
-and histogram. Reconciliation actions add judgment and best-score facets. A custom panel
-name and per-value display labels can be saved with a project. Choosing **filter** beside a
-text value restricts the grid without changing the project grid or original row identity.
-In Rows mode this selects the matching rows. In Records mode a match on any row selects
-that row's complete record, including its head and continuation siblings. Choosing **edit**
-opens a GREL mass-edit form over the same selected rows; the result is one undoable
-operation. Filtering and facet-value transforms include the entire rendered group, so
-values such as Number(1) and String("1") are not split by their first matching type. Nulls
-remain excluded from the empty-string group.
+### Importing & appending data
 
-In Column-menu presentation, column headers offer text facet, transform, ascending/descending
-sort, and clear-sort actions. Sorting is view-only and uses original grid-row indices. Rows
-mode sorts rows independently. Records mode stable-sorts whole records by their first row,
-preserves within-record order, and keeps every record contiguous. Switching Rows↔Records
-resets pagination and clears the transform-preview snapshot while retaining filter and sort
-settings, which are reinterpreted under the new mode. The grid renders one row-bounded page
-at a time with 50, 200, or 1000 rows per page, so a page can split a record; pagination never
-truncates filtered transforms or exports. Direct cell inputs commit on change, record one
-undoable operation, and produce string values. Clearing a non-empty cell produces null;
-numeric/date type inference is not performed, and unchanged values record no history.
-Modular presentation keeps cells read-only.
+The **Import** tab supports **17 dropdown choices** plus plain-text and multi-file import in `refiners-core`:
 
-The core also provides blank, duplicates, word, text-length, cell-type, hidden-character,
-star, and flag facet engines. Not every engine has a separate browser panel control.
+| Category | Supported formats |
+|---|---|
+| **Tabular & structured** | CSV, TSV, JSON, NDJSON / JSON Lines, XML, Fixed-width text, PC-Axis (`.px`), Wikitext table (`.wiki`/`.wikitext`) |
+| **Database & columnar** | SQL dump (`.sql` with dialect selection), Parquet (`.parquet` via DuckDB-WASM) |
+| **Scholarly & semantic** | RDF (`.ttl`, `.nt`, `.rdf`, `.jsonld`), MARC (`.mrc`, `.marc`, `.marcxml`, `.marcjson`), ORCID v3.0 (`.xml`/`.json`, offline file & iD validation) |
+| **Spreadsheets** | `.xlsx`, `.xls`, `.xlsm`, `.xlsb`, `.ods` (with sheet and header options) |
+| **Archives** | `.zip`, `.tar.gz`, `.zst`, `.tar.zst` (with path-traversal and decompression-bomb guards; `.xz`, `.lzma`, and `.7z` return explicit guidance) |
 
-Search covers all columns or a selected column in literal or regex mode (the browser panel uses the core search engine for column-scoped or regex queries and the DuckDB engine path when enabled for default cross-column literal searches). Rendering is
-capped; the cap is not a claim that no further matches exist.
+- **Preview** parses the source using the same options and budgets without mutating the grid or history.
+- **Encoding detection** handles BOMs, `chardetng` auto-detection, and explicit labels for picked files.
+- **Replace vs Append** — Replace starts a new history; Append matches incoming columns by name, fills missing columns with `null`, rejects unknown columns, and records one undoable operation.
+- Browser imports enforce a **500,000-row** cap in addition to core byte (`256 MiB`), column, and total-cell budgets.
 
-Stable multi-key sorting is implemented in `refiners-core::sort`: `sorted_row_indices` and
-`sort_rows` are the explicit flat-row APIs, while `sorted_grid_row_indices` and `sort_grid`
-are mode-aware and preserve complete records in Records mode. Comparison includes
-type-aware ordering and explicit null handling. The browser exposes single-key, view-only
-ascending/descending sorting through the Column-menu layout; it does not permanently
-reorder the project grid. Multi-key sorting remains a library capability.
+### Facets, search & multi-key sort
 
-## Transforms, columns, and clustering
+- **Facets** — text, numeric (buckets), boolean, judgment, and best-score facets, plus lazy `<details>` facets for blank, duplicates, word, text-length, cell-type, hidden-character, star, and flag. Stack multiple facets (AND-composed), save custom panel names and per-value labels, and run facet-value mass edits.
+- **Search** — literal or regular-expression search across all columns or a single column. Default cross-column literal searches use DuckDB when available.
+- **Multi-key sort** — add criteria via the **Sort stack:** controls for stable, view-only sorting across Rows or Records mode (Records mode keeps complete records contiguous). Grid pagination offers **50**, **200**, or **1000** rows per page without truncating filtered transforms or exports.
 
-The Transform panel supports preview before apply and four error policies: fail fast
-(the default, aborting the whole transform on the first failing cell), keep original,
-store error, and store blank. Expression scope variables are `value`, `rowIndex`,
-`columnName`, `row`, and `cells.<column>`. Apply records one undoable history entry for
-the whole transform. When a text-facet filter is active, Preview and Apply use the matching
-original rows in Rows mode and the complete matching records in Records mode; Apply still
-records one ordinary undoable mass edit. Common transforms also use the active view's rows,
-leaving hidden rows unchanged. Expression-driven column addition uses the same history
-model. See [grel-reference.md](grel-reference.md) for the registered function library and
-documented deviations.
+### Common transforms (13)
 
-Column operations include expression-based add, remove, move, bulk rename, and clean/
-deduplicate names. Column insertions, removals, moves, shuffles, fetch-URL additions, and
-data extension reset filter/sort state rather than risking stale column indices. Split/join,
-fill/blank down, transpose, star/flag, reconciliation, and
-protection operations are available in the core history model; the panel exposes the
-workflows described in this guide rather than every possible core operation.
+Available alphabetically from the column header menu, applied to the active view's rows as one undoable operation:
 
-Clustering supports fingerprint, n-gram fingerprint, Cologne, Daitch-Mokotoff, Beider-Morse,
-Metaphone3, and blocked nearest-neighbor distances. Review each group and choose a canonical
-value before merging (the radios default to the most frequent variant, ties broken by
-earliest row). Merges are undoable. kNN links similar values within blocks: the distance
-threshold defaults to 0.25 and the block size to 6, both overridable in the panel, and kNN
-can still be expensive within large blocks. The fingerprint keyer accepts a custom token
-separator.
+1. **Collapse whitespace**
+2. **Dashes → ASCII**
+3. **Smart quotes → ASCII**
+4. **To date**
+5. **To empty string**
+6. **To lowercase**
+7. **To null (blank out)**
+8. **To number**
+9. **To text**
+10. **To titlecase** *(book style)*
+11. **To uppercase**
+12. **Trim whitespace**
+13. **Unescape HTML entities**
+
+### Find & Replace and cell editing
+
+- **Find & Replace (`ReplacePanel`)** — click **Replace** in the header to open the modal dialog. Choose a single column or **All columns**, toggle **Regex**, **Case-sensitive**, **Whole cell**, **First only**, and **Include errors**, and inspect the live non-mutating preview (up to 12 before/after samples). **Apply** records one undoable `MassEdit` (single column) or `Batch` (multiple columns).
+- **Direct cell edit** — click a cell or press `Enter`/`Space` to open the typed editor (`CellEditType` selector). Click **Apply to all identical** to replace every identical value in that column in one undoable step. Clearing a non-empty cell produces `null`.
+
+### GREL transforms & `cross()`
+
+Transform expressions preview before applying and support four error policies: **fail fast** (default), **keep original**, **store error**, and **store blank**. Scope variables include `value`, `rowIndex`, `columnName`, `row`, `row.recordIndex`, `row.record.cells`, `cells.<column>`, and `cell.recon.*`, with lazy `if()` short-circuiting.
+
+`cross()` supports cross-project joins and current-grid **self-joins**:
+
+```text
+cross(value, "Authors", "id")[0].cells["name"]   // cross-project join on column "id"
+cross(value, "Authors")                          // omit column name (uses key column)
+cross(value)                                     // self-join against the current grid
+```
+
+See [grel-reference.md](grel-reference.md) for the complete function library.
+
+### Clustering
+
+Nine clustering methods are available in the panel:
+
+- **Key collision:** `fingerprint`, `n-gram fingerprint (n=2)`, `cologne phonetic`, `daitch-mokotoff phonetic`, `beider-morse phonetic`, `metaphone3 phonetic`
+- **Nearest neighbor (kNN):** `kNN - Levenshtein`, `kNN - Jaro-Winkler`, `kNN - Sorensen-Dice` *(distance threshold defaults to `0.25`, block size to `6`; both editable)*
+
+Review each cluster, pick a canonical value (defaults to most frequent, ties broken by earliest row), and merge as one undoable `MassEdit`. Display is capped at **50 clusters** per run.
+
+> **`kNN - PPM` is live:** bounded order-6 PPM-C compression distance (`Distance::Ppm`) is available in both the Clustering sidebar (**kNN - PPM**) and the native server (`POST /api/projects/{name}/cluster` with `"distance": "ppm"`).
+
+---
+
+## Profiling & Unicode normalization
+
+Open the **Profiling** panel on the **Transform** tab. It computes lazily when expanded and updates automatically when the grid changes without mutating data.
+
+Columns displayed: `Column`, `Type`, **`Unicode`**, `Null`, `Blank`, `Error`, `Distinct`, `Top values`, and `Numeric`. Rows with nulls, blanks, errors, or mixed Unicode forms are flagged with **`⚠`**.
+
+### The `Unicode` column
+
+Mixed precomposed (`NFC`, e.g., `U+00E9` `é`), decomposed (`NFD`, e.g., `e` + `U+0301`), and compatibility forms (e.g., `ﬁ`, `Ａ`, `²`) break joins, grouping, and sorting even when text looks identical. Hover any badge for exact counts (`non-ASCII`, `NFC-only`, `NFD-only`, `both`, `neither`, `compat-diff`, `non-stream-safe`, `ASCII`).
+
+| Badge | Meaning |
+|---|---|
+| `Empty` / `ASCII` | No non-blank strings, or pure ASCII (valid in every form) |
+| `NFC`, `NFD`, `NFC/NFKC`, `NFC (both)`, `NFD/NFKD` | All non-ASCII cells share one canonical form |
+| `NFC (compat)` / `NFD (compat)` | Single canonical form, but contains compatibility characters that change under `NFKC`/`NFKD` |
+| `⚠ Mixed (NFC/NFD)` | Column mixes precomposed and decomposed cells |
+| `⚠ Mixed (cell-level)` | Individual cells contain unnormalized sequences (valid in neither NFC nor NFD) |
+| `⚠ Mixed (NFC/NFD/unnorm)` / `⚠ Mixed (NFC/unnorm)` | Combination of mixed and unnormalized text |
+
+### Normalizing in GREL
+
+Use `normalize()` in the Transform panel or terminal:
+
+```text
+value.normalize()          // OpenRefine 3.10+ NFKD + diacritic folding to ASCII
+value.normalize("nfc")     // Exact canonical composition (case-insensitive)
+value.normalize("nfd")     // Exact canonical decomposition
+value.normalize("nfkc")    // Compatibility composition (keeps diacritics)
+value.normalize("nfkd")    // Compatibility decomposition (keeps diacritics)
+```
+
+Passing an unknown form name raises an evaluation error. Unlike one-argument `value.normalize()`, the two-argument form never strips diacritics.
+
+### Character-substitution palette (core library)
+
+`refiners-core::unicode_norm` also ships pure-Rust, `wasm32`-clean detection and substitution helpers for six typographic families—**Apostrophe**, **Double quote**, **Dash**, **Space** (NBSP, narrow/thin/en/em/ideographic), **Invisible** (ZWSP, ZWNJ, ZWJ, SHY, WJ, BOM), and **Ellipsis** (`...` vs `…`)—plus paired quote styles (`Straight` `"…"`, `CurlyEn` `“…”`, `Guillemet` `«…»`, `LowHigh` `„…“`, and `CornerCjk` `「…」`).
+
+---
+
+## Bottom console / terminal drawer
+
+A collapsible, VSCode-style **Terminal** drawer sits at the bottom of the workspace (persona-gated under the SQL module). Toggle drawer height between **`S`** (`140px`), **`M`** (`260px`), and **`L`** (`440px`), click quick-command chips (`columns`, `load`, `revert`, `help`, `clear`), or step through up to **100** history entries with `ArrowUp`/`ArrowDown`.
+
+| Command | Behavior |
+|---|---|
+| `load` | Load the current grid into DuckDB table `grid` |
+| `sql <query>` | Run a read-only SQL query against `grid` |
+| `sql! <stmt>` | Run a guarded single-statement write against `grid` (`UPDATE`, `DELETE`, `INSERT`, `ALTER`, or `CREATE OR REPLACE TABLE grid`) via unload → execute → reload with real column names |
+| `grel <col> <expr>` *(or `grel <expr>`)* | Non-mutating GREL preview (up to 5 results) |
+| `apply <col> <expr>` *(alias: `transform`)* | Mutate a column with GREL using `OnError::KeepOriginal` |
+| `revert` | Restore the **1-step** snapshot saved before the last terminal write (`sql!` or `apply`/`transform`) |
+| `columns` | List column names and their DuckDB mapping |
+| `help` / `clear` | Show command reference or clear scrollback |
+
+> **Guards & history:** `sql!` rejects multiple statements, dollar/escape quotes (`$$`, `E'...'`), external URI schemes, and external reader functions, and aborts cleanly on errors or budget limits. Terminal `revert` is a 1-step console snapshot separate from the main Undo/Redo stack. The standalone **SQL** panel remains strictly read-only (`refine_sql` / `refine_sql_named`).
+
+---
 
 ## Reconciliation
 
-1. Enter a service URL and fetch its manifest.
-2. Use **Auto**, **0.2**, or **1.0-draft** negotiation as appropriate.
-3. Reconcile a column with optional type and candidate-limit settings.
-4. Review candidates and apply Match, New, Error, or Discard judgments individually,
-   in bulk, or across a column.
-5. Extend matched entities with service-defined properties.
+1. Enter a reconciliation service URL and fetch its manifest (CORS rules apply in the browser; redirects are rejected).
+2. Negotiate **Auto**, **0.2**, or **1.0-draft** protocol shapes, with optional type and candidate limits.
+3. Reconcile a column and judge results as **Match**, **New**, **Error**, or **Discard** individually, in bulk, or across a column.
+4. Use the **inline cell-level chooser** (`<select>` inside reconciled cells) to pick a candidate by name and score or reset it to `— unjudged —`.
+5. Extend matched entities with properties from the service.
 
-The client supports v0.2 and the 1.0-draft JSON query/response shapes, manifest
-authentication metadata, suggest endpoints, and bounded session-only custom headers.
-`Accept` and `Content-Type` are managed by the selected operation. Headers remain in tab
-memory, are excluded from checkpoints/history/HTTP cache, and are not forwarded across
-redirects; redirect responses are rejected. Browser CORS rules still apply.
+Custom auth headers stay in tab memory only and are excluded from checkpoints, history, and HTTP caches.
 
-Authentication metadata describes a service; it does not automatically obtain credentials.
-Enter only the minimum necessary session header values and do not paste credentials into
-shared projects or chat.
+- **Local-grid matching:** `refiners-core::recon_server` provides `recon_service_from_grid` and memoized fuzzy `match_grid_col_to_service` for matching against another grid without an external service (core library).
+- **Embedded server (`REFINErs srv`):** register entities with `PUT /api/recon/services/{id}`, then query `/recon/{service}`, `/suggest/entity`, and `/extend`.
 
-The native server also embeds a reconciliation service. Register a service through
-`PUT /api/recon/services/{id}`, then use `/recon/{service}`, `/suggest/entity`, and
-`/extend`. It serves registered entities; it is not automatically a Wikidata-scale public
-reconciliation service.
+---
 
-## Personal-data protection
+## Personal-data protection & opt-in AI
 
-Data protection supports redaction, masking, date generalization to year/month, random
-strings and numbers, column shuffling, consistent pseudonyms, and small-group suppression.
-Browser application is one undoable operation. An optional confirmation permanently clears
-undo/redo history after applying.
+- **Data protection** supports redaction, masking, date generalization (year/month), random strings/numbers, column shuffling, consistent session-only pseudonyms, and small-group suppression—all as one undoable operation, with an optional confirmation to clear history permanently afterward. Pseudonym mappings are never written to checkpoints or exports. These tools reduce disclosure risk but do **not** guarantee anonymity.
+- **AI chat** is **off by default** and suggestions-only (it never mutates the grid or runs MCP tools). Prefer a local loopback OpenAI-compatible endpoint (e.g. `http://127.0.0.1:8081`). Remote AI requires HTTPS, an exact allowed host, and explicit risk acceptance. Only messages visible in the chat are sent; API keys are session-only (**Forget key** clears them).
 
-Pseudonym mappings contain sensitive original values. In the browser they exist only in
-the current tab, are cleared when the grid is replaced, and are excluded from checkpoints
-and exports. Reusing pseudonyms after closing or replacing the tab is therefore not
-possible unless the mapping is rebuilt externally. Native pseudonym mappings are likewise
-session-scoped.
+---
 
-These features reduce disclosure risk; they do **not** guarantee anonymity. History,
-exports, quasi-identifiers, linkage, inference, small groups, and differencing attacks can
-retain or reveal original information. Clear history before sharing when appropriate and
-review the exported artifact separately.
+## Exporting & sharing
 
-## DuckDB SQL and the terminal
+Use the header **Export ▾** dropdown for one-click downloads (CSV, TSV, HTML, XLSX, ODS, SQL, JSON, Project archive) or open the **Export** tab for previews, options, and all **17 formats**:
 
-The SQL panel runs one read-only statement against `refine_sql` or the friendlier
-`refine_sql_named` view. Text columns are `c0`, `c1`, … with numeric shadows such as
-`c0__num`; the named view uses real column names. Results are capped. Writes and
-schema-qualified table names are rejected. Clean data with undoable GREL/grid operations,
-not by mutating the analytical copy.
+| Family | Formats & options |
+|---|---|
+| **Tabular & text** | CSV, TSV *(custom delimiter: comma, tab, semicolon, pipe, or custom; quote-all; **LF / CRLF** line endings; formula neutralization on by default)*, HTML, Markdown (`.md`), Quarto (`.qmd`), SQL |
+| **JSON & templates** | JSON *(array or **NDJSON** toggle)*, minijinja **Template** *(saved templates persist in OPFS `export_templates.json`)* |
+| **Spreadsheets** | Streaming **XLSX** (deflate level 3, inline strings), **ODS**; pure-Rust legacy **BIFF8 `.xls`** writer available in `refiners-export` |
+| **Archives & library** | Project archive (`.tar.gz`, always full grid + history), **MARC** (ISO 2709, UNIMARC, Aleph sequential — streaming), **RDF** (N-Triples, Turtle, RDF/XML, JSON-LD) |
+| **Facets** | Facets CSV, Facets JSON (with custom value labels applied) |
+| **DuckDB-accelerated** | `COPY TO` CSV/TSV, JSON/NDJSON (with optional compression), and **Parquet** (column-chunk codec such as snappy) when the engine is loaded |
+| **Charts & Geo** | Inline **SVG** timeline & scatterplot charts (XSS-safe `data:` `<img>` preview up to `2 MiB`, `.svg` download) and **GeoJSON** (pick lat/lon and property columns, `.geojson` download) |
 
-The Milestone demo contains a terminal with:
+**Scoped exports:** exports include all rows by default. When a filter or sort is active, enable **Export only filtered/sorted rows** to export the complete view order across every page (Records mode keeps records contiguous). Project archives always export all rows and full history.
 
-```text
-load
-sql SELECT dept, AVG(salary) FROM grid GROUP BY dept
-grel name value.trim()
-columns
-help
-clear
-```
+**Template filters** (minijinja): `escape` / `e`, `escape_html`, `escape_xml`, `escape_csv`, `escape_url`, `safe`, `jsonize`, `chomp`, `substring`, `to_num`, `to_str`.
 
-Terminal SQL uses table `grid`; GREL previews never mutate the grid. Separately, the DuckDB
-module re-exports structured write-back helpers for module-generated replace-literal and
-trim/lower/upper mass edits, add-column operations, and batched mass edits. They validate
-result rows and return core operations for the caller to execute, with a 100K-change cap and
-documented type-fidelity limits. They do not make the SQL panel arbitrary or mutable, and a
-general browser write-back workflow is not currently exposed.
+**URL-hash permalinks (`Copy link`):** click **Copy link** in the header to write your current view state (tab, facet column, filters, sort, persona) to the URL `#` fragment and copy it to the clipboard. Opening that link restores the view state automatically.
 
-DuckDB SQL generation, structured write-back planning, and proof orchestration have host
-tests. Chrome 159 browser smoke also verified dynamic vendor loading, read-only SQL,
-numeric facets, configured and default engine imports, and DuckDB project round-trips;
-other browsers and the owner's release pass remain compatibility gates.
+### Export output size caps
 
-Row sampling runs the current grid or an uploaded CSV/TSV/Parquet file through the DuckDB
-engine. Grid samples keep numbers via the analytics schema; booleans, dates, and error
-cells come back as plain strings, and reconciliation data is not carried. File samples are
-read with `read_csv`/`read_parquet` after OPFS upload and VFS registration.
+| Target | Cap |
+|---|---|
+| **REFINErs.io / REFINErs.ui** (`wasm32`) | **`128 MiB`** |
+| **REFINErs srv** (native) | **`1 GiB`** |
+| **Templates** (both targets) | **`16 MiB`** rendered output (`64 KiB` template source) |
 
-The DuckDB Acceleration panel is an optional proof orchestrator: each step compares a
-pushdown result against `refiners-core`, and when the vendored DuckDB bundle is unavailable
-the step reports unavailable instead of passing.
+---
 
-## Exporting
+## Projects & persistence
 
-The browser Export panel offers CSV, TSV, HTML, Markdown, Quarto, SQL, JSON, minijinja
-Template, XLSX, ODS, project archive, three MARC variants, facet CSV, facet JSON, and RDF
-(17 choices in UI order). RDF supports
-N-Triples, Turtle, RDF/XML, and JSON-LD with configurable prefixes. Project archives carry
-grid and history data; facet exports cover text, numeric, judgment, and best-score results.
+- **OPFS JSON (default)** — named projects store grid data, history, and facet-label sidecars locally in the browser's Origin Private File System.
+- **DuckDB-WASM (optional)** — stores full-fidelity cells, reconciliation/extension metadata, and history in a transactional DuckDB file (note: browser uses DuckDB-WASM `v1.4.3`; native `refiners-srv` runs DuckDB `2.0.1`).
+- **History Extract / Apply** — **Extract** emits archive-shaped history JSON (`past` and `future`). **Apply** executes only the `past` branch after a scratch apply/revert base-state check; any error rolls back cleanly. Review extracted JSON before sharing, as it may contain old cell values.
+- **Quota & memory bars** — visible in the UI (reserved linear WASM memory is not live heap usage).
 
-Exports include **all rows by default**. When a filter or sort is active, **Export only
-filtered/sorted rows** uses the complete view in its displayed order across every page, not
-just the visible page. In Records mode the scoped view uses the same complete-record
-filtering and stable whole-record ordering as the grid, keeping each record's rows
-contiguous. An empty view exports zero data rows. This scope reaches the canonical row
-exporters, RDF and facet summaries, and accelerated DuckDB CSV/JSON/Parquet downloads.
-Facet value labels still apply. **Project archives are the exception:** they always include
-all rows and full history, and the scoped checkbox is disabled for that format so grid
-indices and history cannot diverge. DuckDB download queries use `ORDER BY rowid` to preserve
-the loader's grid/view insertion order; that SQL is host-tested but still needs real-engine
-browser verification.
+---
 
-Preview, copy, size estimates, and downloads depend on the format. Binary formats do not
-have a text preview. Formula neutralization is enabled by default for CSV/TSV and can be
-explicitly disabled where offered. Parquet SQL generation exists in the DuckDB module but
-is not a general browser download choice in the 17-format selector.
+## `REFINErs srv` quick reference
 
-DuckDB-accelerated downloads load the grid into the engine and export with COPY TO: CSV
-writes a header row with the chosen delimiter, JSON emits row objects keyed by column name
-in ndjson or array layout, whole-file compression applies to CSV/JSON, and Parquet uses the
-chosen column-chunk codec (MIME application/vnd.apache.parquet, no codec suffix in the file
-name). Accelerated JSON output is engine-shaped, not OpenRefine's export shape — use the
-canonical JSON exporter when parity matters.
-
-MARC exports rebuild one record per row from MARC-shaped columns: a three-digit tag before
-010 is a control field, NNN$x a data subfield, other columns are skipped, and the leader
-and indicators are synthesized (not stored in the grid); Aleph sequential additionally
-needs a 001 column with one to nine digits per row. RDF exports use the key column's cell
-text as subjects under the subject prefix (blank keys become blank nodes), column names as
-predicates under the predicate prefix, and plain string literals as objects; empty prefixes
-fall back to the example.org defaults.
-
-## Projects and persistence
-
-The conservative browser default is **JSON**. Named JSON projects store grid data and a
-separate history document in OPFS; loading restores valid history instead of inherently
-resetting it. Invalid or absent history is reported and falls back safely. Facet labels
-have a sidecar. Project archives provide a portable grid/history package.
-
-Within the header (and available regardless of the Show the code panel toggle), **Extract** pretty-prints the same archive-shaped history
-JSON used by checkpoints, including both undo and redo branches. **Apply** parses that JSON
-and executes only its `past` operations on the current grid, appending them to existing
-history; it does not apply the JSON `future` branch. Before each operation is accepted, a
-scratch apply/revert round trip must restore the exact current grid. This rejects captured
-prior state from a different source project instead of letting Undo restore source-old values
-over target data. Any parse, validation, or execution error restores the original grid and
-both existing history branches. Extracted operations can contain old cell values and
-reconciliation data, so review them before sharing.
-
-The optional **DuckDB** browser format uses DuckDB-WASM (v1.4.3) and stores full-fidelity cells, recon/data-extension
-metadata, project metadata, and history in a transactional DuckDB file (the optional native
-`refiners-srv` server runs DuckDB 2.0.1, so dialect details may differ slightly between browser
-and native queries). It is an opt-in
-path, not a dual-write. Chrome 159 save, overwrite, reload, and load passed on both EH and
-COOP/COEP origins using native OPFS saves with checkpoint/flush and a read-only VFS load
-fallback. Other browsers remain a compatibility gate; use JSON checkpoints if DuckDB
-storage is unavailable. DuckDB projects cannot yet be renamed in the panel.
-
-The header's **Save checkpoint** writes the current-session OPFS JSON grid/history pair.
-File System Access grid-only import/export and project-archive import are separate flows;
-a grid-only file load reports that history is reset. Quota and reserved WASM memory bars
-are visible in the UI. Reserved linear memory is not live heap usage.
-
-Native projects default to one DuckDB 2.0.1 file per project under `./refiners-data`.
-Mutations are write-through and transactional, history/checkpoints survive restart, and
-`POST /api/projects/{name}/checkpoints` checkpoints persistent storage. Use `--data-dir`
-or `REFINERS_DATA_DIR` (legacy fallback: `REFINED_DATA_DIR`) to change the directory, or
-`--ephemeral` for memory-only projects.
-Native SQL is read-only; persistent DuckDB storage does not imply arbitrary SQL write-back.
-
-Native `POST /api/projects/{name}/operations` and the MCP `apply_operations` tool accept
-archive-shaped history and execute only its `past` branch. Each operation must pass a
-scratch apply/revert base-state check against the current grid. A validation or execution
-failure leaves the original grid and both existing history branches unchanged.
-
-## Opt-in AI chat
-
-Browser AI is **off by default** and the panel is a chat client, not an MCP server.
-
-- **Local (preferred):** explicitly enable the tab, select Local, and enter a loopback
-  OpenAI-compatible llama.cpp base URL such as `http://127.0.0.1:8081`. The client appends
-  `/v1/chat/completions` when needed. CORS applies.
-- **Remote (cautionary):** requires HTTPS, an exact allowed host, and explicit acceptance
-  that the provider may retain or review prompts. Remote AI is never the default.
-
-Only messages visible in the chat are sent. REFINErs does not attach the grid, pseudonym
-mappings, checkpoints, or ambient browser credentials. Requests omit credentials and
-referrers, use `no-store`, and reject redirects. API keys are session-only and can be
-forgotten with **Forget key**. Input/output sizes and message counts are capped.
-
-Replies are text suggestions only; they never execute operations automatically. Do not
-paste personal data, credentials, or sensitive mappings into either local or remote chat.
-
-## Native HTTP and MCP
-
-Start the loopback server with default persistent storage:
+Start the optional loopback-only server:
 
 ```sh
 cargo run -p refiners-srv -- --data-dir ./refiners-data
 ```
 
-It prints a random session token. Keep it private and supply it as
-`Authorization: Bearer <token>` (or `X-Refine-Token`). Requests also undergo Host, Origin,
-and Fetch-Site validation. The server binds only to `127.0.0.1`; do not expose it through
-a public listener, tunnel, or reverse proxy.
+It prints a random session token on startup. Send it with `Authorization: Bearer <token>` (or `X-Refine-Token`). Requests undergo `Host`, `Origin`, and `Fetch-Site` validation, and data directories use `0700` permissions.
 
-Main routes include:
+### CLI flags
 
-- `/api/health`, `/api/projects`, and `/api/projects/{name}/grid`;
-- `/api/projects/{name}/import/csv`, `/operations`, `/history`, `/status`,
-  `/checkpoints`, `/undo`, and `/redo` (all under the same project path);
-- `/api/projects/{name}/duckdb/query` for read-only analytical queries;
-- `/api/projects/{name}/protect` and `/api/projects/{name}/protection/pseudonymize`;
-- `/api/fetch` under the default-deny exact-host egress policy;
-- `/api/ai/chat` when AI was explicitly configured;
-- reconciliation registration and service routes described above.
+| Flag | Description |
+|---|---|
+| `--port PORT` | Loopback port on `127.0.0.1` (default `3333`) |
+| `--data-dir PATH` | Persistent DuckDB 2.0.1 project directory (default `./refiners-data`; env: `REFINERS_DATA_DIR`, legacy `REFINED_DATA_DIR`) |
+| `--ephemeral` | Use memory-only projects instead of persistent storage |
+| `--db-dir DIR` | Canonical directory enabling `/api/db/*` and MCP `db_*` local DuckDB file operations |
+| `--allow-host EXACT_HOST` | Add an exact host to the default-deny egress allowlist (repeatable) |
+| `--local-ai LOOPBACK_URL` | Enable preferred local OpenAI-compatible AI (e.g. `http://127.0.0.1:8081`) |
+| `--remote-ai HTTPS_URL --accept-remote-ai-risk` | Enable cautionary remote AI (also requires `--allow-host EXACT_HOST`) |
 
-`POST /mcp` implements JSON-RPC 2.0 MCP method `initialize`, `ping`, `tools/list`, and
-`tools/call` using protocol version `2025-03-26`. Tools cover project listing/loading/
-creation, CSV import, GREL transforms, search, operation application, undo/redo, protection,
-pseudonymization, URL fetch, AI chat, and read-only DuckDB queries when the native feature
-is enabled. MCP uses the same authentication, quotas, persistence, and egress policies as
-the HTTP routes. Browser chat does not expose these tools.
+Optional AI API keys are read from `REFINERS_LOCAL_AI_API_KEY` and `REFINERS_REMOTE_AI_API_KEY` (legacy `REFINED_*` fallbacks).
 
-Native AI is also off by default. Preferred local opt-in:
+### Opt-in Cargo features
+
+| Feature | Effect |
+|---|---|
+| `duckdb-native` *(default)* | Persistent DuckDB 2.0.1 storage, read-only SQL (`256MB` temp cap, DML-CTE & `SELECT INTO` guard) |
+| `parquet` | Native Parquet read/write support |
+| `differential-snapshots` | Named immutable snapshots & time-travel restore via `/snapshots` and MCP (offline-only) |
+| `sqlite-conn` | Optional read-only SQLite connector in `db_hub` |
+| `postgres-conn` | Optional read-only PostgreSQL connector in `db_hub` |
+| `mysql-conn` | Optional read-only MySQL/MariaDB connector in `db_hub` |
+
+Example with optional features:
 
 ```sh
-cargo run -p refiners-srv -- --local-ai http://127.0.0.1:8081
+cargo run -p refiners-srv --features "differential-snapshots sqlite-conn" -- --data-dir ./refiners-data --db-dir ./dbs
 ```
 
-Remote native AI requires all three of an HTTPS endpoint, `--allow-host EXACT_HOST`, and
-`--accept-remote-ai-risk` together with `--remote-ai HTTPS_URL`. Optional provider keys
-are read from `REFINERS_LOCAL_AI_API_KEY` and `REFINERS_REMOTE_AI_API_KEY` (legacy
-fallbacks: `REFINED_LOCAL_AI_API_KEY` and `REFINED_REMOTE_AI_API_KEY`); do not commit or
-log them. Local configuration is preferred when both are present.
+### MCP & HTTP surface
 
-## Progress, limits, and known boundaries
+- **MCP (`POST /mcp`):** JSON-RPC 2.0, protocol version `2025-03-26`, exposing **103 tools by default** and **105 tools with `--features differential-snapshots`**. Shares the exact same auth, quotas, persistence, and egress rules as HTTP.
+- **Core HTTP routes:** `/api/health`, `/api/projects`, `/api/projects/{name}/grid`, `/import/csv`, `/import/duckdb`, `/operations`, `/replace`, `/preview`, `/facets`, `/cluster`, `/history`, `/history/revert`, `/checkpoints`, `/undo`, `/redo`, `/duckdb/query`, `/sparql`, `/profile`, `/protect`, `/protection/pseudonymize`, `/fetch`, `/ai/chat`, and `/recon/*`.
+- **Database hub (`--db-dir`):** 8 HTTP routes (`/api/db/backends`, `/tables`, `/read`, `/write`, `/keys`, `/convert`, `/schema/validate`, `/schema/infer-fk`) and 8 matching MCP tools (`db_list_backends`, `db_list_tables`, `db_read_table`, `db_write_table`, `db_introspect_keys`, `db_export_table_sql`, `db_validate_schema`, `db_infer_fk`).
 
-Import/file workflows can show progress, elapsed time, and an ETA; core import APIs expose
-progress callbacks for supported paths. This is not a universal progress/cancellation
-framework: synchronous CPU work may update the bar only when the handler yields, and most
-transform/cluster/reconciliation operations do not yet support cancellation. Native
-checkpoints protect completed project state; they are not streaming intermediate results
-for every long operation.
+---
 
-Other explicit boundaries:
+## Intentionally out of scope
 
-- Host tests cannot prove browser VFS, OPFS, service-worker, or cross-origin behavior.
-  Chrome 159 development smoke covered dynamic DuckDB loading, read-only SQL, native OPFS
-  persistence on EH and COOP/COEP origins, true server-stopped offline behavior, and CORS;
-  other browsers and remote services remain release-matrix gates.
-- Presentation modes, grid filtering/sorting/paging, direct editing, scoped exports,
-  configured imports, Records transforms, and history Extract/Apply have host tests and
-  wasm32 compile checks. Chrome 159 also covered keyboard editing, responsive layouts,
-  persistence, configured/default imports, Records Apply/Undo and scoped export; the
-  owner's target-browser release pass remains required.
-- General OpenRefine extension loading, arbitrary runtime plugins, Jython/Clojure, and every
-  upstream UI workflow are not implemented.
-- DuckDB analytical storage and read-only queries do not provide arbitrary SQL write-back
-  to the undoable grid.
-- AI chat is not an autonomous cleaning agent. Authenticated native MCP is the separate
-  agent-task integration surface.
-- Final application build, browser smoke, and benchmarks are owner-run release gates;
-  benchmark numbers are citable only with the exact commit SHA and environment.
+The following are deliberately excluded (see [rejected_features.md](rejected_features.md) for rationale):
+
+- **Google OAuth & direct Google Sheets API** — export/import local `.xlsx`, `.ods`, `.csv`, or `.tsv` files instead.
+- **Jython & Clojure scripting** — REFINErs standardizes on pure-Rust GREL.
+- **JVM / JDBC runtime & OpenRefine extension plugins** — no dynamic plugin loader or JVM dependency.
+- **Cloud warehouses & object stores** — S3/R2/MinIO, Azure Blob, GCS, BigQuery, Snowflake, Databricks, Spark, Iceberg, Salesforce, and similar direct cloud integrations are excluded.
+
+---
 
 ## See also
 
-- [Current-state parity matrix](parity.md)
+- [Parity matrix](parity.md)
 - [GREL function reference](grel-reference.md)
-- [Browser app build and PWA notes](../crates/refiners-app/README.md)
+- [Intentionally excluded & deferred features](rejected_features.md)
+- [Browser app build & PWA notes](../crates/refiners-app/README.md)
 - [Benchmark tooling](../scripts/README.md)

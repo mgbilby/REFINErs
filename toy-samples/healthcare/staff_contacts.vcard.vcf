@@ -1,0 +1,33 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:urn:uuid:00000000-0000-4000-8000-000000000001
+N:Demo;Alpha;;;Dr.
+FN:Dr. Alpha Demo
+ORG:Example Community Clinic
+TITLE:Primary Care Physician
+EMAIL:alpha.demo@example.org
+TEL:+1-555-0110
+ADR:;;100 Demo St;Sampleton;XX;00000;US
+NOTE:Synthetic contact for vCard importer testing
+END:VCARD
+BEGIN:VCARD
+VERSION:4.0
+UID:urn:uuid:00000000-0000-4000-8000-000000000002
+N:Demo;Beta;;;
+FN:Nurse Beta Demo
+ORG:Example Community Clinic
+TITLE:Triage Coordinator
+EMAIL:beta.demo@example.org
+TEL:+1-555-0111
+END:VCARD
+BEGIN:VCARD
+VERSION:3.0
+UID:urn:uuid:00000000-0000-4000-8000-000000000003
+N:Demo;Gamma;;;
+FN:Gamma Demo
+ORG:Example Lab Annex
+TITLE:Lab Director
+EMAIL:gamma.demo@example.org
+TEL:+1-555-0112
+URL:https://example.org/lab
+END:VCARD

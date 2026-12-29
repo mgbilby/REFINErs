@@ -477,8 +477,9 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host stubs validate then report unavailable
     #[test]
-    fn host_stubs_validate_then_report_unavailable() {
+    fn host_stubs_vld_then_report_unavailable() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -570,8 +571,9 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host opfs stubs validate then report unavailable
     #[test]
-    fn host_opfs_stubs_validate_then_report_unavailable() {
+    fn host_opfs_stubs_vld_then_report() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

@@ -75,7 +75,9 @@
 //! - [`Distance::distance`] returns 0.0 for identical inputs and
 //!   values in [0, 1]: Levenshtein is the normalized edit distance
 //!   (`1 - strsim::normalized_levenshtein`), JaroWinkler and
-//!   SorensenDice are `1 - similarity`. SorensenDice needs inputs of
+//!   SorensenDice are `1 - similarity`, and Ppm is the bounded order-6
+//!   PPM-C symmetric Normalized Compression Distance ([`ppm_distance`]).
+//!   SorensenDice needs inputs of
 //!   length >= 2 to discriminate (strsim returns 0 similarity for
 //!   shorter unequal inputs) and ignores whitespace (strsim behavior).
 //!
@@ -86,7 +88,9 @@
 //! by processed value (identical values link at distance 0 and are
 //! unioned directly, so only distinct values enter the pairwise
 //! loop), the Levenshtein path uses an exact length pre-filter plus a
-//! banded DP with early abandon over a reusable workspace, and chars
+//! banded DP with early abandon over a reusable workspace, the PPM
+//! path precomputes each distinct value's self-compressed bit length
+//! once and reuses a single `PpmModel` arena across pairs, and chars
 //! are precomputed once per distinct value. All optimizations are
 //! exact — they only skip work whose outcome is already determined —
 //! pinned by the differential test `knn_optimized_matches_reference`
@@ -122,25 +126,20 @@
 //!   source (dual attribution MIT kakserpom + BSD-3-Clause Lawrence
 //!   Philips 2010, see THIRD-PARTY-NOTICES).
 //!
+//! # PPM distance note
+//!
+//! - [`Distance::Ppm`] (and standalone [`ppm_compressed_len`],
+//!   [`ppm_distance`], and [`cluster_column_ppm`]) provide a pure-Rust,
+//!   bounded order-6 PPM-C (Method C escape with exclusion) code-length
+//!   estimator and symmetric Normalized Compression Distance
+//!   `clamp((0.5 * (C(ab) + C(ba)) - min(C(a), C(b))) / max(C(a), C(b)), 0, 1)`.
+//!   Inputs are capped per side and node count is bounded for WASM safety.
+//!   Unlike OpenRefine/Vicino's `PPMDistance` (order-8 `arithcode-1.2`
+//!   byte lengths with unbounded formula `10 * ((d2(x,y)+d2(y,x))/(d2(x,x)+d2(y,y)) - 1)`),
+//!   this implementation is normalized to `[0, 1]`.
+//!
 //! # Deferred (documented)
 //!
-//! - PPM distance (SIMILE Vicino): deferred. OpenRefine wraps
-//!   Vicino's `PPMDistance` (`VicinoDistance`): `d(x,y) =
-//!   10 * ((d2(x,y) + d2(y,x)) / (d2(x,x) + d2(y,y)) - 1)` where
-//!   `d2(x,y)` is the byte length of the order-8 PPM arithmetic
-//!   coding of `x+y` (the `com.colloquial.arithcode` library,
-//!   arithcode-1.2: `PPMModel`/`PPMNode` context modeling plus a
-//!   bit-exact `ArithEncoder`, ~1,500 lines of Java). Two blockers:
-//!   (a) the arithmetic coder must reproduce Java's exact compressed
-//!   byte lengths (int-overflow and rounding semantics), and no
-//!   known-answer vectors exist upstream (Vicino ships no tests;
-//!   OpenRefine's `DistanceTests` does not cover PPM), so the port
-//!   cannot be validated without a JVM reference run; (b) `d()` is
-//!   0 for identical inputs but NOT bounded to [0, 1], unlike the
-//!   [`Distance`] contract, so it needs a separate API or a
-//!   documented normalization decision. Should land as its own
-//!   change with build verification and vectors generated from a
-//!   JVM reference run.
 //! - Custom user-defined keyer/distance functions (GREL-based):
 //!   a later phase, once expression evaluation can call back into
 //!   clustering.
@@ -148,7 +147,10 @@
 use crate::error::RefineError;
 use crate::grid::Grid;
 use crate::value::CellValue;
+use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::fmt::Write;
 
 /// A key-collision keyer: maps a value to a collision key; values
 /// with equal keys form a cluster.
@@ -242,7 +244,8 @@ impl Keyer {
 }
 
 /// A string distance for nearest-neighbor clustering, wrapping
-/// `strsim`. [`Distance::distance`] returns 0.0 for identical inputs.
+/// `strsim` plus bounded order-6 PPM-C compression distance.
+/// [`Distance::distance`] returns 0.0 for identical inputs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Distance {
     /// Normalized Levenshtein edit distance.
@@ -251,18 +254,29 @@ pub enum Distance {
     JaroWinkler,
     /// 1 - Sorensen-Dice similarity (bigram-based).
     SorensenDice,
+    /// Bounded order-6 PPM-C symmetric Normalized Compression Distance.
+    Ppm,
 }
 
 impl Distance {
-    /// Returns the distance between `a` and `b` in [0, 1]; 0.0 means
+    /// Returns the similarity between `a` and `b` in [0, 1]; 1.0 means
     /// identical inputs.
-    pub fn distance(&self, a: &str, b: &str) -> f64 {
-        let similarity = match self {
+    pub fn similarity(&self, a: &str, b: &str) -> f64 {
+        match self {
             Distance::Levenshtein => strsim::normalized_levenshtein(a, b),
             Distance::JaroWinkler => strsim::jaro_winkler(a, b),
             Distance::SorensenDice => strsim::sorensen_dice(a, b),
-        };
-        1.0 - similarity
+            Distance::Ppm => 1.0 - ppm_distance(a, b),
+        }
+    }
+
+    /// Returns the distance between `a` and `b` in [0, 1]; 0.0 means
+    /// identical inputs.
+    pub fn distance(&self, a: &str, b: &str) -> f64 {
+        match self {
+            Distance::Ppm => ppm_distance(a, b),
+            other => 1.0 - other.similarity(a, b),
+        }
     }
 }
 
@@ -306,7 +320,44 @@ pub fn cluster_column(
     col: usize,
     keyer: &Keyer,
 ) -> Result<Vec<Cluster>, RefineError> {
-    cluster_column_by(grid, col, &|value| keyer.key(value))
+    match keyer {
+        Keyer::Fingerprint => {
+            let mut norm_buf = String::with_capacity(32);
+            let mut toks: Vec<(usize, usize)> = Vec::with_capacity(8);
+            cluster_column_by_bytes(grid, col, &mut |val, buf| {
+                fingerprint_key_into(val, buf, &mut norm_buf, &mut toks);
+            })
+        }
+        Keyer::NGramFingerprint(n) => {
+            let n = (*n).max(1);
+            let mut strip_buf = String::with_capacity(32);
+            let mut bounds: Vec<usize> = Vec::with_capacity(32);
+            let mut grams: Vec<usize> = Vec::with_capacity(32);
+            let mut bg_grams: Vec<u16> = Vec::with_capacity(32);
+            cluster_column_by_bytes(grid, col, &mut |val, buf| {
+                ngram_key_into(val, n, buf, &mut strip_buf, &mut bounds, &mut grams, &mut bg_grams);
+            })
+        }
+        Keyer::Cologne => cluster_column_by_bytes(grid, col, &mut |val, buf| {
+            crate::phonetic::cologne_phonetic_bytes_into(val, buf);
+        }),
+        Keyer::DaitchMokotoff => cluster_column_by_bytes(grid, col, &mut |val, buf| {
+            let code = crate::phonetic::daitch_mokotoff_encode(val);
+            buf.clear();
+            buf.extend_from_slice(code.as_bytes());
+        }),
+        Keyer::BeiderMorse => cluster_column_by_bytes(grid, col, &mut |val, buf| {
+            let code = crate::beider_morse::beider_morse_encode(val);
+            buf.clear();
+            buf.extend_from_slice(code.as_bytes());
+        }),
+        Keyer::Metaphone3 => cluster_column_by_bytes(grid, col, &mut |val, buf| {
+            let mut encoder = metaphone3::Metaphone3::new();
+            let (primary, _alternate) = encoder.encode(val);
+            buf.clear();
+            buf.extend_from_slice(primary.as_bytes());
+        }),
+    }
 }
 
 /// Clusters a column by fingerprint key collision with a custom token
@@ -321,42 +372,309 @@ pub fn cluster_column_with_separator(
     col: usize,
     separator: char,
 ) -> Result<Vec<Cluster>, RefineError> {
-    cluster_column_by(grid, col, &|value| {
-        fingerprint_key_with_separator(value, separator)
+    cluster_column_by(grid, col, &|val| {
+        fingerprint_key_with_separator(val, separator)
     })
 }
 
-/// Shared grouping tail of the key-collision clusterers: groups
-/// non-blank cells by the key computed by `key_of`, then builds and
+/// Shared grouping tail of the key-collision clusterers: deduplicates
+/// non-blank cells by borrowed rendered text first, computes `key_of`
+/// once per unique raw value (instead of once per row), then builds and
 /// sorts the clusters (member count descending, then key ascending).
 fn cluster_column_by(
     grid: &Grid,
     col: usize,
     key_of: &dyn Fn(&str) -> String,
 ) -> Result<Vec<Cluster>, RefineError> {
+    cluster_column_by_bytes(grid, col, &mut |val, buf| {
+        buf.clear();
+        buf.extend_from_slice(key_of(val).as_bytes());
+    })
+}
+
+/// Inline byte capacity for [`CompactKey`] so `size_of::<CompactKey>()`
+/// stays 24 bytes on 64-bit (matching `String`) with zero `unsafe`.
+const COMPACT_KEY_INLINE_CAP: usize = 22;
+
+/// Short-string-optimized UTF-8 key stored inline for keys up to 22 bytes
+/// (covers virtually all Cologne codes, every 6-digit Daitch-Mokotoff code,
+/// most Metaphone3/Beider-Morse codes, and short fingerprints) so grouping
+/// incurs zero heap allocations per key.
+///
+/// Implements `Borrow<[u8]>` so byte-oriented keyers (`Cologne`) look up
+/// directly on their reusable `Vec<u8>` buffer without UTF-8 re-checks.
+#[derive(Clone, Debug)]
+enum CompactKey {
+    Inline {
+        len: u8,
+        buf: [u8; COMPACT_KEY_INLINE_CAP],
+    },
+    Heap(Box<str>),
+}
+
+impl CompactKey {
+    #[inline]
+    fn from_utf8_bytes(bytes: &[u8]) -> Self {
+        if bytes.len() <= COMPACT_KEY_INLINE_CAP {
+            let mut buf = [0u8; COMPACT_KEY_INLINE_CAP];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            let txt = std::str::from_utf8(bytes).expect("valid utf-8 key");
+            Self::Heap(Box::from(txt))
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..*len as usize],
+            Self::Heap(txt) => txt.as_bytes(),
+        }
+    }
+
+    #[inline]
+    fn into_string(self) -> String {
+        match self {
+            Self::Inline { len, buf } => std::str::from_utf8(&buf[..len as usize])
+                .expect("valid utf-8 key")
+                .to_string(),
+            Self::Heap(txt) => txt.into_string(),
+        }
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for CompactKey {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl PartialEq for CompactKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for CompactKey {}
+
+impl std::hash::Hash for CompactKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
+
+/// Buffer-reusing implementation behind [`cluster_column_by`]:
+/// - tracks row occurrences in a single flat `next_row` linked list
+///   (zero `Vec<usize>` heap allocation per unique raw value),
+/// - computes each collision key into a reusable `Vec<u8>` buffer and
+///   stores short keys inline via [`CompactKey`] (zero `String` heap
+///   allocation during grouping for codes <= 22 bytes),
+/// - chains unique raw values per cluster key in a single flat `entries`
+///   arena (zero `Vec` heap allocation per cluster key).
+fn cluster_column_by_bytes(
+    grid: &Grid,
+    col: usize,
+    key_of: &mut dyn FnMut(&str, &mut Vec<u8>),
+) -> Result<Vec<Cluster>, RefineError> {
     check_column(grid, col)?;
-    let mut groups: HashMap<String, Vec<(usize, String)>> = HashMap::new();
-    for (row_index, row) in grid.rows().iter().enumerate() {
-        let cell = row.get(col).expect("row width invariant");
-        if cell.is_blank() {
+    const NO_NEXT: usize = usize::MAX;
+    // Entry is `(first_row, last_row, cnt)` linked through `next_row`.
+    let rows = grid.rows();
+    let mut by_val: HashMap<Cow<'_, str>, (usize, usize, usize)> =
+        HashMap::with_capacity(rows.len().min(4096));
+    let mut next_row: Vec<usize> = Vec::new();
+    let mut num_buf = String::new();
+    if !rows.is_empty() {
+        next_row.resize(rows.len(), NO_NEXT);
+    }
+    let mut has_any = false;
+    for (row_idx, row) in rows.iter().enumerate() {
+        let val = row.get(col).expect("row width invariant").value();
+        if val.is_blank() {
             continue;
         }
-        let text = cell.value().to_string();
-        let key = key_of(&text);
-        groups.entry(key).or_default().push((row_index, text));
-    }
-    let mut clusters: Vec<Cluster> = groups
-        .into_iter()
-        .map(|(key, members)| {
-            let rep = representative(&members);
-            Cluster {
-                key,
-                members,
-                representative: rep,
+        has_any = true;
+        match val {
+            CellValue::Null => unreachable!("blank already skipped"),
+            CellValue::String(s) | CellValue::Date(s) | CellValue::Error(s) => {
+                match by_val.entry(Cow::Borrowed(s.as_str())) {
+                    Entry::Occupied(mut occ) => {
+                        let meta = occ.get_mut();
+                        next_row[meta.1] = row_idx;
+                        meta.1 = row_idx;
+                        meta.2 += 1;
+                    }
+                    Entry::Vacant(vac) => {
+                        vac.insert((row_idx, row_idx, 1));
+                    }
+                }
             }
-        })
-        .collect();
-    clusters.sort_by(|a, b| {
+            CellValue::Boolean(b) => {
+                let txt = if *b { "true" } else { "false" };
+                match by_val.entry(Cow::Borrowed(txt)) {
+                    Entry::Occupied(mut occ) => {
+                        let meta = occ.get_mut();
+                        next_row[meta.1] = row_idx;
+                        meta.1 = row_idx;
+                        meta.2 += 1;
+                    }
+                    Entry::Vacant(vac) => {
+                        vac.insert((row_idx, row_idx, 1));
+                    }
+                }
+            }
+            CellValue::Number(n) => {
+                num_buf.clear();
+                let _ = write!(&mut num_buf, "{n}");
+                if let Some(meta) = by_val.get_mut(num_buf.as_str()) {
+                    next_row[meta.1] = row_idx;
+                    meta.1 = row_idx;
+                    meta.2 += 1;
+                } else {
+                    by_val.insert(Cow::Owned(num_buf.clone()), (row_idx, row_idx, 1));
+                }
+            }
+        }
+    }
+    if !has_any {
+        return Ok(Vec::new());
+    }
+
+    struct RawEntry<'a> {
+        raw: Cow<'a, str>,
+        first_row: usize,
+        cnt: usize,
+        next_idx: usize,
+    }
+    struct GroupMeta {
+        head_idx: usize,
+        entry_cnt: usize,
+        total_members: usize,
+    }
+
+    let uniq_cnt = by_val.len();
+    let mut entries: Vec<RawEntry<'_>> = Vec::with_capacity(uniq_cnt);
+    let mut groups: HashMap<CompactKey, GroupMeta> =
+        HashMap::with_capacity((uniq_cnt / 4).max(16));
+    let mut key_buf: Vec<u8> = Vec::with_capacity(32);
+
+    for (raw, (first_row, _, cnt)) in by_val {
+        key_of(raw.as_ref(), &mut key_buf);
+        let entry_idx = entries.len();
+        if key_buf.len() <= COMPACT_KEY_INLINE_CAP {
+            match groups.entry(CompactKey::from_utf8_bytes(&key_buf)) {
+                Entry::Occupied(mut occ) => {
+                    let grp = occ.get_mut();
+                    let prev_head = grp.head_idx;
+                    grp.head_idx = entry_idx;
+                    grp.entry_cnt += 1;
+                    grp.total_members += cnt;
+                    entries.push(RawEntry {
+                        raw,
+                        first_row,
+                        cnt,
+                        next_idx: prev_head,
+                    });
+                }
+                Entry::Vacant(vac) => {
+                    entries.push(RawEntry {
+                        raw,
+                        first_row,
+                        cnt,
+                        next_idx: NO_NEXT,
+                    });
+                    vac.insert(GroupMeta {
+                        head_idx: entry_idx,
+                        entry_cnt: 1,
+                        total_members: cnt,
+                    });
+                }
+            }
+        } else if let Some(grp) = groups.get_mut(key_buf.as_slice()) {
+            let prev_head = grp.head_idx;
+            grp.head_idx = entry_idx;
+            grp.entry_cnt += 1;
+            grp.total_members += cnt;
+            entries.push(RawEntry {
+                raw,
+                first_row,
+                cnt,
+                next_idx: prev_head,
+            });
+        } else {
+            entries.push(RawEntry {
+                raw,
+                first_row,
+                cnt,
+                next_idx: NO_NEXT,
+            });
+            groups.insert(
+                CompactKey::from_utf8_bytes(&key_buf),
+                GroupMeta {
+                    head_idx: entry_idx,
+                    entry_cnt: 1,
+                    total_members: cnt,
+                },
+            );
+        }
+    }
+
+    let mut clusters: Vec<Cluster> = Vec::with_capacity(groups.len());
+    for (key, grp) in groups {
+        let mut members: Vec<(usize, String)> = Vec::with_capacity(grp.total_members);
+        let repr = if grp.entry_cnt == 1 {
+            // Single unique raw value: rows are already in ascending order.
+            let ent = &entries[grp.head_idx];
+            let raw_str = ent.raw.as_ref();
+            let mut row_idx = ent.first_row;
+            while row_idx != NO_NEXT {
+                members.push((row_idx, raw_str.to_string()));
+                row_idx = next_row[row_idx];
+            }
+            raw_str.to_string()
+        } else {
+            // Highest count wins; ties keep the earliest row. Because each
+            // row index appears at most once and rows are appended in
+            // ascending order, `first_row` is strictly unique across entries.
+            let mut best_cnt = 0usize;
+            let mut best_first_row = usize::MAX;
+            let mut best_raw: &str = "";
+            let mut cur_idx = grp.head_idx;
+            while cur_idx != NO_NEXT {
+                let ent = &entries[cur_idx];
+                let raw_str = ent.raw.as_ref();
+                if ent.cnt > best_cnt
+                    || (ent.cnt == best_cnt && ent.first_row < best_first_row)
+                {
+                    best_cnt = ent.cnt;
+                    best_first_row = ent.first_row;
+                    best_raw = raw_str;
+                }
+                let mut row_idx = ent.first_row;
+                while row_idx != NO_NEXT {
+                    members.push((row_idx, raw_str.to_string()));
+                    row_idx = next_row[row_idx];
+                }
+                cur_idx = ent.next_idx;
+            }
+            members.sort_unstable_by_key(|(row_idx, _)| *row_idx);
+            best_raw.to_string()
+        };
+
+        clusters.push(Cluster {
+            key: key.into_string(),
+            members,
+            representative: repr,
+        });
+    }
+    clusters.sort_unstable_by(|a, b| {
         b.members
             .len()
             .cmp(&a.members.len())
@@ -402,6 +720,7 @@ pub fn cluster_column_knn(
     // are unioned directly and only one representative per distinct
     // value enters the pairwise distance loop. On dirty columns this
     // removes 10-1000x of the pairs.
+    let mut ppm_model = PpmModel::new();
     let mut items: Vec<Item> = Vec::new();
     let mut values: Vec<KnnValue> = Vec::new();
     let mut by_processed: HashMap<String, usize> = HashMap::new();
@@ -424,10 +743,17 @@ pub fn cluster_column_knn(
                 // Char count and chars are precomputed once per
                 // distinct value (strsim re-counts per call).
                 let chars: Vec<char> = processed.chars().collect();
+                let ppm_self_bits = if matches!(distance, Distance::Ppm) {
+                    let capped = &processed.as_bytes()[..processed.len().min(PPM_MAX_INPUT_BYTES)];
+                    ppm_model.compressed_bits_pair(capped, &[])
+                } else {
+                    0.0
+                };
                 by_processed.insert(processed.clone(), index);
                 values.push(KnnValue {
                     processed,
                     chars,
+                    ppm_self_bits,
                     block,
                     members: Vec::new(),
                 });
@@ -491,8 +817,14 @@ pub fn cluster_column_knn(
         for a in 0..indices.len() {
             for b in (a + 1)..indices.len() {
                 let (va, vb) = (indices[a], indices[b]);
-                if knn_pair_links(distance, &values[va], &values[vb], max_distance, &mut workspace)
-                {
+                if knn_pair_links(
+                    distance,
+                    &values[va],
+                    &values[vb],
+                    max_distance,
+                    &mut workspace,
+                    &mut ppm_model,
+                ) {
                     let ra = find(&mut parent, values[va].members[0]);
                     let rb = find(&mut parent, values[vb].members[0]);
                     if ra != rb {
@@ -549,6 +881,8 @@ struct KnnValue {
     processed: String,
     /// The value's chars, precomputed once (strsim re-counts per call).
     chars: Vec<char>,
+    /// Precomputed PPM-C self-compressed bit length (0.0 for non-PPM).
+    ppm_self_bits: f64,
     /// The blocking key (first `block_size` chars, or "" when
     /// blocking is disabled).
     block: String,
@@ -684,15 +1018,18 @@ fn banded_levenshtein(a: &[char], b: &[char], k: usize, workspace: &mut LevWorks
 /// The Levenshtein path is exact versus the strsim path: the length
 /// pre-filter uses `lev >= |len a - len b|`, the banded DP is exact
 /// whenever the distance is `<= k`, and the final comparison
-/// replicates strsim's f64 expression bit-for-bit. JaroWinkler and
-/// SorensenDice have no exact cheap rejections, so they keep the
-/// strsim call (the dedupe still removes most pairs).
+/// replicates strsim's f64 expression bit-for-bit. The PPM path reuses
+/// each value's precomputed `ppm_self_bits` and the caller's reusable
+/// [`PpmModel`] arena so neither input is compressed redundantly.
+/// JaroWinkler and SorensenDice have no exact cheap rejections, so they
+/// keep the strsim call (the dedupe still removes most pairs).
 fn knn_pair_links(
     distance: &Distance,
     a: &KnnValue,
     b: &KnnValue,
     max_distance: f64,
     workspace: &mut LevWorkspace,
+    ppm_model: &mut PpmModel,
 ) -> bool {
     match distance {
         Distance::Levenshtein => {
@@ -708,8 +1045,498 @@ fn knn_pair_links(
             }
             normalized_levenshtein_distance(lev, max_len) <= max_distance
         }
+        Distance::Ppm => {
+            let ab = &a.processed.as_bytes()[..a.processed.len().min(PPM_MAX_INPUT_BYTES)];
+            let bb = &b.processed.as_bytes()[..b.processed.len().min(PPM_MAX_INPUT_BYTES)];
+            ppm_distance_precomputed(ppm_model, ab, a.ppm_self_bits, bb, b.ppm_self_bits)
+                <= max_distance
+        }
         other => other.distance(&a.processed, &b.processed) <= max_distance,
     }
+}
+
+// ----- PPM compression distance (standalone bounded API) -----
+
+/// Maximum context order for the byte-level PPM-C model.
+const PPM_MAX_ORDER: usize = 6;
+/// Maximum UTF-8 bytes read from each input string (bounds CPU/memory in WASM).
+const PPM_MAX_INPUT_BYTES: usize = 4096;
+/// Maximum trie nodes allocated per PPM coding pass (~1.6 MiB worst-case).
+const PPM_MAX_NODES: usize = 32_768;
+/// Arena sentinel representing an empty child or prediction list.
+const PPM_NONE: u32 = u32::MAX;
+
+/// Flat-arena edge walking backward to a longer (higher-order) context.
+struct PpmChild {
+    byte: u8,
+    node: u32,
+    next: u32,
+}
+
+/// Flat-arena next-byte prediction count inside one context node.
+struct PpmPred {
+    byte: u8,
+    count: u32,
+    next: u32,
+}
+
+/// One context node in the reversed byte-context trie.
+struct PpmNode {
+    child_head: u32,
+    pred_head: u32,
+    total: u32,
+    unique: u32,
+}
+
+/// Reusable 256-bit exclusion mask for PPM-C escape fallback.
+struct PpmExcl([u64; 4]);
+
+impl PpmExcl {
+    fn new() -> Self {
+        Self([0; 4])
+    }
+
+    #[inline]
+    fn is_set(&self, byte: u8) -> bool {
+        (self.0[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, byte: u8) -> bool {
+        let word = &mut self.0[(byte >> 6) as usize];
+        let bit = 1u64 << (byte & 63);
+        let was_unset = (*word & bit) == 0;
+        *word |= bit;
+        was_unset
+    }
+}
+
+/// Reusable arena-backed order-k PPM-C model (zero per-node heap allocs).
+struct PpmModel {
+    nodes: Vec<PpmNode>,
+    children: Vec<PpmChild>,
+    preds: Vec<PpmPred>,
+}
+
+impl PpmModel {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            children: Vec::new(),
+            preds: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.nodes.clear();
+        self.children.clear();
+        self.preds.clear();
+        self.nodes.push(PpmNode {
+            child_head: PPM_NONE,
+            pred_head: PPM_NONE,
+            total: 0,
+            unique: 0,
+        });
+    }
+
+    #[inline]
+    fn find_child(&self, node_idx: u32, byte: u8) -> Option<u32> {
+        let mut cur = self.nodes[node_idx as usize].child_head;
+        while cur != PPM_NONE {
+            let edge = &self.children[cur as usize];
+            if edge.byte == byte {
+                return Some(edge.node);
+            }
+            cur = edge.next;
+        }
+        None
+    }
+
+    #[inline]
+    fn get_or_create_child(&mut self, node_idx: u32, byte: u8) -> Option<u32> {
+        if let Some(child) = self.find_child(node_idx, byte) {
+            return Some(child);
+        }
+        if self.nodes.len() >= PPM_MAX_NODES {
+            return None;
+        }
+        let child_node = self.nodes.len() as u32;
+        self.nodes.push(PpmNode {
+            child_head: PPM_NONE,
+            pred_head: PPM_NONE,
+            total: 0,
+            unique: 0,
+        });
+        let edge_idx = self.children.len() as u32;
+        let next = self.nodes[node_idx as usize].child_head;
+        self.children.push(PpmChild {
+            byte,
+            node: child_node,
+            next,
+        });
+        self.nodes[node_idx as usize].child_head = edge_idx;
+        Some(child_node)
+    }
+
+    #[inline]
+    fn inc_pred(&mut self, node_idx: u32, byte: u8) {
+        let node = &self.nodes[node_idx as usize];
+        let mut cur = node.pred_head;
+        while cur != PPM_NONE {
+            let pred = &mut self.preds[cur as usize];
+            if pred.byte == byte {
+                pred.count = pred.count.saturating_add(1);
+                self.nodes[node_idx as usize].total =
+                    self.nodes[node_idx as usize].total.saturating_add(1);
+                return;
+            }
+            cur = pred.next;
+        }
+        let pred_idx = self.preds.len() as u32;
+        let next = self.nodes[node_idx as usize].pred_head;
+        self.preds.push(PpmPred {
+            byte,
+            count: 1,
+            next,
+        });
+        let node = &mut self.nodes[node_idx as usize];
+        node.pred_head = pred_idx;
+        node.total = node.total.saturating_add(1);
+        node.unique = node.unique.saturating_add(1);
+    }
+
+    /// Estimates ideal arithmetic-coded length in bits for the virtual
+    /// byte stream `a` concatenated with `b` (no allocation for concat).
+    fn compressed_bits_pair(&mut self, a: &[u8], b: &[u8]) -> f64 {
+        let total_len = a.len() + b.len();
+        if total_len == 0 {
+            return 0.0;
+        }
+        self.reset();
+        let mut bits = 0.0;
+        let mut ctx_nodes = [0u32; PPM_MAX_ORDER + 1];
+        let byte_at = |idx: usize| -> u8 {
+            if idx < a.len() {
+                a[idx]
+            } else {
+                b[idx - a.len()]
+            }
+        };
+
+        for i in 0..total_len {
+            let x = byte_at(i);
+            let max_order = i.min(PPM_MAX_ORDER);
+
+            // Walk backward from order 0 to collect existing contexts.
+            ctx_nodes[0] = 0;
+            let mut depth = 0usize;
+            let mut cur = 0u32;
+            for (d, slot) in ctx_nodes.iter_mut().enumerate().take(max_order + 1).skip(1) {
+                let prev_b = byte_at(i - d);
+                if let Some(child) = self.find_child(cur, prev_b) {
+                    cur = child;
+                    *slot = cur;
+                    depth = d;
+                } else {
+                    break;
+                }
+            }
+
+            // Encode `x` from highest existing order down to 0 with Method C + exclusion.
+            let mut excl = PpmExcl::new();
+            let mut excl_count = 0usize;
+            let mut matched = false;
+            for &node_idx in ctx_nodes[..=depth].iter().rev() {
+                let node = &self.nodes[node_idx as usize];
+                if node.unique == 0 {
+                    continue;
+                }
+                let (excl_total, excl_unique, x_count) = if excl_count == 0 {
+                    let mut xc = 0u32;
+                    let mut p_idx = node.pred_head;
+                    while p_idx != PPM_NONE {
+                        let p = &self.preds[p_idx as usize];
+                        if p.byte == x {
+                            xc = p.count;
+                            break;
+                        }
+                        p_idx = p.next;
+                    }
+                    (node.total as u64, node.unique as u64, xc as u64)
+                } else {
+                    let mut tot = 0u64;
+                    let mut uniq = 0u64;
+                    let mut xc = 0u64;
+                    let mut p_idx = node.pred_head;
+                    while p_idx != PPM_NONE {
+                        let p = &self.preds[p_idx as usize];
+                        if !excl.is_set(p.byte) {
+                            tot += p.count as u64;
+                            uniq += 1;
+                            if p.byte == x {
+                                xc = p.count as u64;
+                            }
+                        }
+                        p_idx = p.next;
+                    }
+                    (tot, uniq, xc)
+                };
+
+                if excl_unique == 0 {
+                    continue;
+                }
+                let denom = (excl_total + excl_unique) as f64;
+                if x_count > 0 {
+                    bits += (denom / x_count as f64).log2();
+                    matched = true;
+                    break;
+                }
+                bits += (denom / excl_unique as f64).log2();
+                let mut p_idx = node.pred_head;
+                while p_idx != PPM_NONE {
+                    let p = &self.preds[p_idx as usize];
+                    if excl.set(p.byte) {
+                        excl_count += 1;
+                    }
+                    p_idx = p.next;
+                }
+            }
+            if !matched {
+                // Order -1 uniform fallback over remaining unexcluded bytes.
+                let remaining = (256usize.saturating_sub(excl_count)).max(1);
+                bits += (remaining as f64).log2();
+            }
+
+            // Update order 0..=max_order contexts, stopping growth at PPM_MAX_NODES.
+            self.inc_pred(0, x);
+            let mut upd_cur = 0u32;
+            for (d, &existing) in ctx_nodes.iter().enumerate().take(max_order + 1).skip(1) {
+                if d <= depth {
+                    upd_cur = existing;
+                } else {
+                    let prev_b = byte_at(i - d);
+                    match self.get_or_create_child(upd_cur, prev_b) {
+                        Some(child) => upd_cur = child,
+                        None => break,
+                    }
+                }
+                self.inc_pred(upd_cur, x);
+            }
+        }
+        bits
+    }
+}
+
+/// Estimates the PPM-C compressed length of `s` in bytes using a bounded
+/// byte-level order-6 model (`PPM_MAX_INPUT_BYTES` cap, `PPM_MAX_NODES` cap).
+///
+/// Returns `0.0` for the empty string and a strictly positive finite value
+/// for any non-empty UTF-8 string. Pure Rust and `wasm32`-clean.
+pub fn ppm_compressed_len(s: &str) -> f64 {
+    let bytes = &s.as_bytes()[..s.len().min(PPM_MAX_INPUT_BYTES)];
+    let mut model = PpmModel::new();
+    model.compressed_bits_pair(bytes, &[]) / 8.0
+}
+
+/// Computes symmetric Normalized Compression Distance (NCD) between `a`
+/// and `b` using the bounded order-6 PPM-C estimator:
+///
+/// `clamp((0.5 * (C(ab) + C(ba)) - min(C(a), C(b))) / max(C(a), C(b)), 0.0, 1.0)`
+///
+/// Returns `0.0` for equal inputs (including `("", "")`), `1.0` when only
+/// one input is empty, and is symmetric, deterministic, UTF-8 safe, and
+/// bounded in `[0.0, 1.0]`.
+pub fn ppm_distance(a: &str, b: &str) -> f64 {
+    let mut model = PpmModel::new();
+    let ab = &a.as_bytes()[..a.len().min(PPM_MAX_INPUT_BYTES)];
+    let bb = &b.as_bytes()[..b.len().min(PPM_MAX_INPUT_BYTES)];
+    if ab == bb {
+        return 0.0;
+    }
+    let ca = model.compressed_bits_pair(ab, &[]);
+    let cb = model.compressed_bits_pair(bb, &[]);
+    ppm_distance_precomputed(&mut model, ab, ca, bb, cb)
+}
+
+fn ppm_distance_precomputed(
+    model: &mut PpmModel,
+    ab: &[u8],
+    ca: f64,
+    bb: &[u8],
+    cb: f64,
+) -> f64 {
+    if ab == bb {
+        return 0.0;
+    }
+    let c_min = ca.min(cb);
+    let c_max = ca.max(cb);
+    if c_max <= 0.0 {
+        return 0.0;
+    }
+    let cab = model.compressed_bits_pair(ab, bb);
+    let cba = model.compressed_bits_pair(bb, ab);
+    let ncd = (0.5 * (cab + cba) - c_min) / c_max;
+    ncd.clamp(0.0, 1.0)
+}
+
+/// Clusters a column using symmetric PPM Normalized Compression Distance
+/// ([`ppm_distance`]) with the same preprocessing, prefix blocking,
+/// union-find transitive merging, and sorting as [`cluster_column_knn`].
+///
+/// `block_chars == 0` disables blocking. Blank cells are skipped. Only
+/// clusters with at least two members are returned, sorted by member count
+/// descending then representative ascending.
+pub fn cluster_column_ppm(
+    grid: &Grid,
+    col: usize,
+    max_dist: f64,
+    block_chars: usize,
+) -> Result<Vec<Cluster>, RefineError> {
+    check_column(grid, col)?;
+    if max_dist < 0.0 {
+        return Ok(Vec::new());
+    }
+
+    struct Item {
+        row: usize,
+        original: String,
+    }
+    struct PpmValue {
+        processed: String,
+        self_bits: f64,
+        block: String,
+        members: Vec<usize>,
+    }
+
+    let mut model = PpmModel::new();
+    let mut items: Vec<Item> = Vec::new();
+    let mut values: Vec<PpmValue> = Vec::new();
+    let mut by_processed: HashMap<String, usize> = HashMap::new();
+    for (row_index, row) in grid.rows().iter().enumerate() {
+        let cell = row.get(col).expect("row width invariant");
+        if cell.is_blank() {
+            continue;
+        }
+        let original = cell.value().to_string();
+        let processed = preprocess(&original);
+        let value_index = match by_processed.get(processed.as_str()) {
+            Some(&index) => index,
+            None => {
+                let index = values.len();
+                let block: String = if block_chars == 0 {
+                    String::new()
+                } else {
+                    processed.chars().take(block_chars).collect()
+                };
+                let capped = &processed.as_bytes()[..processed.len().min(PPM_MAX_INPUT_BYTES)];
+                let self_bits = model.compressed_bits_pair(capped, &[]);
+                by_processed.insert(processed.clone(), index);
+                values.push(PpmValue {
+                    processed,
+                    self_bits,
+                    block,
+                    members: Vec::new(),
+                });
+                index
+            }
+        };
+        values[value_index].members.push(items.len());
+        items.push(Item {
+            row: row_index,
+            original,
+        });
+    }
+
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        let mut root = x;
+        while parent[root] != root {
+            root = parent[root];
+        }
+        let mut cur = x;
+        while parent[cur] != root {
+            let next = parent[cur];
+            parent[cur] = root;
+            cur = next;
+        }
+        root
+    }
+
+    let n = items.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+
+    // Gate on `max_dist >= 0.0` so NaN links nothing (matching kNN).
+    if max_dist >= 0.0 {
+        for value in &values {
+            for &member in value.members.iter().skip(1) {
+                let ra = find(&mut parent, value.members[0]);
+                let rb = find(&mut parent, member);
+                if ra != rb {
+                    parent[ra] = rb;
+                }
+            }
+        }
+    }
+
+    let mut blocks: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, value) in values.iter().enumerate() {
+        blocks.entry(value.block.as_str()).or_default().push(index);
+    }
+    for indices in blocks.values() {
+        for a in 0..indices.len() {
+            for b in (a + 1)..indices.len() {
+                let (va, vb) = (indices[a], indices[b]);
+                let ab = &values[va].processed.as_bytes()
+                    [..values[va].processed.len().min(PPM_MAX_INPUT_BYTES)];
+                let bb = &values[vb].processed.as_bytes()
+                    [..values[vb].processed.len().min(PPM_MAX_INPUT_BYTES)];
+                let dist = ppm_distance_precomputed(
+                    &mut model,
+                    ab,
+                    values[va].self_bits,
+                    bb,
+                    values[vb].self_bits,
+                );
+                if dist <= max_dist {
+                    let ra = find(&mut parent, values[va].members[0]);
+                    let rb = find(&mut parent, values[vb].members[0]);
+                    if ra != rb {
+                        parent[ra] = rb;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let root = find(&mut parent, i);
+        components.entry(root).or_default().push(i);
+    }
+
+    let mut clusters: Vec<Cluster> = Vec::new();
+    for indices in components.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let mut members: Vec<(usize, String)> = indices
+            .iter()
+            .map(|&i| (items[i].row, items[i].original.clone()))
+            .collect();
+        members.sort_by_key(|(row, _)| *row);
+        let rep = representative(&members);
+        clusters.push(Cluster {
+            key: rep.clone(),
+            members,
+            representative: rep,
+        });
+    }
+    clusters.sort_by(|a, b| {
+        b.members
+            .len()
+            .cmp(&a.members.len())
+            .then_with(|| a.representative.cmp(&b.representative))
+    });
+    Ok(clusters)
 }
 
 /// One cell reference in a multi-column cluster (#2074).
@@ -886,13 +1713,93 @@ fn representative(members: &[(usize, String)]) -> String {
 /// punctuation/control -> ASCII-fold -> split on whitespace -> sort +
 /// dedupe tokens -> join with single spaces.
 fn fingerprint_key(value: &str) -> String {
-    let lowered = value.trim().to_lowercase();
-    let stripped = strip_punct_control(&lowered);
-    let folded = fold_ascii(&stripped);
-    let mut tokens: Vec<&str> = folded.split_whitespace().collect();
-    tokens.sort_unstable();
-    tokens.dedup();
-    tokens.join(" ")
+    let mut out = Vec::with_capacity(value.len());
+    let mut norm_buf = String::with_capacity(value.len());
+    let mut toks = Vec::new();
+    fingerprint_key_into(value, &mut out, &mut norm_buf, &mut toks);
+    String::from_utf8(out).expect("valid utf-8 fingerprint")
+}
+
+/// Buffer-reusing counterpart of [`fingerprint_key`]: writes the collision
+/// key bytes into `out` (cleared first) using reusable `norm_buf` and `toks`
+/// buffers so clustering performs zero per-value heap allocations on ASCII.
+fn fingerprint_key_into(
+    val: &str,
+    out: &mut Vec<u8>,
+    norm_buf: &mut String,
+    toks: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    norm_buf.clear();
+    toks.clear();
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut all_ascii = true;
+    for b in trimmed.bytes() {
+        if b < 0x80 {
+            let lc = b.to_ascii_lowercase();
+            // Include vertical tab '\x0b' so ASCII matches char::is_whitespace.
+            if lc.is_ascii_alphanumeric() || lc.is_ascii_whitespace() || lc == 0x0b {
+                norm_buf.push(lc as char);
+            }
+        } else {
+            all_ascii = false;
+            break;
+        }
+    }
+    if all_ascii {
+        let nb = norm_buf.as_bytes();
+        let mut i = 0;
+        while i < nb.len() {
+            while i < nb.len() && (nb[i].is_ascii_whitespace() || nb[i] == 0x0b) {
+                i += 1;
+            }
+            let start = i;
+            while i < nb.len() && !(nb[i].is_ascii_whitespace() || nb[i] == 0x0b) {
+                i += 1;
+            }
+            if start < i {
+                toks.push((start, i));
+            }
+        }
+    } else {
+        // Call str::to_lowercase so context-sensitive Unicode mappings
+        // (e.g. Greek final sigma) remain exact, then fuse strip + fold.
+        let lowered = trimmed.to_lowercase();
+        strip_and_fold_into(&lowered, norm_buf);
+        let mut start: Option<usize> = None;
+        for (idx, ch) in norm_buf.char_indices() {
+            if ch.is_whitespace() {
+                if let Some(s) = start.take() {
+                    toks.push((s, idx));
+                }
+            } else if start.is_none() {
+                start = Some(idx);
+            }
+        }
+        if let Some(s) = start {
+            toks.push((s, norm_buf.len()));
+        }
+    }
+    if toks.is_empty() {
+        return;
+    }
+    let nb = norm_buf.as_bytes();
+    if toks.len() == 1 {
+        let (s, e) = toks[0];
+        out.extend_from_slice(&nb[s..e]);
+        return;
+    }
+    toks.sort_unstable_by(|&(a0, a1), &(b0, b1)| nb[a0..a1].cmp(&nb[b0..b1]));
+    toks.dedup_by(|&mut (a0, a1), &mut (b0, b1)| nb[a0..a1] == nb[b0..b1]);
+    for (i, &(s, e)) in toks.iter().enumerate() {
+        if i > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(&nb[s..e]);
+    }
 }
 
 /// The fingerprint key with a custom token separator (#3392).
@@ -916,10 +1823,10 @@ fn fingerprint_key(value: &str) -> String {
 pub fn fingerprint_key_with_separator(value: &str, separator: char) -> String {
     let lowered = value.trim().to_lowercase();
     let mut tokens: Vec<String> = Vec::new();
+    let mut buf = String::new();
     for token in lowered.split(separator) {
-        let stripped = strip_punct_control(token);
-        let folded = fold_ascii(&stripped);
-        let trimmed = folded.trim();
+        strip_and_fold_into(token, &mut buf);
+        let trimmed = buf.trim();
         if !trimmed.is_empty() {
             tokens.push(trimmed.to_string());
         }
@@ -929,31 +1836,155 @@ pub fn fingerprint_key_with_separator(value: &str, separator: char) -> String {
     tokens.join(" ")
 }
 
+/// Fuses punctuation/control stripping and ASCII folding into a single
+/// pass writing into `out` (reused across tokens to avoid allocations).
+fn strip_and_fold_into(s: &str, out: &mut String) {
+    out.clear();
+    out.reserve(s.len());
+    for c in s.chars() {
+        if c.is_alphanumeric() || c.is_whitespace() {
+            match fold_char(c) {
+                Some(replacement) => out.push_str(replacement),
+                None => out.push(c),
+            }
+        }
+    }
+}
+
+/// Appends ASCII-folded UTF-8 bytes of `s` into `out` without allocating.
+#[inline]
+fn fold_ascii_bytes_into(s: &str, out: &mut Vec<u8>) {
+    let mut tmp = [0u8; 4];
+    for ch in s.chars() {
+        match fold_char(ch) {
+            Some(repl) => out.extend_from_slice(repl.as_bytes()),
+            None => out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes()),
+        }
+    }
+}
+
 /// N-gram fingerprint pipeline: lowercase -> remove all
 /// non-alphanumerics (including whitespace) -> n-grams over chars ->
 /// sort + dedupe -> concatenate -> ASCII-fold (last, per OpenRefine's
 /// documented order). `n` must be >= 1 (callers clamp).
 fn ngram_key(value: &str, n: usize) -> String {
-    let lowered = value.to_lowercase();
-    let stripped: String = lowered.chars().filter(|c| c.is_alphanumeric()).collect();
-    let chars: Vec<char> = stripped.chars().collect();
-    let mut grams: Vec<String> = Vec::new();
-    if n > chars.len() {
-        // #6839: strings shorter than the gram size still cluster —
-        // fall back to the whole string as its own single gram
-        // instead of an empty key (an empty key made ALL short
-        // strings collide with each other in one false cluster).
-        // An empty stripped string yields an empty gram, hence an
-        // empty key, exactly as before.
-        grams.push(stripped.clone());
-    } else {
-        for i in 0..=(chars.len() - n) {
-            grams.push(chars[i..i + n].iter().collect());
+    let mut out = Vec::with_capacity(value.len() * n.min(2));
+    let mut strip_buf = String::with_capacity(value.len());
+    let mut bounds = Vec::new();
+    let mut grams = Vec::new();
+    let mut bg_grams = Vec::new();
+    ngram_key_into(
+        value,
+        n,
+        &mut out,
+        &mut strip_buf,
+        &mut bounds,
+        &mut grams,
+        &mut bg_grams,
+    );
+    String::from_utf8(out).expect("valid utf-8 ngram key")
+}
+
+/// Buffer-reusing counterpart of [`ngram_key`]: eliminates per-gram `String`
+/// heap allocations, uses a single-pass ASCII fast path (packing `n == 2`
+/// bigrams as big-endian `u16` for cache-local sorting), and fuses final
+/// ASCII folding directly into `out`.
+fn ngram_key_into(
+    val: &str,
+    n: usize,
+    out: &mut Vec<u8>,
+    strip_buf: &mut String,
+    bounds: &mut Vec<usize>,
+    grams: &mut Vec<usize>,
+    bg_grams: &mut Vec<u16>,
+) {
+    out.clear();
+    strip_buf.clear();
+    bounds.clear();
+    grams.clear();
+    bg_grams.clear();
+    if val.is_empty() {
+        return;
+    }
+    let mut all_ascii = true;
+    for b in val.bytes() {
+        if b < 0x80 {
+            if b.is_ascii_alphanumeric() {
+                strip_buf.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            all_ascii = false;
+            break;
         }
     }
-    grams.sort_unstable();
-    grams.dedup();
-    fold_ascii(&grams.concat())
+    if all_ascii {
+        let sb = strip_buf.as_bytes();
+        let len = sb.len();
+        if len == 0 {
+            return;
+        }
+        // #6839: strings shorter than n fall back to the whole string as one
+        // gram; when len == n there is likewise a single gram covering all bytes.
+        if n >= len {
+            out.extend_from_slice(sb);
+            return;
+        }
+        if n == 2 {
+            bg_grams.reserve(len - 1);
+            for i in 0..=(len - 2) {
+                bg_grams.push(u16::from_be_bytes([sb[i], sb[i + 1]]));
+            }
+            bg_grams.sort_unstable();
+            bg_grams.dedup();
+            out.reserve(bg_grams.len() * 2);
+            for &g in bg_grams.iter() {
+                out.extend_from_slice(&g.to_be_bytes());
+            }
+            return;
+        }
+        let gram_cnt = len - n + 1;
+        grams.reserve(gram_cnt);
+        grams.extend(0..gram_cnt);
+        grams.sort_unstable_by(|&a, &b| sb[a..a + n].cmp(&sb[b..b + n]));
+        grams.dedup_by(|&mut a, &mut b| sb[a..a + n] == sb[b..b + n]);
+        out.reserve(grams.len() * n);
+        for &start in grams.iter() {
+            out.extend_from_slice(&sb[start..start + n]);
+        }
+        return;
+    }
+    // Unicode fallback: full str::to_lowercase() preserves context-sensitive
+    // mappings; store char byte offsets so grams are sorted without allocating.
+    let lowered = val.to_lowercase();
+    strip_buf.clear();
+    for ch in lowered.chars() {
+        if ch.is_alphanumeric() {
+            bounds.push(strip_buf.len());
+            strip_buf.push(ch);
+        }
+    }
+    let char_cnt = bounds.len();
+    if char_cnt == 0 {
+        return;
+    }
+    bounds.push(strip_buf.len());
+    if n >= char_cnt {
+        fold_ascii_bytes_into(strip_buf, out);
+        return;
+    }
+    let sb = strip_buf.as_bytes();
+    let gram_cnt = char_cnt - n + 1;
+    grams.reserve(gram_cnt);
+    grams.extend(0..gram_cnt);
+    grams.sort_unstable_by(|&a, &b| {
+        sb[bounds[a]..bounds[a + n]].cmp(&sb[bounds[b]..bounds[b + n]])
+    });
+    grams.dedup_by(|&mut a, &mut b| {
+        sb[bounds[a]..bounds[a + n]] == sb[bounds[b]..bounds[b + n]]
+    });
+    for &start in grams.iter() {
+        fold_ascii_bytes_into(&strip_buf[bounds[start]..bounds[start + n]], out);
+    }
 }
 
 /// kNN preprocessing: trim -> remove punctuation/control -> collapse
@@ -972,19 +2003,6 @@ fn strip_punct_control(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
         .collect()
-}
-
-/// Folds common extended Western (Latin) characters to ASCII using
-/// the table in [`fold_char`]; other characters pass through.
-fn fold_ascii(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match fold_char(c) {
-            Some(replacement) => out.push_str(replacement),
-            None => out.push(c),
-        }
-    }
-    out
 }
 
 /// The ASCII-folding table for common extended Western characters.
@@ -1451,6 +2469,7 @@ mod tests {
             Distance::Levenshtein,
             Distance::JaroWinkler,
             Distance::SorensenDice,
+            Distance::Ppm,
         ] {
             assert_eq!(distance.distance("abc", "abc"), 0.0);
             assert_eq!(distance.distance("", ""), 0.0);
@@ -1799,6 +2818,7 @@ mod tests {
             Distance::Levenshtein,
             Distance::JaroWinkler,
             Distance::SorensenDice,
+            Distance::Ppm,
         ] {
             for max_distance in [0.0, 0.05, 0.2, 0.34, 0.5, 0.75, 1.0, -0.1, f64::NAN] {
                 for block_size in [0, 1, 2, 4, 100] {
@@ -2011,5 +3031,278 @@ mod tests {
             merge_cluster_edits(&grid, 0, &bad_row).unwrap_err(),
             RefineError::RowIndexOutOfBounds { index: 5, len: 2 }
         ));
+    }
+
+    // CompactKey stores <=22 bytes inline, spills >=23 bytes to Heap, matches [u8] Hash.
+    #[test]
+    fn compact_key_inline_and_heap_roundtrip() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<CompactKey>(), 24);
+
+        let short_k = CompactKey::from_utf8_bytes(b"657");
+        assert!(matches!(short_k, CompactKey::Inline { .. }));
+        assert_eq!(short_k.as_bytes(), b"657");
+        assert_eq!(short_k.into_string(), "657");
+
+        let exact_bytes = [b'4'; COMPACT_KEY_INLINE_CAP];
+        let exact_k = CompactKey::from_utf8_bytes(&exact_bytes);
+        assert!(matches!(exact_k, CompactKey::Inline { .. }));
+        assert_eq!(exact_k.as_bytes(), &exact_bytes);
+
+        let long_bytes = [b'8'; COMPACT_KEY_INLINE_CAP + 1];
+        let long_k = CompactKey::from_utf8_bytes(&long_bytes);
+        assert!(matches!(long_k, CompactKey::Heap(_)));
+        assert_eq!(long_k.as_bytes(), &long_bytes);
+
+        let mut map: HashMap<CompactKey, usize> = HashMap::new();
+        map.insert(exact_k, 1);
+        map.insert(long_k, 2);
+        assert_eq!(map.get(exact_bytes.as_slice()), Some(&1));
+        assert_eq!(map.get(long_bytes.as_slice()), Some(&2));
+    }
+
+    // Cologne clustering handles ties, >22-byte keys, Unicode, and mixed cell types.
+    #[test]
+    fn cologne_cluster_handles_long_and_ties() {
+        let long_a = "bergisch-gladbach-muenchen-dresden-bremen-leipzig-hamburg";
+        let long_b = "Bergisch Gladbach Muenchen Dresden Bremen Leipzig Hamburg";
+        let long_key = Keyer::Cologne.key(long_a);
+        assert!(long_key.len() > COMPACT_KEY_INLINE_CAP);
+        assert_eq!(long_key, Keyer::Cologne.key(long_b));
+
+        let grid = grid_with(
+            "name",
+            vec![
+                CellValue::string("Maier"),
+                CellValue::string("Meyer"),
+                CellValue::string("Meier"),
+                CellValue::string("Meyer"),
+                CellValue::Null,
+                CellValue::string(""),
+                CellValue::string(long_a),
+                CellValue::string(long_b),
+                CellValue::string("Müller"),
+                CellValue::string("Muller"),
+                CellValue::number(42.0),
+                CellValue::boolean(true),
+            ],
+        );
+        let clusters = cluster_column(&grid, 0, &Keyer::Cologne).unwrap();
+        let c67 = clusters.iter().find(|c| c.key == "67").unwrap();
+        assert_eq!(c67.members.len(), 4);
+        assert_eq!(c67.representative, "Meyer");
+        assert_eq!(
+            c67.members,
+            vec![
+                (0, "Maier".to_string()),
+                (1, "Meyer".to_string()),
+                (2, "Meier".to_string()),
+                (3, "Meyer".to_string()),
+            ]
+        );
+        // Tie (1 vs 1) picks earliest row.
+        let c_long = clusters.iter().find(|c| c.key == long_key).unwrap();
+        assert_eq!(c_long.members.len(), 2);
+        assert_eq!(c_long.representative, long_a);
+        let c_mull = clusters.iter().find(|c| c.key == "657").unwrap();
+        assert_eq!(c_mull.members.len(), 2);
+        assert_eq!(c_mull.representative, "Müller");
+        // Non-blank non-strings still participate via Display text.
+        assert!(clusters.iter().any(|c| c.members == vec![(10, "42".to_string())]));
+        assert!(clusters.iter().any(|c| c.members == vec![(11, "true".to_string())]));
+    }
+
+    // Buffer-reusing fp/ngram keyers match ASCII, vtab, n=2/3, and Unicode rules.
+    #[test]
+    fn keyers_buf_reuse_ascii_and_unicode() {
+        let g = grid_with(
+            "name",
+            strings(&[
+                "Cruise,\x0bTom",
+                "Tom Cruise",
+                "Émile Zola",
+                "emile zola!",
+                "Paris",
+                "Sìrap",
+                "banana",
+                "BANANA",
+                "a",
+                "ab",
+            ]),
+        );
+        let fp = cluster_column(&g, 0, &Keyer::Fingerprint).unwrap();
+        let fp_ct = fp.iter().find(|c| c.key == "cruise tom").unwrap();
+        assert_eq!(fp_ct.members.len(), 2);
+        let fp_ez = fp.iter().find(|c| c.key == "emile zola").unwrap();
+        assert_eq!(fp_ez.members.len(), 2);
+
+        let ng2 = cluster_column(&g, 0, &Keyer::NGramFingerprint(2)).unwrap();
+        let ng_ban = ng2.iter().find(|c| c.key == "anbana").unwrap();
+        assert_eq!(ng_ban.members.len(), 2);
+        assert!(ng2.iter().any(|c| c.key == "arispari"));
+        assert!(ng2.iter().any(|c| c.key == "a"));
+        assert!(ng2.iter().any(|c| c.key == "ab"));
+
+        let ng3 = cluster_column(&g, 0, &Keyer::NGramFingerprint(3)).unwrap();
+        assert!(ng3.iter().any(|c| c.key == "anabannan"));
+        assert_eq!(Keyer::NGramFingerprint(2).key("café"), "afcafe");
+        assert_eq!(Keyer::NGramFingerprint(3).key("Paris"), "ariparris");
+    }
+
+    // ----- PPM compression distance ----------------------------------------
+
+    // Empty input has 0 length; repetitive text compresses better than varied text.
+    #[test]
+    fn ppm_len_empty_and_compressible() {
+        assert_eq!(ppm_compressed_len(""), 0.0);
+        let rep = "abababababababababababababababab";
+        let mix = "a1b2c3d4e5f6g7h8i9j0kLmNoPqRsTuV";
+        let l_rep = ppm_compressed_len(rep);
+        let l_mix = ppm_compressed_len(mix);
+        assert!(l_rep > 0.0 && l_mix > 0.0);
+        assert!(l_rep < l_mix, "expected {l_rep} < {l_mix}");
+        assert!((ppm_compressed_len("a") - 1.0).abs() < 1e-9);
+    }
+
+    // Identical strings give distance 0.0; one empty string gives distance 1.0.
+    #[test]
+    fn ppm_dist_identical_and_empty() {
+        assert_eq!(ppm_distance("", ""), 0.0);
+        assert_eq!(ppm_distance("abc", "abc"), 0.0);
+        assert_eq!(ppm_distance("university of oxford", "university of oxford"), 0.0);
+        assert_eq!(ppm_distance("", "abc"), 1.0);
+        assert_eq!(ppm_distance("abc", ""), 1.0);
+    }
+
+    // Near-duplicates score far closer than unrelated strings under PPM NCD.
+    #[test]
+    fn ppm_dist_similar_lt_unrelated() {
+        let d_near = ppm_distance("university of oxford", "university of oxfrod");
+        let d_far = ppm_distance("university of oxford", "banana republic corp");
+        assert!(d_near > 0.0 && d_near < 0.5, "d_near={d_near}");
+        assert!(d_far > 0.7, "d_far={d_far}");
+        assert!(d_near < d_far, "expected {d_near} < {d_far}");
+        // Also verify OpenRefine's kNNClustererTests pair ordering.
+        assert!(ppm_distance("ab", "abc") < ppm_distance("ab", "xy"));
+    }
+
+    // PPM NCD is symmetric within FP epsilon, deterministic, and clamped to [0, 1].
+    #[test]
+    fn ppm_dist_symmetric_and_bounded() {
+        let pairs = [
+            ("university of oxford", "university of oxfrod"),
+            ("kitten", "sitting"),
+            ("foo", "bar"),
+            ("a", "b"),
+            ("new york city", "newyork"),
+        ];
+        for (a, b) in pairs {
+            let dab = ppm_distance(a, b);
+            let dba = ppm_distance(b, a);
+            assert!((0.0..=1.0).contains(&dab), "dab={dab} for ({a:?}, {b:?})");
+            assert!((dab - dba).abs() < 1e-12, "asymmetric: {dab} vs {dba}");
+            assert_eq!(dab, ppm_distance(a, b));
+        }
+    }
+
+    // UTF-8 multibyte text and inputs exceeding PPM_MAX_INPUT_BYTES are safe.
+    #[test]
+    fn ppm_dist_unicode_and_long_cap() {
+        let u_near = ppm_distance("café de flore paris", "cafe de flore paris");
+        let u_far = ppm_distance("東京大学医学部", "café de flore paris");
+        assert!(u_near.is_finite() && (0.0..=1.0).contains(&u_near));
+        assert!(u_far.is_finite() && (0.0..=1.0).contains(&u_far));
+        assert!(u_near < u_far, "expected {u_near} < {u_far}");
+
+        let long_a = "x".repeat(PPM_MAX_INPUT_BYTES + 100);
+        let long_b = "x".repeat(PPM_MAX_INPUT_BYTES + 200);
+        assert_eq!(ppm_distance(&long_a, &long_b), 0.0);
+        let long_c = format!("{}y", "x".repeat(PPM_MAX_INPUT_BYTES - 1));
+        let d_long = ppm_distance(&long_a, &long_c);
+        assert!(d_long.is_finite() && (0.0..=1.0).contains(&d_long));
+    }
+
+    // cluster_column_ppm groups near-duplicates, skips blanks, separates distinct.
+    #[test]
+    fn ppm_cluster_groups_near_dups() {
+        let grid = grid_with(
+            "org",
+            vec![
+                CellValue::string("university of oxford"),
+                CellValue::string("university of oxfrod"),
+                CellValue::string("University of Oxford"),
+                CellValue::string("banana republic corp"),
+                CellValue::Null,
+                CellValue::string(""),
+            ],
+        );
+        let clusters = cluster_column_ppm(&grid, 0, 0.45, 6).unwrap();
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].members.len(), 3);
+        assert_eq!(
+            clusters[0].members,
+            vec![
+                (0, "university of oxford".to_string()),
+                (1, "university of oxfrod".to_string()),
+                (2, "University of Oxford".to_string()),
+            ]
+        );
+        assert_eq!(clusters[0].representative, "university of oxford");
+        assert_eq!(clusters[0].key, "university of oxford");
+    }
+
+    // cluster_column_ppm respects prefix blocking and rejects OOB column indices.
+    #[test]
+    fn ppm_cluster_blocks_and_oob() {
+        let grid = grid_with(
+            "org",
+            strings(&["alpha university", "beta  university"]),
+        );
+        let blocked = cluster_column_ppm(&grid, 0, 0.9, 4).unwrap();
+        assert!(blocked.is_empty());
+        let unblocked = cluster_column_ppm(&grid, 0, 0.9, 0).unwrap();
+        assert_eq!(unblocked.len(), 1);
+        assert_eq!(unblocked[0].members.len(), 2);
+
+        assert!(matches!(
+            cluster_column_ppm(&grid, 3, 0.5, 0).unwrap_err(),
+            RefineError::ColumnIndexOutOfBounds { index: 3, len: 1 }
+        ));
+    }
+
+    // Negative and NaN thresholds link nothing, matching cluster_column_knn.
+    #[test]
+    fn ppm_cluster_nan_and_neg_thresh() {
+        let grid = grid_with("w", strings(&["same", "same", "other"]));
+        assert!(cluster_column_ppm(&grid, 0, -0.1, 0).unwrap().is_empty());
+        assert!(cluster_column_ppm(&grid, 0, f64::NAN, 0).unwrap().is_empty());
+    }
+
+    // Distance::Ppm matches standalone ppm_distance, similarity, and clustering.
+    #[test]
+    fn ppm_enum_matches_standalone() {
+        let pairs = [
+            ("", ""),
+            ("abc", "abc"),
+            ("university of oxford", "university of oxfrod"),
+            ("alpha", "omega"),
+        ];
+        for (a, b) in pairs {
+            let expected = ppm_distance(a, b);
+            assert_eq!(Distance::Ppm.distance(a, b), expected);
+            assert_eq!(Distance::Ppm.similarity(a, b), 1.0 - expected);
+        }
+        let grid = grid_with(
+            "org",
+            strings(&[
+                "university of oxford",
+                "university of oxfrod",
+                "University of Oxford",
+                "banana republic corp",
+            ]),
+        );
+        let via_knn = cluster_column_knn(&grid, 0, &Distance::Ppm, 0.45, 6).unwrap();
+        let via_ppm = cluster_column_ppm(&grid, 0, 0.45, 6).unwrap();
+        assert_eq!(via_knn, via_ppm);
     }
 }

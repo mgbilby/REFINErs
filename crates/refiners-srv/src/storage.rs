@@ -6,6 +6,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const STORAGE_FORMAT_VERSION: u32 = 1;
 pub const STORAGE_ENGINE_VERSION: &str = "2.0.1";
+#[cfg(feature = "duckdb-native")]
+const LOCAL_ASYNC_THREADS: usize = 2;
+#[cfg(feature = "duckdb-native")]
+const LOCAL_READ_AHEAD_DEPTH: i64 = 0;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Project {
@@ -47,6 +51,7 @@ impl std::error::Error for StorageError {}
 pub struct ProjectStorage {
     directory: Option<Arc<PathBuf>>,
     lock: Arc<Mutex<()>>,
+    sync_saves: bool,
 }
 
 impl ProjectStorage {
@@ -68,6 +73,7 @@ impl ProjectStorage {
             Ok(Self {
                 directory: Some(Arc::new(directory)),
                 lock: Arc::new(Mutex::new(())),
+                sync_saves: false,
             })
         }
         #[cfg(not(feature = "duckdb-native"))]
@@ -79,8 +85,33 @@ impl ProjectStorage {
         }
     }
 
+    pub fn with_sync_saves(mut self, sync: bool) -> Self {
+        self.sync_saves = sync;
+        self
+    }
+
+    pub fn set_sync_saves(&mut self, sync: bool) {
+        self.sync_saves = sync;
+    }
+
+    pub fn sync_saves(&self) -> bool {
+        self.sync_saves
+    }
+
     pub fn is_persistent(&self) -> bool {
         self.directory.is_some()
+    }
+
+    pub(crate) fn validate_name(&self, name: &str) -> Result<(), StorageError> {
+        if self.directory.is_none() {
+            return Ok(());
+        }
+        let normalized = refiners_web::projects::validate_project_name(name)
+            .map_err(StorageError::new)?;
+        if normalized != name {
+            return Err(StorageError::new("project name is not normalized"));
+        }
+        Ok(())
     }
 
     pub(crate) fn load_all(&self) -> Result<BTreeMap<String, Project>, StorageError> {
@@ -107,12 +138,43 @@ impl ProjectStorage {
         save_persistent(&path, project)
     }
 
-    pub fn delete(&self, name: &str) -> Result<(), StorageError> {
+    /// Saves `project` only if `should_save()` returns `true` while holding the storage lock,
+    /// preventing stale flushes from resurrecting deleted or superseded entries.
+    pub(crate) fn save_if(
+        &self,
+        name: &str,
+        project: &Project,
+        should_save: impl FnOnce() -> bool,
+    ) -> Result<bool, StorageError> {
         let Some(_) = &self.directory else {
+            return Ok(false);
+        };
+        let path = self.project_path(name)?;
+        let _guard = self.lock();
+        if !should_save() {
+            return Ok(false);
+        }
+        save_persistent(&path, project)?;
+        Ok(true)
+    }
+
+    pub fn delete(&self, name: &str) -> Result<(), StorageError> {
+        self.delete_after(name, || {})
+    }
+
+    /// Runs `before_delete` and removes the persisted file under the same storage lock.
+    pub(crate) fn delete_after(
+        &self,
+        name: &str,
+        before_delete: impl FnOnce(),
+    ) -> Result<(), StorageError> {
+        let Some(_) = &self.directory else {
+            before_delete();
             return Ok(());
         };
         let path = self.project_path(name)?;
         let _guard = self.lock();
+        before_delete();
         delete_persistent(&path)
     }
 
@@ -222,9 +284,13 @@ fn save_persistent(path: &Path, project: &Project) -> Result<(), StorageError> {
         }
     }
 
-    let existed = path.exists();
+    reject_symlink(path)?;
+    let wal = wal_path(path);
+    reject_symlink(&wal)?;
+    let existed = std::fs::symlink_metadata(path).is_ok();
     let result = (|| {
-        let mut bridge = DuckDbBridge::open(path).map_err(|error| StorageError::new(error.to_string()))?;
+        let mut bridge = DuckDbBridge::open_tuned(path, LOCAL_ASYNC_THREADS, LOCAL_READ_AHEAD_DEPTH)
+            .map_err(|error| StorageError::new(error.to_string()))?;
         bridge
             .execute("BEGIN TRANSACTION")
             .map_err(|error| StorageError::new(error.to_string()))?;
@@ -237,13 +303,14 @@ fn save_persistent(path: &Path, project: &Project) -> Result<(), StorageError> {
             bridge
                 .execute("DELETE FROM refiners_meta")
                 .map_err(|error| StorageError::new(error.to_string()))?;
+            let format_version = STORAGE_FORMAT_VERSION.to_string();
             for (key, value) in [
-                ("format_version", STORAGE_FORMAT_VERSION.to_string()),
-                ("engine_version", STORAGE_ENGINE_VERSION.to_string()),
-                ("grid_json", grid_json.clone()),
-                ("history_json", history_json.clone()),
+                ("format_version", format_version.as_str()),
+                ("engine_version", STORAGE_ENGINE_VERSION),
+                ("grid_json", grid_json.as_str()),
+                ("history_json", history_json.as_str()),
             ] {
-                put_meta(&bridge, key, &value)?;
+                put_meta(&bridge, key, value)?;
             }
             bridge
                 .load_grid(&project.grid, "refine_grid")
@@ -267,8 +334,7 @@ fn save_persistent(path: &Path, project: &Project) -> Result<(), StorageError> {
     }
     result?;
     restrict_file(path)?;
-    let wal = wal_path(path);
-    if wal.exists() {
+    if std::fs::symlink_metadata(&wal).is_ok() {
         restrict_file(&wal)?;
     }
     Ok(())
@@ -304,13 +370,16 @@ fn load_persistent(path: &Path) -> Result<Project, StorageError> {
     };
     use refiners_web::{grid_from_dto, GridDto};
 
+    reject_symlink(path)?;
+    reject_symlink(&wal_path(path))?;
     if !path.is_file() {
         return Err(StorageError::new(format!(
             "project database {} does not exist",
             path.display()
         )));
     }
-    let bridge = DuckDbBridge::open(path).map_err(|error| StorageError::new(error.to_string()))?;
+    let bridge = DuckDbBridge::open_tuned(path, LOCAL_ASYNC_THREADS, LOCAL_READ_AHEAD_DEPTH)
+        .map_err(|error| StorageError::new(error.to_string()))?;
     let meta = read_meta(&bridge)?;
     let format_version = required_meta(&meta, "format_version")?
         .parse::<u32>()
@@ -429,13 +498,15 @@ fn query_persistent(path: &Path, sql: &str) -> Result<Grid, StorageError> {
 
 #[cfg(feature = "duckdb-native")]
 fn delete_persistent(path: &Path) -> Result<(), StorageError> {
-    if path.exists() {
+    reject_symlink(path)?;
+    if std::fs::symlink_metadata(path).is_ok() {
         std::fs::remove_file(path).map_err(|error| {
             StorageError::new(format!("could not delete {}: {error}", path.display()))
         })?;
     }
     let wal = wal_path(path);
-    if wal.exists() {
+    reject_symlink(&wal)?;
+    if std::fs::symlink_metadata(&wal).is_ok() {
         std::fs::remove_file(&wal).map_err(|error| {
             StorageError::new(format!("could not delete {}: {error}", wal.display()))
         })?;
@@ -452,9 +523,15 @@ fn delete_persistent(_path: &Path) -> Result<(), StorageError> {
 
 #[cfg(feature = "duckdb-native")]
 fn status_persistent(path: &Path) -> Result<StorageStatus, StorageError> {
-    let metadata = std::fs::metadata(path).map_err(|error| {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
         StorageError::new(format!("could not inspect {}: {error}", path.display()))
     })?;
+    if metadata.file_type().is_symlink() {
+        return Err(StorageError::new(format!(
+            "refusing to operate on symlink {}",
+            path.display()
+        )));
+    }
     let modified_unix_ms = metadata
         .modified()
         .ok()
@@ -473,6 +550,22 @@ fn status_persistent(_path: &Path) -> Result<StorageStatus, StorageError> {
     Err(StorageError::new(
         "persistent storage requires the duckdb-native feature",
     ))
+}
+
+#[cfg(feature = "duckdb-native")]
+fn reject_symlink(path: &Path) -> Result<(), StorageError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(StorageError::new(format!(
+            "refusing to operate on symlink {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(StorageError::new(format!(
+            "could not inspect {}: {error}",
+            path.display()
+        ))),
+    }
 }
 
 #[cfg(feature = "duckdb-native")]
@@ -523,14 +616,15 @@ fn restrict_directory(_path: &Path) -> Result<(), StorageError> {
 #[cfg(all(feature = "duckdb-native", unix))]
 fn restrict_file(path: &Path) -> Result<(), StorageError> {
     use std::os::unix::fs::PermissionsExt;
+    reject_symlink(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|error| {
         StorageError::new(format!("could not secure {}: {error}", path.display()))
     })
 }
 
 #[cfg(all(feature = "duckdb-native", not(unix)))]
-fn restrict_file(_path: &Path) -> Result<(), StorageError> {
-    Ok(())
+fn restrict_file(path: &Path) -> Result<(), StorageError> {
+    reject_symlink(path)
 }
 
 #[cfg(all(test, feature = "duckdb-native"))]
@@ -616,8 +710,9 @@ mod tests {
         }
     }
 
+    // persistent round trip restores grid history and sql without persisting mapping
     #[test]
-    fn persistent_round_trip_restores_grid_history_and_sql_without_persisting_mapping() {
+    fn persistent_rt_restores_grid_hist_sql_wo() {
         let directory = TestDirectory::new();
         let storage = ProjectStorage::open(directory.0.clone()).unwrap();
         let project = project();
@@ -660,8 +755,9 @@ mod tests {
         assert!(storage.load_all().unwrap().is_empty());
     }
 
+    // legacy mapping metadata is ignored and cleared on save
     #[test]
-    fn legacy_mapping_metadata_is_ignored_and_cleared_on_save() {
+    fn legacy_mapping_meta_ignored_cleared_save() {
         let directory = TestDirectory::new();
         let storage = ProjectStorage::open(directory.0.clone()).unwrap();
         let project = project();
@@ -682,8 +778,9 @@ mod tests {
         assert!(!meta.contains_key("protection_mapping_json"));
     }
 
+    // invalid numbers fail before creating a database
     #[test]
-    fn invalid_numbers_fail_before_creating_a_database() {
+    fn inv_nums_fail_pre_creating_a_database() {
         let directory = TestDirectory::new();
         let storage = ProjectStorage::open(directory.0.clone()).unwrap();
         let mut project = project();
@@ -701,8 +798,9 @@ mod tests {
         assert!(!storage.status("people").unwrap().persistent);
     }
 
+    // persistent query opens read only and blocks external access
     #[test]
-    fn persistent_query_opens_read_only_and_blocks_external_access() {
+    fn persistent_query_opens_read_blocks() {
         let directory = TestDirectory::new();
         let storage = ProjectStorage::open(directory.0.clone()).unwrap();
         storage.save("people", &project()).unwrap();
@@ -720,5 +818,56 @@ mod tests {
         assert!(storage
             .query("people", "SET enable_external_access = true")
             .is_err());
+    }
+
+    // local storage open applies bounded async threads and keeps standard fsync
+    #[test]
+    fn local_io_tuning_and_ext_probe() {
+        let directory = TestDirectory::new();
+        let storage = ProjectStorage::open(directory.0.clone()).unwrap();
+        storage.save("people", &project()).unwrap();
+
+        let path = storage.project_path("people").unwrap();
+        let bridge =
+            refiners_core::DuckDbBridge::open_tuned(&path, LOCAL_ASYNC_THREADS, LOCAL_READ_AHEAD_DEPTH)
+                .unwrap();
+        let settings = bridge
+            .query(
+                "SELECT name, value FROM duckdb_settings() \
+                 WHERE name IN ('async_threads', 'read_ahead_depth', 'fsync_mode') \
+                 ORDER BY name",
+            )
+            .unwrap();
+        assert_eq!(settings.len(), 3);
+        assert_eq!(settings.row(0).unwrap().get(1).unwrap().value().to_string(), "2");
+        assert_eq!(
+            settings.row(1).unwrap().get(1).unwrap().value().to_string(),
+            "STANDARD"
+        );
+        assert_eq!(settings.row(2).unwrap().get(1).unwrap().value().to_string(), "0");
+
+        let exts = bridge.available_extensions().unwrap();
+        assert!(exts.iter().any(|(name, installed)| name == "json" && *installed));
+        assert!(exts.iter().any(|(name, installed)| name == "parquet" && *installed));
+    }
+
+    // save, load, status, and delete refuse symlink targets
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_targets() {
+        let directory = TestDirectory::new();
+        let target_dir = TestDirectory::new();
+        std::fs::create_dir_all(&target_dir.0).unwrap();
+        let storage = ProjectStorage::open(directory.0.clone()).unwrap();
+        let target = target_dir.0.join("outside.duckdb");
+        std::fs::write(&target, b"outside").unwrap();
+        let link = storage.project_path("evil").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(storage.save("evil", &project()).is_err());
+        assert!(storage.load("evil").is_err());
+        assert!(storage.status("evil").is_err());
+        assert!(storage.delete("evil").is_err());
+        assert!(target.exists());
     }
 }

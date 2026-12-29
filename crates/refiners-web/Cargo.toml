@@ -1,6 +1,6 @@
 [package]
 name = "refiners-web"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 publish = true
 license.workspace = true
@@ -18,7 +18,7 @@ exclude = ["static/vendor/"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-refiners-core = { version = "0.1.0", path = "../refiners-core" }
+refiners-core = { version = "0.2.0", path = "../refiners-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Pinned exactly to match the wasm-bindgen CLI version (0.2.130) used in
@@ -78,4 +78,4 @@ opfs = "0.3"
 # Used only by history_json's tests to serialize histories in the exact
 # archive shape (history_to_json) for round-trip tests; never linked
 # into the wasm artifact.
-refiners-export = { version = "0.1.0", path = "../refiners-export" }
+refiners-export = { version = "0.2.0", path = "../refiners-export" }

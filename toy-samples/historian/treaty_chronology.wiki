@@ -1,0 +1,13 @@
+{| class="wikitable"
+! Year !! Treaty !! Location !! Signatories !! Status
+|-
+| 1648 || Treaty of Westport || Westport || Council of Three; Port Guild || Ratified
+|-
+| 1713 || Maritime Accord || Utrecht Demo || North Union; South League || Ratified
+|-
+| 1783 || River Navigation Pact || Paris || River States || Amended
+|-
+| 1815 || Customs Union Charter || Vienna Demo || Five Provinces || Superseded
+|-
+| 1871 || Telegraph Convention || Bern || Postal Union || Ratified
+|}

@@ -269,8 +269,9 @@ mod tests {
         assert!(err.to_string().contains("unavailable"), "unexpected: {err}");
     }
 
+    // default service url is the wikidata endpoint
     #[test]
-    fn default_service_url_is_the_wikidata_endpoint() {
+    fn dfl_svc_url_is_the_wikidata_ep() {
         assert_eq!(
             DEFAULT_RECON_SERVICE_URL,
             "https://wikidata.reconci.link/en/api"

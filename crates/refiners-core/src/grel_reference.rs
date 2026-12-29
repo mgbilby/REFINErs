@@ -56,7 +56,7 @@ rewritten forms' targets. Write the GREL forms (`if(...)`,
 | --- | --- | --- | --- |
 | `grel_coerce_bool` | 1 | Target of the `and`/`or` short-circuit rewrite for the third and later arguments: Not.objectToBoolean coercion (null -> false, boolean -> itself, anything else -> true only for the string "true" case-insensitively). | `and(true, true, "true")` |
 | `grel_expect_array` | 1 | Target of the `reduce` control rewrite (issue #7565): returns the value if it is an array, otherwise an evaluation error (rhai's for-in would otherwise silently iterate strings/maps). Null and error values are handled by the emission before this helper is reached. | `reduce([1, 2, 3], v, acc, 0, v + acc)` |
-| `grel_if` | 3 | Target of the `if(c, a, b)` rewrite. Both branches are evaluated eagerly. Deviation: GREL's `if` is lazy; use rhai's own `if c { a } else { b }` for lazy conditionals. A null condition takes the else branch (matching OpenRefine); an error condition is an evaluation error. | `if(value > 5, "big", "small")` |
+| `grel_if` | 3 | Target of the `if(c, a, b)` rewrite. Lazy conditional: only the chosen branch is evaluated (matching OpenRefine's GREL `if`). A null condition takes the else branch; an error condition is an evaluation error. | `if(value > 5, "big", "small")` |
 | `grel_index` | 2 | Target of the index-bracket rewrite: every `expr[idx]` is emitted as `expr.grel_index(idx)` (see the grel.rs rewriter docs). Array -> element (bounds-checked; negative indices error — rhai native counts from the end), string -> one-character string (bounds-checked), map -> value for the key (missing -> null); every other receiver — in particular INT — is an evaluation error, intercepting rhai's core bit-field indexing (`1[0]` -> true), which cannot be overridden via register_indexer. | `cells["name"]` |
 | `grel_is_error` | 1 | Target of the `and`/`or` short-circuit rewrite: true when the value is an error value, so an error in the first argument propagates. | `and(value, true)` |
 | `grel_is_non_blank` | 1 | Target of `forNonBlank`: true when the value is not null, not an error and not an empty string (a whitespace-only string IS non-blank). | `forNonBlank(value, v, v, "blank")` |
@@ -244,8 +244,8 @@ arguments coerce via Not.objectToBoolean (true only for the string
 units, `detectLanguage`, `reinterpret` (needs JVM charset
 tables), the HTML/XML function families (`parseHtml`, `innerHtml`,
 `parseXml`, `select`, `xmlAttr`, `xmlText`, `innerXml`, `ownText`,
-`wholeText`, `parent`, `scriptText`), `random`/`randomNumber`
-(no deterministic entropy source on wasm), and lazy `if` semantics.
+`wholeText`, `parent`, `scriptText`), and `random`/`randomNumber`
+(no deterministic entropy source on wasm).
 See the grel.rs module docs for the reasons.
 "##;
 
@@ -290,8 +290,9 @@ mod tests {
         names
     }
 
+    // reference covers exactly the registered functions
     #[test]
-    fn reference_covers_exactly_the_registered_functions() {
+    fn ref_covers_exactly_registered_functions() {
         let mut documented = documented_names();
         documented.sort_unstable();
         // No duplicate rows.

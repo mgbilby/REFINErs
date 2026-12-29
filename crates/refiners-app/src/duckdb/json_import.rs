@@ -81,12 +81,55 @@
 //! the worker VFS first (see `vfs.rs`).
 
 use std::fmt;
-
-use refiners_export::sql_exporter::escape_identifier;
+use std::fmt::Write as _;
 
 use super::DuckDbError;
 #[cfg(target_arch = "wasm32")]
 use super::{bindings, validate_query};
+
+/// Appends a single-quoted DuckDB string literal directly into `out`
+/// (single quotes doubled, backslashes untouched — matching
+/// [`super::escape_literal`]) with zero intermediate allocation.
+fn push_sql_literal(out: &mut String, value: &str) {
+    out.push('\'');
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\'' {
+            if start < i {
+                out.push_str(&value[start..i]);
+            }
+            out.push_str("''");
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&value[start..]);
+    }
+    out.push('\'');
+}
+
+/// Appends a double-quoted SQL identifier directly into `out`
+/// (double quotes doubled — matching `escape_identifier`) with zero
+/// intermediate allocation.
+fn push_sql_identifier(out: &mut String, name: &str) {
+    out.push('"');
+    let bytes = name.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            if start < i {
+                out.push_str(&name[start..i]);
+            }
+            out.push_str("\"\"");
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&name[start..]);
+    }
+    out.push('"');
+}
 
 /// Why a JSON import statement could not be planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,22 +216,25 @@ impl JsonReadFormat {
 
     /// The `format='…'` option, or `None` for auto-detect (omitted —
     /// it is the `read_json_auto` default).
-    fn as_sql_option(&self) -> Option<String> {
+    fn as_sql_option(&self) -> Option<&'static str> {
         match self {
             JsonReadFormat::Auto => None,
-            other => Some(format!("format='{}'", other.as_str())),
+            JsonReadFormat::Array => Some("format='array'"),
+            JsonReadFormat::NewlineDelimited => Some("format='newline_delimited'"),
+            JsonReadFormat::Unstructured => Some("format='unstructured'"),
         }
     }
 }
 
-/// Validates the shared inputs and assembles the `read_json_auto(...)`
-/// call (option order: path, format, maximum_object_size — the exact
-/// order CLI-validated in s15c.sql).
-fn read_json_auto_sql(
+/// Validates the shared inputs and appends the `read_json_auto(...)`
+/// call directly into `out` (option order: path, format,
+/// maximum_object_size — the exact order CLI-validated in s15c.sql).
+fn push_read_json_auto_sql(
+    out: &mut String,
     path: &str,
     format: JsonReadFormat,
     maximum_object_size: Option<u64>,
-) -> Result<String, JsonImportError> {
+) -> Result<(), JsonImportError> {
     if path.is_empty() {
         return Err(JsonImportError::EmptyPath);
     }
@@ -200,15 +246,17 @@ fn read_json_auto_sql(
             return Err(JsonImportError::InvalidMaximumObjectSize);
         }
     }
-    let mut call = format!("read_json_auto({}", super::escape_literal(path));
+    out.push_str("read_json_auto(");
+    push_sql_literal(out, path);
     if let Some(option) = format.as_sql_option() {
-        call.push_str(&format!(", {option}"));
+        out.push_str(", ");
+        out.push_str(option);
     }
     if let Some(limit) = maximum_object_size {
-        call.push_str(&format!(", maximum_object_size={limit}"));
+        let _ = write!(out, ", maximum_object_size={limit}");
     }
-    call.push(')');
-    Ok(call)
+    out.push(')');
+    Ok(())
 }
 
 fn validate_table(table: &str) -> Result<(), JsonImportError> {
@@ -239,11 +287,12 @@ pub fn json_import_sql(
     maximum_object_size: Option<u64>,
 ) -> Result<String, JsonImportError> {
     validate_table(table)?;
-    let source = read_json_auto_sql(path, format, maximum_object_size)?;
-    Ok(format!(
-        "CREATE OR REPLACE TABLE {} AS SELECT * FROM {source}",
-        escape_identifier(table)
-    ))
+    let mut sql = String::with_capacity(table.len() + path.len() + 128);
+    sql.push_str("CREATE OR REPLACE TABLE ");
+    push_sql_identifier(&mut sql, table);
+    sql.push_str(" AS SELECT * FROM ");
+    push_read_json_auto_sql(&mut sql, path, format, maximum_object_size)?;
+    Ok(sql)
 }
 
 /// The mapped, `load_grid_batched`-compatible import:
@@ -270,26 +319,33 @@ pub fn json_import_mapped_sql(
     if keys.is_empty() {
         return Err(JsonImportError::EmptyKeyList);
     }
-    let mut select = String::new();
     for (i, key) in keys.iter().enumerate() {
         if key.contains('\0') {
             return Err(JsonImportError::NulByteInKey { index: i });
         }
-        if i > 0 {
-            select.push_str(", ");
-        }
-        let key_sql = escape_identifier(key);
-        select.push_str(&format!(
-            "CAST({key_sql} AS VARCHAR) AS {}, TRY_CAST({key_sql} AS DOUBLE) AS {}",
-            super::text_column(i),
-            super::number_column(i)
-        ));
     }
-    let source = read_json_auto_sql(path, format, maximum_object_size)?;
-    Ok(format!(
-        "CREATE OR REPLACE TABLE {} AS SELECT {select} FROM {source}",
-        escape_identifier(table)
-    ))
+    let est = table
+        .len()
+        .saturating_add(path.len())
+        .saturating_add(keys.len().saturating_mul(96))
+        .saturating_add(160);
+    let mut sql = String::with_capacity(est);
+    sql.push_str("CREATE OR REPLACE TABLE ");
+    push_sql_identifier(&mut sql, table);
+    sql.push_str(" AS SELECT ");
+    for (i, key) in keys.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str("CAST(");
+        push_sql_identifier(&mut sql, key);
+        let _ = write!(sql, " AS VARCHAR) AS \"c{i}\", TRY_CAST(");
+        push_sql_identifier(&mut sql, key);
+        let _ = write!(sql, " AS DOUBLE) AS \"c{i}__num\"");
+    }
+    sql.push_str(" FROM ");
+    push_read_json_auto_sql(&mut sql, path, format, maximum_object_size)?;
+    Ok(sql)
 }
 
 // ----- wasm32 executors + host stubs -----
@@ -507,8 +563,9 @@ mod tests {
     // ----- host stubs -----
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host stubs validate then report unavailable
     #[test]
-    fn host_stubs_validate_then_report_unavailable() {
+    fn host_stubs_vld_then_report_unavailable() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

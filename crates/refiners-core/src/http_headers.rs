@@ -158,8 +158,9 @@ fn error(message: impl Into<String>) -> HeaderError {
 mod tests {
     use super::*;
 
+    // parses trimmed headers and ignores blank lines
     #[test]
-    fn parses_trimmed_headers_and_ignores_blank_lines() {
+    fn parse_trimmed_hdrs_ignores_blank_lines() {
         let headers = parse_session_headers(
             "Authorization: Bearer secret\n\nX-Trace:  abc  \nAccept: application/json\n",
         )
@@ -175,8 +176,9 @@ mod tests {
         assert!(parse_session_headers(" \n\t\n").unwrap().is_empty());
     }
 
+    // rejects malformed ambiguous and duplicate headers
     #[test]
-    fn rejects_malformed_ambiguous_and_duplicate_headers() {
+    fn rej_malformed_ambiguous_and_dup_hdrs() {
         for input in [
             "Missing colon",
             "Bad Name: value",

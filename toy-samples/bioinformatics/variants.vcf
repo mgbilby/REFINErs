@@ -1,0 +1,12 @@
+##fileformat=VCFv4.2
+##source=REFINErsSyntheticDemo
+##contig=<ID=chr1,length=248956422>
+##INFO=<ID=DP,Number=1,Type=Integer,Description="Total Depth">
+##INFO=<ID=AF,Number=A,Type=Float,Description="Allele Frequency">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO
+chr1	10146	rs999001	AC	A	60	PASS	DP=42;AF=0.25
+chr1	14522	rs999002	G	A	85	PASS	DP=58;AF=0.50
+chr1	54712	.	T	C	22	LowQual	DP=9;AF=0.11
+chr7	55249071	rs999003	C	T	99	PASS	DP=110;AF=0.48
+chr17	7675088	rs999004	C	T	95	PASS	DP=88;AF=0.52
+chr17	43091983	rs999005	G	A	40	PASS	DP=31;AF=0.33

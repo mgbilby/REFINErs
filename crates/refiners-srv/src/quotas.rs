@@ -85,8 +85,9 @@ impl std::error::Error for QuotaError {}
 mod tests {
     use super::*;
 
+    // concurrent tasks are limited and permit drop releases
     #[test]
-    fn concurrent_tasks_are_limited_and_permit_drop_releases() {
+    fn concurrent_tasks_limited_permit_drop() {
         let quotas = Quotas::default();
         let permit = quotas.acquire(false).unwrap();
         assert_eq!(quotas.active_tasks(), 1);

@@ -1357,8 +1357,9 @@ mod tests {
 
     // ----- LanguageSet -------------------------------------------------
 
+    // language set restrict and merge match java
     #[test]
-    fn language_set_restrict_and_merge_match_java() {
+    fn language_set_restrict_merge_match_java() {
         let some = |langs: &[&str]| {
             LanguageSet::from_set(langs.iter().map(|s| s.to_string()).collect())
         };
@@ -1486,8 +1487,9 @@ mod tests {
         assert!(!p.is_match(&chars("ln")));
     }
 
+    // fast path quirks are reproduced bug for bug
     #[test]
-    fn fast_path_quirks_are_reproduced_bug_for_bug() {
+    fn fast_path_quirks_reproduced_bug_bug() {
         // A left context of "." compiles as ".$" -> the fast path makes
         // it a LITERAL dot suffix (commons-codec 1.23.0 quirk), not
         // "any char".
@@ -1646,8 +1648,9 @@ mod tests {
 
     // ----- embedded data integrity ----------------------------------------
 
+    // embedded data parses with expected counts
     #[test]
-    fn embedded_data_parses_with_expected_counts() {
+    fn embedded_data_parse_with_exp_cnts() {
         let t = tables();
         let gen = t.for_name_type(NameType::Generic);
         let ash = t.for_name_type(NameType::Ashkenazi);
@@ -1855,8 +1858,9 @@ mod tests {
         );
     }
 
+    // encode with explicit language set vectors
     #[test]
-    fn encode_with_explicit_language_set_vectors() {
+    fn encode_explicit_language_set_vectors() {
         // testSolrGENERIC with languageSet=italian,greek,spanish: a
         // multi-language set selects the "any" rule maps, and the set
         // itself restricts the phoneme branches.
@@ -1946,8 +1950,9 @@ mod tests {
     // Version). Note the regression test's first assert in each block
     // runs with the DEFAULT rule type (APPROX).
 
+    // encode phonetic engine test vectors other types
     #[test]
-    fn encode_phonetic_engine_test_vectors_other_types() {
+    fn encode_phonetic_engine_test_vectors() {
         // PhoneticEngineTest.data
         let e = engine_for(NameType::Ashkenazi, RuleType::Approx, true, 10);
         assert_eq!(
@@ -1971,8 +1976,9 @@ mod tests {
         );
     }
 
+    // encode phonetic engine test invalid data vectors
     #[test]
-    fn encode_phonetic_engine_test_invalid_data_vectors() {
+    fn encode_phonetic_engine_test_inv_data() {
         // PhoneticEngineTest.invalidData
         let e = engine_for(NameType::Ashkenazi, RuleType::Approx, false, 10);
         assert_eq!(e.encode("bar").unwrap(), "bar|bor|var|vor");
@@ -2163,8 +2169,9 @@ mod tests {
 
     // ----- the OpenRefine keyer mirror ---------------------------------------
 
+    // beider morse encode mirrors openrefine keyer
     #[test]
-    fn beider_morse_encode_mirrors_openrefine_keyer() {
+    fn beider_morse_encode_mirrors_openrefine() {
         // OpenRefine's BeiderMorseKeyerTest.
         assert_eq!(beider_morse_encode("Alphonse"), "YlfYnzi");
         assert_eq!(beider_morse_encode("\u{00c9}l\u{00e9}onore"), "ilionor");

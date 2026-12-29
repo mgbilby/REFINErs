@@ -47,6 +47,7 @@
 //!   U+FFFD on write; emitting them raw would make `content.xml`
 //!   unparseable.
 
+use std::fmt::Write as _;
 use std::io::Write;
 
 use refiners_core::{CellValue, Grid, Row};
@@ -121,34 +122,64 @@ pub fn export_ods(grid: &Grid, opts: &OdsExportOptions) -> Result<Vec<u8>, Expor
     Ok(bytes)
 }
 
+const ODS_CONTENT_PREFIX: &str = concat!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+    "<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" ",
+    "xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" ",
+    "xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" ",
+    "office:version=\"1.2\"><office:body><office:spreadsheet><table:table table:name=\"",
+);
+const ODS_CONTENT_SUFFIX: &str =
+    "</table:table></office:spreadsheet></office:body></office:document-content>";
+const ROW_OPEN: &str = "<table:table-row>";
+const ROW_CLOSE: &str = "</table:table-row>";
+const CELL_NULL: &str = "<table:table-cell/>";
+const CELL_FLOAT_PREFIX: &str = "<table:table-cell office:value-type=\"float\" office:value=\"";
+const CELL_BOOL_TRUE: &str =
+    "<table:table-cell office:value-type=\"boolean\" office:boolean-value=\"true\"><text:p>true</text:p></table:table-cell>";
+const CELL_BOOL_FALSE: &str =
+    "<table:table-cell office:value-type=\"boolean\" office:boolean-value=\"false\"><text:p>false</text:p></table:table-cell>";
+const CELL_STRING_PREFIX: &str = "<table:table-cell office:value-type=\"string\"><text:p>";
+const CELL_DATE_PREFIX: &str = "<table:table-cell office:value-type=\"date\" office:date-value=\"";
+const CELL_ATTR_MID: &str = "\"><text:p>";
+const CELL_SUFFIX: &str = "</text:p></table:table-cell>";
+
 /// Builds the `content.xml` document: one table whose first row is
 /// the optional header and whose remaining rows mirror `rows`.
 fn build_content_xml(grid: &Grid, rows: &[&Row], opts: &OdsExportOptions) -> Result<String, ExportError> {
-    let mut out = String::with_capacity(rows.len().saturating_mul(256).saturating_add(1024).min(crate::MAX_EXPORT_OUTPUT_BYTES));
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    out.push_str("<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" office:version=\"1.2\"><office:body><office:spreadsheet><table:table table:name=\"");
+    let col_count = grid.column_model().len();
+    let est = rows
+        .len()
+        .saturating_add(usize::from(opts.include_header))
+        .saturating_mul(col_count)
+        .saturating_mul(64)
+        .saturating_add(1024)
+        .min(crate::MAX_EXPORT_OUTPUT_BYTES);
+    let mut out = String::with_capacity(est);
+    let mut num_buf = String::with_capacity(32);
+    out.push_str(ODS_CONTENT_PREFIX);
     push_xml_escaped_attr(&mut out, &opts.sheet_name);
     out.push_str("\">");
     if opts.include_header {
-        out.push_str("<table:table-row>");
+        out.push_str(ROW_OPEN);
         for name in grid.column_model().names() {
             push_string_cell(&mut out, name);
         }
-        out.push_str("</table:table-row>");
+        out.push_str(ROW_CLOSE);
     }
     for row in rows {
-        out.push_str("<table:table-row>");
+        out.push_str(ROW_OPEN);
         for cell in row.cells() {
-            push_cell(&mut out, cell.value());
+            push_cell(&mut out, cell.value(), &mut num_buf);
         }
-        out.push_str("</table:table-row>");
+        out.push_str(ROW_CLOSE);
         if out.len() > crate::MAX_EXPORT_OUTPUT_BYTES {
             return Err(ExportError::OutputLimit {
                 limit: crate::MAX_EXPORT_OUTPUT_BYTES,
             });
         }
     }
-    out.push_str("</table:table></office:spreadsheet></office:body></office:document-content>");
+    out.push_str(ODS_CONTENT_SUFFIX);
     if out.len() > crate::MAX_EXPORT_OUTPUT_BYTES {
         return Err(ExportError::OutputLimit {
             limit: crate::MAX_EXPORT_OUTPUT_BYTES,
@@ -172,37 +203,34 @@ fn build_manifest_xml() -> String {
 }
 
 /// Appends one table cell for `value`, following the mapping table in
-/// the module docs.
-fn push_cell(out: &mut String, value: &CellValue) {
+/// the module docs. Reuses `num_buf` for numeric formatting to avoid
+/// per-cell heap allocations.
+fn push_cell(out: &mut String, value: &CellValue, num_buf: &mut String) {
     match value {
         // Null and non-finite numbers stay empty cells (blank).
-        CellValue::Null => out.push_str("<table:table-cell/>"),
-        CellValue::Number(n) if !n.is_finite() => out.push_str("<table:table-cell/>"),
+        CellValue::Null => out.push_str(CELL_NULL),
+        CellValue::Number(n) if !n.is_finite() => out.push_str(CELL_NULL),
         CellValue::Number(n) => {
-            let text = n.to_string();
-            out.push_str("<table:table-cell office:value-type=\"float\" office:value=\"");
-            out.push_str(&text);
-            out.push_str("\"><text:p>");
-            out.push_str(&text);
-            out.push_str("</text:p></table:table-cell>");
+            num_buf.clear();
+            let _ = write!(num_buf, "{n}");
+            out.push_str(CELL_FLOAT_PREFIX);
+            out.push_str(num_buf);
+            out.push_str(CELL_ATTR_MID);
+            out.push_str(num_buf);
+            out.push_str(CELL_SUFFIX);
         }
         CellValue::Boolean(b) => {
-            let text = if *b { "true" } else { "false" };
             // calamine reads booleans from office:boolean-value; an
             // office:value attribute would be parsed as a float.
-            out.push_str("<table:table-cell office:value-type=\"boolean\" office:boolean-value=\"");
-            out.push_str(text);
-            out.push_str("\"><text:p>");
-            out.push_str(text);
-            out.push_str("</text:p></table:table-cell>");
+            out.push_str(if *b { CELL_BOOL_TRUE } else { CELL_BOOL_FALSE });
         }
         CellValue::String(s) => push_string_cell(out, s),
         CellValue::Date(iso) => {
-            out.push_str("<table:table-cell office:value-type=\"date\" office:date-value=\"");
+            out.push_str(CELL_DATE_PREFIX);
             push_xml_escaped_attr(out, iso);
-            out.push_str("\"><text:p>");
+            out.push_str(CELL_ATTR_MID);
             push_xml_escaped_text(out, iso);
-            out.push_str("</text:p></table:table-cell>");
+            out.push_str(CELL_SUFFIX);
         }
         // Error cells degrade to their message as a plain string cell
         // (same lossy edge as the xlsx exporter).
@@ -214,37 +242,60 @@ fn push_cell(out: &mut String, value: &CellValue) {
 /// as element content. calamine's content path is taken only when no
 /// `office:string-value` attribute is present, so none is emitted.
 fn push_string_cell(out: &mut String, text: &str) {
-    out.push_str("<table:table-cell office:value-type=\"string\"><text:p>");
+    out.push_str(CELL_STRING_PREFIX);
     push_xml_escaped_text(out, text);
-    out.push_str("</text:p></table:table-cell>");
+    out.push_str(CELL_SUFFIX);
 }
 
 /// Appends `text` with the XML text-content specials escaped and
-/// characters that are invalid in XML 1.0 replaced by U+FFFD.
+/// characters that are invalid in XML 1.0 replaced by U+FFFD, copying
+/// contiguous safe slices in a single pass.
 fn push_xml_escaped_text(out: &mut String, text: &str) {
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            c if is_invalid_xml_char(c) => out.push('\u{FFFD}'),
-            c => out.push(c),
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let replacement: Option<&str> = match ch {
+            '&' => Some("&amp;"),
+            '<' => Some("&lt;"),
+            '>' => Some("&gt;"),
+            c if is_invalid_xml_char(c) => Some("\u{FFFD}"),
+            _ => None,
+        };
+        if let Some(esc) = replacement {
+            if start < idx {
+                out.push_str(&text[start..idx]);
+            }
+            out.push_str(esc);
+            start = idx + ch.len_utf8();
         }
+    }
+    if start < text.len() {
+        out.push_str(&text[start..]);
     }
 }
 
 /// Attribute-value variant of [`push_xml_escaped_text`]: additionally
 /// escapes double quotes.
 fn push_xml_escaped_attr(out: &mut String, text: &str) {
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            c if is_invalid_xml_char(c) => out.push('\u{FFFD}'),
-            c => out.push(c),
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let replacement: Option<&str> = match ch {
+            '&' => Some("&amp;"),
+            '<' => Some("&lt;"),
+            '>' => Some("&gt;"),
+            '"' => Some("&quot;"),
+            c if is_invalid_xml_char(c) => Some("\u{FFFD}"),
+            _ => None,
+        };
+        if let Some(esc) = replacement {
+            if start < idx {
+                out.push_str(&text[start..idx]);
+            }
+            out.push_str(esc);
+            start = idx + ch.len_utf8();
         }
+    }
+    if start < text.len() {
+        out.push_str(&text[start..]);
     }
 }
 
@@ -334,8 +385,9 @@ mod tests {
         }
     }
 
+    // booleans round trip via boolean value attribute
     #[test]
-    fn booleans_round_trip_via_boolean_value_attribute() {
+    fn booleans_rt_via_boolean_value_attribute() {
         let g = grid(
             &["t", "f"],
             vec![vec![CellValue::boolean(true), CellValue::boolean(false)]],
@@ -395,8 +447,9 @@ mod tests {
         );
     }
 
+    // null cells and interior blank rows round trip
     #[test]
-    fn null_cells_and_interior_blank_rows_round_trip() {
+    fn null_cells_and_interior_blank_rows_rt() {
         let g = grid(
             &["a", "b"],
             vec![
@@ -416,8 +469,9 @@ mod tests {
         );
     }
 
+    // trailing all null rows are dropped on reimport
     #[test]
-    fn trailing_all_null_rows_are_dropped_on_reimport() {
+    fn trail_null_rows_dropped_reimport() {
         // Documented lossy edge: calamine's ODS reader computes the
         // sheet range as the bounding box of non-empty cells, so rows
         // after the last non-empty row do not exist on re-import.
@@ -460,8 +514,9 @@ mod tests {
         );
     }
 
+    // strings are escaped and invalid xml chars replaced
     #[test]
-    fn strings_are_escaped_and_invalid_xml_chars_replaced() {
+    fn txts_are_esc_and_inv_xml_chars_repl() {
         let g = grid(
             &["col"],
             vec![vec![CellValue::string("a & <b> \"c\" \u{1} end")]],
@@ -530,8 +585,9 @@ mod tests {
         assert_eq!(back.len(), 0);
     }
 
+    // row subset exports only given indices in order
     #[test]
-    fn row_subset_exports_only_given_indices_in_order() {
+    fn row_subset_expts_given_idxs_order() {
         let g = grid(
             &["a"],
             vec![

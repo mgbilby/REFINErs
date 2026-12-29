@@ -49,16 +49,19 @@ impl CellValue {
         Ok(Self::Date(iso.to_string()))
     }
 
+    #[inline]
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
 
+    #[inline]
     pub fn is_error(&self) -> bool {
         matches!(self, Self::Error(_))
     }
 
     /// OpenRefine "blank": null or empty string.
     /// A whitespace-only string is NOT blank.
+    #[inline]
     pub fn is_blank(&self) -> bool {
         match self {
             Self::Null => true,
@@ -68,6 +71,7 @@ impl CellValue {
     }
 
     /// The OpenRefine type name of this value.
+    #[inline]
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::Null => "null",
@@ -80,6 +84,7 @@ impl CellValue {
     }
 
     /// The contained string, if this is a string value.
+    #[inline]
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s),

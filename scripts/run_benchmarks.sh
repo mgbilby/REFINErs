@@ -13,7 +13,7 @@
 #        cargo bench --manifest-path crates/bench/Cargo.toml
 #      log: scripts/results/refiners_criterion.log (rewritten each run)
 #      HTML report: crates/bench/target/criterion/report/index.html
-#   3. OpenRefine side: runs scripts/openrefine_driver.sh against a
+#   3. OpenRefine side: runs scripts/bench_or.sh against a
 #      locally running OpenRefine 3.10.x (default http://127.0.0.1:3333)
 #      raw RESULT lines: scripts/results/openrefine_results.txt
 #      (rewritten each run)
@@ -21,7 +21,7 @@
 #      RESULT lines of THIS run, REFINErs numbers left as placeholders
 #      pointing at the criterion report / estimates.json files. The
 #      template lists all current criterion targets (21; see
-#      docs/BENCHMARKING.md for the per-target measures).
+#      bench/BENCHMARKING.md for the per-target measures).
 #
 # Exit status is non-zero when a requested side (the REFINErs benches
 # or the OpenRefine driver) fails; the other side still runs so both
@@ -29,7 +29,7 @@
 # run, and its output files from earlier runs are NOT read: results.md
 # marks the side as skipped instead of silently reusing stale numbers.
 #
-# Any extra arguments are passed through to openrefine_driver.sh.
+# Any extra arguments are passed through to bench_or.sh.
 #
 # Requires: bash, awk, curl, GNU date, a Rust toolchain (cargo), and —
 # for step 3 — OpenRefine 3.10.x running locally.
@@ -91,7 +91,7 @@ fi
 
 if [ "$RUN_OPENREFINE" -eq 1 ]; then
     log "== running OpenRefine driver =="
-    driver_cmd=(bash "$SCRIPT_DIR/openrefine_driver.sh")
+    driver_cmd=(bash "$SCRIPT_DIR/bench_or.sh")
     if [ "${#DRIVER_ARGS[@]}" -gt 0 ]; then
         driver_cmd+=("${DRIVER_ARGS[@]}")
     fi
@@ -125,7 +125,7 @@ awk -v results_file="$OR_RESULTS" \
     -v run_openrefine="$RUN_OPENREFINE" \
     -v status="$STATUS" '
     BEGIN {
-        # Load OpenRefine results: RESULT|<dataset>|<metric>|<seconds>
+        # Load OpenRefine results: RESULT|<dataset>|<metric>|<ms> ms
         while ((getline line < results_file) > 0) {
             if (line ~ /^RESULT\|/) {
                 split(line, f, "|")
@@ -172,9 +172,9 @@ awk -v results_file="$OR_RESULTS" \
         print "parsing and, for transforms, async-process polling). Compare orders"
         print "of magnitude, not exact ratios."
         print ""
-        print "## OpenRefine 3.10.x (HTTP API, via scripts/openrefine_driver.sh)"
+        print "## OpenRefine 3.10.x (HTTP API, via scripts/bench_or.sh)"
         print ""
-        print "| dataset | metric | seconds |"
+        print "| dataset | metric | ms |"
         print "|---|---|---|"
         found = 0
         for (d in datasets) {

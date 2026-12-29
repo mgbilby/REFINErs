@@ -597,3 +597,25 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Idea-level inspirations & open-standard specifications (no upstream code copied)
+
+The modules below are clean-room Rust or C++ implementations written for REFINErs.
+They contain **no copied upstream source code**, **no bundled copyrighted dictionaries
+or thesauri**, and **no proprietary code-description tables**. Upstream projects and
+open standards are credited here strictly for the algorithm concept, workflow idea, or
+public format specification:
+
+| REFINErs path | Credit level | Reference / licence (if applicable) | Scope |
+|---|---|---|---|
+| `crates/refiners-core/src/vocab_spell.rs` | Idea / algorithm concept | SymSpell symmetric-delete indexing concept (Wolf Garbe, MIT); local CSV/TSV reconciliation idea inspired by `rufuspollock-okfn/reconcile-csv` (BSD-2-Clause) and `gitonthescene/csv-reconcile` (MIT); W3C SKOS N-Triples format | User-supplied offline wordlists/vocabularies only; zero bundled dictionaries or LCSH/FAST/MeSH/Getty data |
+| `crates/refiners-core/src/geo_text_tools.rs` | Idea / syntax spec | Extraction/geo concepts comparable to `RBGKew/String-Transformers` (MIT), GEO/GeoJSON export workflows, `extraCTU`, `GOKb`, `Hex Colors`, and `D2Refine` | Haversine distance, WKT centroid, GeoJSON export, URL/DOI/email/hex/host/binomial extractors, and ICD-10/LOINC/NPI syntax or Luhn check-digit validation only; zero clinical code descriptions bundled |
+| `crates/refiners-core/src/canonical_cites.rs` | Open-standard spec | OSIS/USFM book codes; CITE Architecture CTS URNs; structural classical/DSS citation syntax | Open codes + user-supplied `custom_aliases`; excludes proprietary SBL Handbook (2nd ed.), OCD4, OLD, and TLG Canon abbreviation lists |
+| `crates/refiners-core/src/identifiers.rs` | Open-standard spec | DOI, ISBN-10/13, ISSN, ISNI (ISO 7064 MOD 11-2), ROR, LEI (ISO 17442 MOD 97-10), E.164 | Offline format normalization and mathematical check-digit validation |
+| `crates/refiners-core/src/citation_formats.rs` & `bibliometrics.rs` | Open-standard / literature | Library of Congress MODS XML schema, GraphML, GEXF; h/g/i10-index, Bradford, Lotka, and Zipf formulas | Offline parsing, citation link normalization, bounded network builders, and XML export |
+| `extensions/viaf-duckdb/` (MIT) | Public format spec | VIAF public cluster XML and `viaf-links.txt` layouts | Staged standalone DuckDB community extension (`Copyright © 2026 Mark G. Bilby`, MIT); zero OCLC/VIAF code or data copied; not affiliated with or endorsed by OCLC or VIAF |
+
+Copyleft or unlicensed-status OpenRefine extensions surveyed during planning
+(`docs/optimize_plan.md` §7, including `EPL-2.0`, `GPL`/`LGPL`, and `NOASSERTION`
+repositories) were **not** copied or derived from.
+

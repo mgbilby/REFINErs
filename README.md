@@ -22,7 +22,7 @@
 -->
 
 A Rust-based power tool for working with messy data: load it, interpret it, clean it, reconcile it, anonymize it, and augment it with data from trusted web sources.
-The general user app runs in your browser, hosted as a github.io site. The full-featered version is a downloadable server with a browser-based client, allowing for 
+The general user app runs in your browser, hosted as a github.io site. The full-featured version is a downloadable server with a browser-based client, allowing for 
 persistent DuckDB projects, HTTP APIs, and MCP tools. The project uses no Node.js,
 Python, or JVM tooling.
 
@@ -44,6 +44,33 @@ Python, or JVM tooling.
 - **Data protection that runs locally** — consistent pseudonymization and small-group suppression with explicit residual-risk warnings; mappings never leave the tab.
 - **Reconciliation against real services** — manifest negotiation, candidate scoring, and per-cell match judgments, with Wikidata prefilled.
 - **Optional native server** — an authenticated, loopback-only `refiners-srv` with persistent DuckDB projects, read-only SQL enforcement, HTTP APIs, MCP tooling, and optional local AI model assistance.
+
+## Bench Highlights
+
+Top 20 speedups from the latest committed exhaustive benchmark ([`bench/benchmarks_vm2_exhaustive.md`](bench/benchmarks_vm2_exhaustive.md), `8cd0141` / `v0.2.0`, `vm2` Linux x86_64, OpenRefine 3.10.x vs local `REFINErs.ui` WASM release build, `1` rep; `Speedup = OpenRefine / REFINErs.ui`).
+
+| # | Feature / Scale | OpenRefine | REFINErs.ui | Speedup |
+|---:|---|---:|---:|---:|
+| 1 | **Clustering (`beider-morse`) — 100K** | 14,094.0 ms | 653.8 ms | **21.56×** |
+| 2 | **Clustering (`metaphone3`) — 100K** | 1,237.0 ms | 61.0 ms | **20.28×** |
+| 3 | **Duplicates Facet (`city`) — 100K** | 193.0 ms | 13.5 ms | **14.30×** |
+| 4 | **Transform: `if_lazy` (short-circuit) — 10K** | 58.0 ms | 4.5 ms | **12.89×** |
+| 5 | **Transform: `cells_city` — 10K** | 88.0 ms | 6.9 ms | **12.75×** |
+| 6 | **Transform: `cells_city` — 100K** | 307.0 ms | 25.5 ms | **12.04×** |
+| 7 | **Clustering (`ngram-fingerprint`) — 100K** | 380.0 ms | 38.9 ms | **9.77×** |
+| 8 | **Transform: `trim_lower` — 10K** | 103.0 ms | 11.2 ms | **9.20×** |
+| 9 | **Remove column (`notes`) — 100K** | 156.0 ms | 17.4 ms | **8.97×** |
+| 10 | **TSV Export — 100K** | 790.0 ms | 95.3 ms | **8.29×** |
+| 11 | **App Start** | 2,013.9 ms | 265.8 ms | **7.58×** |
+| 12 | **Blank Facet (`notes`) — 100K** | 63.0 ms | 8.4 ms | **7.50×** |
+| 13 | **Transform: `trim_lower` — 100K** | 112.0 ms | 15.1 ms | **7.42×** |
+| 14 | **Clustering (`fingerprint`) — 100K** | 299.0 ms | 43.1 ms | **6.94×** |
+| 15 | **Blank Facet (`notes`) — 10K** | 23.0 ms | 3.4 ms | **6.76×** |
+| 16 | **History Apply — 100K** | 152.0 ms | 22.8 ms | **6.67×** |
+| 17 | **Transform: `if_lazy` (short-circuit) — 100K** | 101.0 ms | 15.2 ms | **6.64×** |
+| 18 | **Add column (`name_upper`) — 100K** | 230.0 ms | 36.2 ms | **6.35×** |
+| 19 | **Clustering (`metaphone3`) — 10K** | 211.0 ms | 33.7 ms | **6.26×** |
+| 20 | **Clustering (`kNN Levenshtein`) — 100K** | 1,131.0 ms | 187.7 ms | **6.03×** |
 
 ## Screenshots
 
@@ -111,15 +138,15 @@ cargo run -p refiners-srv -- --data-dir ./refiners-data
 ```
 
 See [docs/user-guide.md](docs/user-guide.md) for HTTP/MCP authentication, checkpoints,
-data protection, reconciliation, and the opt-in AI flags. Final application build and
-benchmark execution are owner-run; see [docs/BENCHMARKING.md](docs/BENCHMARKING.md) for how to run them.
+data protection, reconciliation, and the opt-in AI flags. See
+[bench/BENCHMARKING.md](bench/BENCHMARKING.md) for build and benchmark instructions.
 
 ## Documentation
 
 * [Current-state feature matrix](docs/parity.md) — including partial and deferred capabilities
 * [User guide](docs/user-guide.md) — task-oriented usage and security notes
 * [Deployment strategy, status and release gates](docs/feature-map.md) — two-track deployment and implementation status
-* [Benchmark targets and methodology](docs/BENCHMARKING.md)
+* [Benchmark targets and methodology](bench/BENCHMARKING.md)
 * [Benchmark tooling](scripts/README.md)
 * [Contributing guide](CONTRIBUTING.md)
 
@@ -154,6 +181,16 @@ own terms, reproduced in full in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md
 | marcrs | MIT | External crate `marcrs` 0.1.1 ([crates.io](https://crates.io/crates/marcrs); `crates/refiners-core/src/importer.rs`, `crates/refiners-export/src/marc_exporter.rs`) |
 | DuckDB-WASM vendored assets | MIT / Apache-2.0 / 0BSD | `crates/refiners-web/static/vendor/duckdb/` (`@duckdb/duckdb-wasm`, `apache-arrow`, `flatbuffers`, `tslib`) |
 
+Clean-room modules inspired at the **idea, workflow, or open-standard specification level**
+(no upstream code copied, no copyrighted dictionaries/thesauri/code tables bundled) —
+including `vocab_spell.rs` (SymSpell-style concept, `reconcile-csv` / `csv-reconcile` ideas,
+W3C SKOS), `geo_text_tools.rs` (geo/extraction/syntax-check concepts inspired by
+`RBGKew/String-Transformers`, GEO/GeoJSON, `extraCTU`, `GOKb`, `Hex Colors`, `D2Refine`),
+`canonical_cites.rs` (open OSIS/USFM & CITE CTS URNs; no SBL2/OCD4/OLD/TLG lists),
+`identifiers.rs`, `citation_formats.rs`, `bibliometrics.rs`, and the staged standalone
+`extensions/viaf-duckdb/` (MIT, public VIAF layout, not affiliated with OCLC/VIAF) — are
+itemized in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
 Third-party dependency licences are declared in each crate's manifest (inspect with
 `cargo metadata`). Contributions are accepted under the same BSD 3-Clause terms — see
 [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -168,6 +205,8 @@ REFINErs is a new, independently developed implementation. Its behavioural refer
 documentation vocabulary come from **OpenRefine**, the data-cleaning tool originally created
 by Metaweb Technologies, Inc. and conceived by David Huynh, later renamed Google Refine and
 in 2012 OpenRefine as it became a community-driven project. The feature areas, terminology
-and API shapes tracked by this project are OpenRefine's.
+and API shapes tracked by this project are OpenRefine's. Ecosystem extensions and open
+standards that informed clean-room feature design (distinct from code/crate dependencies)
+are credited in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for instructions on how to contribute yourself.

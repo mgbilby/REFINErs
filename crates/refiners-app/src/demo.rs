@@ -447,8 +447,9 @@ mod tests {
         assert!(run.steps.iter().all(|s| !s.detail.is_empty()));
     }
 
+    // mock transport rejects unknown post bodies
     #[test]
-    fn mock_transport_rejects_unknown_post_bodies() {
+    fn mock_transport_rej_unk_post_bodies() {
         let transport = MockTransport::new();
         let err = block_on(transport.post_form(MOCK_ENDPOINT, "bogus=1")).unwrap_err();
         assert!(

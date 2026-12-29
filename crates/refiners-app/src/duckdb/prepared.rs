@@ -147,8 +147,19 @@ const MAX_PATTERN_EXAMPLES: usize = 3;
 /// normalize as if `1` were a literal — consistent grouping is what
 /// matters, not perfect parsing.
 pub fn normalize_query_shape(sql: &str) -> String {
+    let mut out = Vec::with_capacity(sql.len());
+    normalize_query_shape_into(sql, &mut out);
+    // Safe: the input is valid UTF-8 and splicing only removes or
+    // replaces ASCII segments at ASCII boundaries.
+    String::from_utf8(out).expect("normalization preserves UTF-8 validity")
+}
+
+/// Writes the normalized shape of `sql` into `out`, clearing `out` first
+/// so callers can reuse one scratch buffer across many statements.
+fn normalize_query_shape_into(sql: &str, out: &mut Vec<u8>) {
+    out.clear();
     let bytes = sql.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    out.reserve(bytes.len());
     let mut i = 0;
     // Whitespace collapsing: treat the start as "just emitted a space"
     // so leading whitespace is trimmed.
@@ -182,7 +193,7 @@ pub fn normalize_query_shape(sql: &str) -> String {
                 }
             }
             b'"' => {
-                // Quoted identifier: copy verbatim ( "" is an escaped quote).
+                // Quoted identifier: copy verbatim ("" is an escaped quote).
                 let start = i;
                 i += 1;
                 while i < bytes.len() {
@@ -233,15 +244,28 @@ pub fn normalize_query_shape(sql: &str) -> String {
                 }
             }
             _ => {
-                out.push(b);
-                last_was_space = false;
+                // Copy contiguous ordinary bytes in one slice instead of
+                // pushing byte-by-byte.
+                let start = i;
                 i += 1;
+                while i < bytes.len() {
+                    let nb = bytes[i];
+                    if nb.is_ascii_whitespace()
+                        || matches!(nb, b'\'' | b'"' | b'-' | b'/')
+                        || is_number_start(bytes, i)
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                out.extend_from_slice(&bytes[start..i]);
+                last_was_space = false;
             }
         }
     }
     // Strip trailing whitespace and one optional trailing semicolon so
     // `SELECT 1` and `SELECT 1;` share a shape.
-    while matches!(out.last(), Some(b' ') ) {
+    while matches!(out.last(), Some(b' ')) {
         out.pop();
     }
     if matches!(out.last(), Some(b';')) {
@@ -250,9 +274,6 @@ pub fn normalize_query_shape(sql: &str) -> String {
             out.pop();
         }
     }
-    // Safe: the input is valid UTF-8 and splicing only removes or
-    // replaces ASCII segments at ASCII boundaries.
-    String::from_utf8(out).expect("normalization preserves UTF-8 validity")
 }
 
 /// Whether a number literal starts at `i`: a digit, or a sign/dot
@@ -291,25 +312,34 @@ fn is_number_start(bytes: &[u8], i: usize) -> bool {
 /// (deterministic). Each pattern keeps up to three example statements.
 pub fn detect_repeated_patterns(sqls: &[String], min_count: usize) -> Vec<QueryPattern> {
     let mut groups: std::collections::HashMap<String, (usize, Vec<String>)> =
-        std::collections::HashMap::new();
+        std::collections::HashMap::with_capacity(sqls.len().min(64));
+    let mut shape_buf = Vec::new();
     for sql in sqls {
-        let shape = normalize_query_shape(sql);
-        let entry = groups.entry(shape).or_insert_with(|| (0, Vec::new()));
-        entry.0 += 1;
-        if entry.1.len() < MAX_PATTERN_EXAMPLES {
-            entry.1.push(sql.clone());
+        normalize_query_shape_into(sql, &mut shape_buf);
+        // Safe: normalization preserves UTF-8 validity.
+        let shape = std::str::from_utf8(&shape_buf)
+            .expect("normalization preserves UTF-8 validity");
+        if let Some(entry) = groups.get_mut(shape) {
+            entry.0 += 1;
+            if entry.1.len() < MAX_PATTERN_EXAMPLES {
+                entry.1.push(sql.clone());
+            }
+        } else {
+            groups.insert(shape.to_owned(), (1, vec![sql.clone()]));
         }
     }
     let min_count = min_count.max(1);
-    let mut patterns: Vec<QueryPattern> = groups
-        .into_iter()
-        .filter(|(_, (count, _))| *count >= min_count)
-        .map(|(shape, (count, examples))| QueryPattern {
-            shape,
-            count,
-            examples,
-        })
-        .collect();
+    let matching = groups.values().filter(|(count, _)| *count >= min_count).count();
+    let mut patterns: Vec<QueryPattern> = Vec::with_capacity(matching);
+    for (shape, (count, examples)) in groups {
+        if count >= min_count {
+            patterns.push(QueryPattern {
+                shape,
+                count,
+                examples,
+            });
+        }
+    }
     patterns.sort_by(|a, b| {
         b.count
             .cmp(&a.count)
@@ -363,8 +393,9 @@ mod tests {
         );
     }
 
+    // normalize preserves identifiers and structure
     #[test]
-    fn normalize_preserves_identifiers_and_structure() {
+    fn norm_keep_ids_and_structure() {
         // Digits glued to identifiers are not literals.
         assert_eq!(
             normalize_query_shape("SELECT c1, c2__num FROM t"),
@@ -382,8 +413,9 @@ mod tests {
         );
     }
 
+    // normalize collapses whitespace and strips comments
     #[test]
-    fn normalize_collapses_whitespace_and_strips_comments() {
+    fn norm_collapses_ws_and_strips_comments() {
         assert_eq!(
             normalize_query_shape("  SELECT   *\nFROM   t  "),
             "SELECT * FROM t"
@@ -439,8 +471,9 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    // host prepared statement stubs validate then report unavailable
     #[test]
-    fn host_prepared_statement_stubs_validate_then_report_unavailable() {
+    fn host_prepared_statement_stubs_vld_then() {
         use std::future::Future;
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -490,8 +523,9 @@ mod tests {
     /// `?::BIGINT` parameters (numeric_facet_buckets_prepared_sql,
     /// numeric_facet_log_buckets_prepared_sql, scatterplot_prepared_sql
     /// in the parent modules).
+    // module generator shapes group by value not by column
     #[test]
-    fn module_generator_shapes_group_by_value_not_by_column() {
+    fn module_generator_shapes_group_val_not() {
         use crate::duckdb::extended;
         use crate::duckdb::{
             numeric_facet_buckets_params_json, numeric_facet_buckets_prepared_sql,
