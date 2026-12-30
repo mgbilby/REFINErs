@@ -1,5 +1,6 @@
 # REFINErs
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25806929.svg)](https://doi.org/10.5281/zenodo.25806929)
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE.md)
 [![CI](https://github.com/mgbilby/REFINErs/actions/workflows/ci.yml/badge.svg)](https://github.com/mgbilby/REFINErs/actions/workflows/ci.yml)
 [![GitHub Pages](https://github.com/mgbilby/REFINErs/actions/workflows/deploy-pwa.yml/badge.svg)](https://github.com/mgbilby/REFINErs/actions/workflows/deploy-pwa.yml)
