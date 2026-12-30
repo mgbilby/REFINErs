@@ -1,7 +1,5 @@
 # REFINErs
 
-*The future of data refinement ... is in your browser.*
-
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE.md)
 [![CI](https://github.com/mgbilby/REFINErs/actions/workflows/ci.yml/badge.svg)](https://github.com/mgbilby/REFINErs/actions/workflows/ci.yml)
 [![GitHub Pages](https://github.com/mgbilby/REFINErs/actions/workflows/deploy-pwa.yml/badge.svg)](https://github.com/mgbilby/REFINErs/actions/workflows/deploy-pwa.yml)
