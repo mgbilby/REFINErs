@@ -5,21 +5,14 @@
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE.md)
 [![CI](https://github.com/mgbilby/REFINErs/actions/workflows/ci.yml/badge.svg)](https://github.com/mgbilby/REFINErs/actions/workflows/ci.yml)
 [![GitHub Pages](https://github.com/mgbilby/REFINErs/actions/workflows/deploy-pwa.yml/badge.svg)](https://github.com/mgbilby/REFINErs/actions/workflows/deploy-pwa.yml)
-[![crates.io: refiners-core pending](https://img.shields.io/badge/crates.io-refiners--core%20pending-lightgrey.svg)](https://crates.io/crates/refiners-core)
-[![crates.io: refiners-export pending](https://img.shields.io/badge/crates.io-refiners--export%20pending-lightgrey.svg)](https://crates.io/crates/refiners-export)
-[![crates.io: refiners-web pending](https://img.shields.io/badge/crates.io-refiners--web%20pending-lightgrey.svg)](https://crates.io/crates/refiners-web)
-[![crates.io: refiners-app pending](https://img.shields.io/badge/crates.io-refiners--app%20pending-lightgrey.svg)](https://crates.io/crates/refiners-app)
-[![crates.io: refiners-srv pending](https://img.shields.io/badge/crates.io-refiners--srv%20pending-lightgrey.svg)](https://crates.io/crates/refiners-srv)
+[![crates.io: refiners-core](https://img.shields.io/crates/v/refiners-core.svg?label=refiners-core)](https://crates.io/crates/refiners-core)
+[![crates.io: refiners-export](https://img.shields.io/crates/v/refiners-export.svg?label=refiners-export)](https://crates.io/crates/refiners-export)
+[![crates.io: refiners-web](https://img.shields.io/crates/v/refiners-web.svg?label=refiners-web)](https://crates.io/crates/refiners-web)
+[![crates.io: refiners-app](https://img.shields.io/crates/v/refiners-app.svg?label=refiners-app)](https://crates.io/crates/refiners-app)
+[![crates.io: refiners-srv](https://img.shields.io/crates/v/refiners-srv.svg?label=refiners-srv)](https://crates.io/crates/refiners-srv)
+[![docs.rs](https://img.shields.io/docsrs/refiners-core)](https://docs.rs/refiners-core)
 [![Target: wasm32](https://img.shields.io/badge/target-wasm32--unknown--unknown-654ff0.svg)](crates/refiners-app)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
-<!-- Uncomment once published on crates.io (badge set mirrors the marcrs and yorc crates.io packages):
-[![crates.io: refiners-core](https://img.shields.io/crates/v/refiners-core.svg)](https://crates.io/crates/refiners-core)
-[![crates.io: refiners-export](https://img.shields.io/crates/v/refiners-export.svg)](https://crates.io/crates/refiners-export)
-[![crates.io: refiners-web](https://img.shields.io/crates/v/refiners-web.svg)](https://crates.io/crates/refiners-web)
-[![crates.io: refiners-app](https://img.shields.io/crates/v/refiners-app.svg)](https://crates.io/crates/refiners-app)
-[![crates.io: refiners-srv](https://img.shields.io/crates/v/refiners-srv.svg)](https://crates.io/crates/refiners-srv)
-[![docs.rs](https://img.shields.io/docsrs/refiners-core)](https://docs.rs/refiners-core)
--->
 
 A Rust-based power tool for working with messy data: load it, interpret it, clean it, reconcile it, anonymize it, and augment it with data from trusted web sources.
 The general user app runs in your browser, hosted as a github.io site. The full-featured version is a downloadable server with a browser-based client, allowing for 
